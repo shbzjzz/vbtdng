@@ -1,5 +1,6 @@
 import type {
   AgentMemory,
+  AttachmentAnalysis,
   AuthState,
   BacktestRun,
   BrokerConnection,
@@ -263,10 +264,14 @@ export const api = {
       `/api/agent/messages?sessionId=${encodeURIComponent(sessionId)}`,
     ),
   uploadAttachment: (payload: { sessionId?: string | null; name: string; dataUrl: string }) =>
-    request<{ id: string; sessionId: string; name: string; mime: string; size: number; analysis: unknown }>(
-      '/api/agent/attachments',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
+    request<{
+      id: string;
+      sessionId: string;
+      name: string;
+      mime: string;
+      size: number;
+      analysis: AttachmentAnalysis | null;
+    }>('/api/agent/attachments', { method: 'POST', body: JSON.stringify(payload) }),
   listMemory: () => request<{ memories: AgentMemory[] }>('/api/agent/memory'),
   addMemory: (kind: string, content: string) =>
     request<AgentMemory>('/api/agent/memory', {

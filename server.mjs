@@ -6553,18 +6553,27 @@ var POOL_UNIVERSE = {
   global: ["^GSPC", "^NDX", "^DJI", "GC=F", "CL=F"]
 };
 var SCAN_UNIVERSE = {
-  forex: ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "USDCHF=X", "NZDUSD=X", "EURJPY=X"],
-  crypto: ["BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT", "XRP-USDT"],
-  us: ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "META"],
-  a_share: ["600519", "600036", "000858"],
-  hk: ["00700", "09988"],
-  global: ["^GSPC", "^NDX", "GC=F"]
+  forex: ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "USDCHF=X", "NZDUSD=X", "EURJPY=X", "GBPJPY=X", "AUDJPY=X", "EURGBP=X", "EURAUD=X"],
+  crypto: ["BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT", "XRP-USDT", "DOGE-USDT", "ADA-USDT", "AVAX-USDT", "LINK-USDT", "SUI-USDT"],
+  us: ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "META", "GOOGL", "AMD", "NFLX", "SPY", "QQQ", "COIN"],
+  a_share: ["600519", "600036", "000858", "601318", "000001"],
+  hk: ["00700", "09988", "00005", "01299"],
+  global: ["XAUUSD", "XAGUSD", "GC=F", "CL=F", "^GSPC", "^NDX", "^DJI"]
 };
 var DEFAULT_SCAN_UNIVERSE = {
   forex: SCAN_UNIVERSE.forex,
   crypto: SCAN_UNIVERSE.crypto,
-  us: SCAN_UNIVERSE.us
+  us: SCAN_UNIVERSE.us,
+  global: SCAN_UNIVERSE.global
 };
+function resolveUniverseSymbols(uni) {
+  const key = String(uni || "all").toLowerCase();
+  if (key === "all")
+    return [...new Set(Object.values(DEFAULT_SCAN_UNIVERSE).flat())];
+  if (key === "commodities" || key === "indices" || key === "metals")
+    return SCAN_UNIVERSE.global;
+  return SCAN_UNIVERSE[key] ?? [...new Set(Object.values(DEFAULT_SCAN_UNIVERSE).flat())];
+}
 function poolUniverse(market) {
   return POOL_UNIVERSE[market] ?? [];
 }
@@ -8379,33 +8388,72 @@ async function analyzeSymbol(rawSymbol, options) {
     rationale
   };
 }
-async function scanSymbols(symbols, options) {
-  const timeframe = options?.timeframe ?? "1h";
-  const markets = [...new Set(symbols.map((s) => detectMarket(s).market))];
-  const pooledByMarket = new Map;
-  await Promise.all(markets.map(async (m) => {
-    try {
-      pooledByMarket.set(m, await getPooledStats(m, timeframe));
-    } catch {
-      pooledByMarket.set(m, new Map);
+function resolveScanTimeframes(timeframe, timeframes) {
+  if (Array.isArray(timeframes) && timeframes.length) {
+    const valid = [...new Set(timeframes.map(String).filter((tf) => tf in TF_PARAMS))];
+    if (valid.length)
+      return valid;
+  }
+  const tf = String(timeframe ?? "").trim().toLowerCase();
+  if (!tf || tf === "multi" || tf === "wide" || tf === "all")
+    return ["15m", "1h", "4h", "1d"];
+  return [tf in TF_PARAMS ? tf : "1h"];
+}
+async function scanWide(symbols, options) {
+  const uniqueSymbols = [...new Set(symbols.map((s) => String(s).trim()).filter(Boolean))];
+  const tfs = resolveScanTimeframes(options?.timeframe, options?.timeframes);
+  const now = options?.now ?? new Date;
+  const pooledByKey = new Map;
+  const poolTasks = [];
+  for (const m of [...new Set(uniqueSymbols.map((s) => detectMarket(s).market))]) {
+    for (const tf of tfs) {
+      poolTasks.push(getPooledStats(m, tf).then((v) => pooledByKey.set(`${m}|${tf}`, v)).catch(() => pooledByKey.set(`${m}|${tf}`, new Map)));
     }
-  }));
+  }
+  const sharedBySym = new Map;
+  const preloadQueue = [...uniqueSymbols];
+  const preloadWorker = async () => {
+    while (preloadQueue.length) {
+      const sym = preloadQueue.shift();
+      const canonical = detectMarket(sym).canonical;
+      const [quote, verify, sentiment] = await Promise.all([
+        getQuote(sym, { fresh: true }).catch(() => null),
+        verifyPrice(sym).catch(() => null),
+        options?.includeSentiment === false ? Promise.resolve(null) : getSentiment(canonical).catch(() => null)
+      ]);
+      sharedBySym.set(sym, { quote, verify, sentiment });
+    }
+  };
+  await Promise.all([
+    Promise.all(poolTasks),
+    ...Array.from({ length: Math.min(8, uniqueSymbols.length) }, preloadWorker)
+  ]);
+  const tasks = [];
+  for (const sym of uniqueSymbols) {
+    for (const tf of tfs) {
+      tasks.push({ sym, tf });
+    }
+  }
   const out = [];
-  const queue = [...symbols];
   const worker = async () => {
-    while (queue.length) {
-      const sym = queue.shift();
+    while (tasks.length) {
+      const { sym, tf } = tasks.shift();
       try {
-        const pooled = pooledByMarket.get(detectMarket(sym).market) ?? null;
-        const c = await analyzeSymbol(sym, { ...options, pooled });
+        const market = detectMarket(sym).market;
+        const pooled = pooledByKey.get(`${market}|${tf}`) ?? null;
+        const shared = sharedBySym.get(sym) ?? {};
+        const c = await analyzeSymbol(sym, { ...options, timeframe: tf, now, pooled, quote: shared.quote, verify: shared.verify, sentiment: shared.sentiment });
         if (c)
           out.push(c);
       } catch {}
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, symbols.length) }, worker));
-  out.sort((a, b) => b.strength - a.strength);
+  await Promise.all(Array.from({ length: Math.min(8, tasks.length) }, worker));
+  out.sort(gradeRankCompare);
   return out;
+}
+async function scanSymbols(symbols, options) {
+  return scanWide(symbols, { ...options, timeframes: [options?.timeframe ?? "1h"] });
 }
 
 // src/lib/signals/outcomes.ts
@@ -9398,9 +9446,13 @@ Route each request based on intent:
    - Do NOT run unrelated market scans unless requested.
 4. **Price check, news, sentiment, or macro calendar queries** ("what is Gold's price?", "any Fed news?", "sentiment on NVDA"):
    - Call only the relevant lookup tools (get_quote, verify_price, get_news_sentiment, web_search, get_economic_calendar, get_fear_greed) and answer directly with exact prices, sources, data age, and headlines/events. Do NOT dump trade signals.
-5. **Explicit signal scans or trade-setup requests** ("scan forex", "find Grade A–D signals", "what should I trade?", "should I buy EURUSD?"):
-   - For a universe/market scan: call scan_signals (plus get_economic_calendar, get_fear_greed, and get_news_sentiment / web_search for top setups). Report ALL detected setups grouped separately under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (listing symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, win probability, expectancy edgeR, confluence, and brief rationale — never discard Grade C or Grade D setups).
-   - For a single symbol ("should I trade X?", "deep analyze X"): call deep_analysis + get_news_sentiment + web_search + get_economic_calendar, and present **VERDICT**, **SIGNALS BY GRADE** (all non-neutral A/B/C/D setups across timeframes), **COMPUTATION**, **RESEARCH**, **TIMING** (UTC + user's local time), and **RISK**.
+5. **Explicit signal scans, trade ideas, or market-opportunity requests** ("scan forex", "find best signals", "find Grade A–D signals", "what should I trade?", "give me trading options", "should I buy EURUSD?"):
+   - For a universe/market scan or "best trade ideas / opportunities": unleash ALL available sources so nothing strong is missed:
+     a) Call scan_signals with timeframe="multi" (which scans 15m, 1h, 4h, and 1d simultaneously) and universe="all" (Forex, Crypto, US Stocks/ETFs, Gold/Silver/Oil/Indices) unless the user specified a narrower market or timeframe.
+     b) Call get_economic_calendar, get_fear_greed, and web_search for current macro/session catalysts driving those markets.
+     c) For the top 2–4 strongest candidates found across Grades A/B (or best C), run deep_analysis, get_news_sentiment, verify_price, and targeted web_search to confirm multi-timeframe confluence, live cross-source spread/agreement, and headline catalysts.
+     d) Report ALL discovered setups grouped separately under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (listing symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, and catalyst/sentiment notes — never ignore Grade C or Grade D).
+   - For a single symbol ("should I trade X?", "deep analyze X"): call deep_analysis + get_news_sentiment + verify_price + web_search + get_economic_calendar, and present **VERDICT**, **SIGNALS BY GRADE** (all non-neutral A/B/C/D setups across 15m/1h/4h/1d), **COMPUTATION**, **RESEARCH**, **TIMING** (UTC + user's local time), and **RISK**.
 6. **Orders, backtests, alerts, memory**:
    - Use place_paper_order (respecting the kill switch and 1-2% stop risk), run_backtest, create_signal_task, remember, recall, or forget when requested.
 
@@ -9548,8 +9600,8 @@ var TOOL_SCHEMAS = [
   schema("run_backtest", "Run a classic strategy backtest (sma_cross, rsi, buy_hold) on daily bars.", { symbol: prop("string", "Symbol"), strategy: prop("string", "sma_cross | rsi | buy_hold"), days: prop("number", "History length in days"), fast: prop("number", "Fast SMA period"), slow: prop("number", "Slow SMA period"), rsiPeriod: prop("number", "RSI period"), initialCapital: prop("number", "Starting capital") }, ["symbol", "strategy"]),
   schema("search_symbol", "Resolve a free-text query to tradable symbols.", { query: prop("string", "Company, pair, coin or index name") }, ["query"]),
   schema("get_market_overview", "Snapshot of the default scan universe: verified quotes for every symbol, Fear & Greed, high-impact events in the next 48h and the FX sessions currently open."),
-  schema("scan_signals", "Scan a universe (forex, crypto, us, all) on one timeframe for ranked trade candidates across Grades A–D. ONLY call when the user explicitly asks to scan markets or find new trade setups; do NOT call for portfolio reviews, image questions, or general queries.", { universe: prop("string", "forex | crypto | us | all"), timeframe: prop("string", "5m|15m|30m|1h|4h|1d"), symbols: { type: "array", items: { type: "string" }, description: "Explicit symbols (overrides universe)" } }, []),
-  schema("deep_analysis", 'Full multi-timeframe technical & signal analysis (1h, 4h, 1d) of ONE specific symbol. Use when the user asks whether to trade that symbol or wants multi-timeframe levels/trend analysis on that specific symbol.', { symbol: prop("string", "Symbol") }, ["symbol"]),
+  schema("scan_signals", "Wide multi-market, multi-timeframe technical + sentiment + walk-forward signal scan across Grades A–D. Defaults to universe='all' (Forex, Crypto, US Equities, Gold/Silver/Oil/Indices) and timeframe='multi' (15m, 1h, 4h, 1d) to surface the best options across all markets and timeframes. ONLY call when the user explicitly asks to scan markets or find trade signals/opportunities; do NOT call for portfolio reviews, image questions, or general queries.", { universe: prop("string", "all | forex | crypto | us | global | commodities | hk | a_share"), timeframe: prop("string", "multi | 5m | 15m | 30m | 1h | 4h | 1d (use 'multi' for wide 15m/1h/4h/1d scan)"), timeframes: { type: "array", items: { type: "string" }, description: "Optional explicit list of timeframes e.g. ['15m','1h','4h','1d']" }, symbols: { type: "array", items: { type: "string" }, description: "Explicit symbols (overrides universe)" } }, []),
+  schema("deep_analysis", 'Full multi-timeframe technical, sentiment & signal analysis (15m, 1h, 4h, 1d) of ONE specific symbol. Use when the user asks whether to trade that symbol or wants deep multi-timeframe levels/trend confirmation on that symbol.', { symbol: prop("string", "Symbol") }, ["symbol"]),
   schema("validate_setup", "Validate one setup type on one symbol/timeframe with walk-forward replay (in-sample / out-of-sample, pooled statistics).", { symbol: prop("string", "Symbol"), timeframe: prop("string", "Timeframe"), setup: prop("string", "trend_pullback | breakout | mean_reversion | momentum_shift"), direction: prop("string", "buy | sell") }, ["symbol", "setup"]),
   schema("get_news_sentiment", "Aggregated news + web sentiment for a symbol with matched headlines, recency weighting and upcoming events.", { symbol: prop("string", "Symbol") }, ["symbol"]),
   schema("web_search", "Live web search (news, analysis, macro). Use several targeted queries for confirmation.", { query: prop("string", "Search query"), num: prop("number", "Results (max 10)") }, ["query"]),
@@ -9679,34 +9731,62 @@ async function executeTool(name, args, ctx, env) {
       return { summary: `${symbols.length} quotes · Fear & Greed ${fgV ? `${fgV.value} (${fgV.label})` : "n/a"} · ${calV.length} calendar events`, data: { quotes, fearGreed: fgV, calendar: calV, fxSessions: fx, markets: gatewayStatus() } };
     }
     case "scan_signals": {
-      const explicit = Array.isArray(args.symbols) ? args.symbols : null;
+      const explicit = Array.isArray(args.symbols) && args.symbols.length ? args.symbols.map(String) : null;
       const uni = str2("universe") || "all";
-      const symbols = explicit?.length ? explicit : uni === "all" ? Object.values(DEFAULT_SCAN_UNIVERSE).flat() : DEFAULT_SCAN_UNIVERSE[uni] ?? Object.values(DEFAULT_SCAN_UNIVERSE).flat();
+      const symbols = explicit?.length ? explicit : resolveUniverseSymbols(uni);
+      const tfArg = str2("timeframe") || "multi";
+      const tfs = resolveScanTimeframes(tfArg, Array.isArray(args.timeframes) ? args.timeframes : undefined);
       const t0 = Date.now();
-      const cands = await scanSymbols(symbols, { timeframe: str2("timeframe") || "1h" });
+      const [cands, fg, cal] = await Promise.all([
+        scanWide(symbols, { timeframe: tfArg, timeframes: tfs, includeSentiment: true }),
+        fetchFearGreed().catch(() => null),
+        fetchEconomicCalendar().catch(() => [])
+      ]);
       const ranked = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
       const compactRanked = ranked.map(compact);
       const byGrade = groupByGrade(compactRanked);
       const cardPicks = [];
       for (const gk of ["A", "B", "C", "D"]) {
         const listG = ranked.filter((c) => (c.grade === gk || (gk === "D" && !["A", "B", "C"].includes(c.grade))));
-        for (const item of listG.slice(0, 2))
+        for (const item of listG.slice(0, 4))
           cardPicks.push(item);
       }
       const cards = [];
-      for (const c of cardPicks.slice(0, 8))
+      for (const c of cardPicks.slice(0, 16))
         cards.push(await signalCard(repo, c, ctx.tz).catch(() => null));
+      const nowMs = Date.now();
+      const upcomingHigh = cal.filter((e) => {
+        const ts = Date.parse(String(e.time ?? e.date ?? ""));
+        return Number.isFinite(ts) && ts >= nowMs - 1800000 && ts <= nowMs + 24 * 3600000 && /high/i.test(String(e.impact ?? ""));
+      }).slice(0, 6);
       return {
-        summary: `${cands.length} analyzable / ${symbols.length} scanned on ${str2("timeframe") || "1h"} in ${((Date.now() - t0) / 1000).toFixed(1)}s · Grade A: ${byGrade.A.length}, Grade B: ${byGrade.B.length}, Grade C: ${byGrade.C.length}, Grade D: ${byGrade.D.length}`,
-        data: { byGrade, best: compactRanked.slice(0, 16), all: cands.map(compact) },
-        meta: { scanned: symbols.length, analyzed: cands.length, gradeAB: byGrade.A.length + byGrade.B.length, grades: { A: byGrade.A.length, B: byGrade.B.length, C: byGrade.C.length, D: byGrade.D.length }, signalCards: cards.filter((c) => c !== null) }
+        summary: `Wide scan: ${cands.length} checks across ${symbols.length} symbols × [${tfs.join(", ")}] in ${((Date.now() - t0) / 1000).toFixed(1)}s · Grade A: ${byGrade.A.length}, Grade B: ${byGrade.B.length}, Grade C: ${byGrade.C.length}, Grade D: ${byGrade.D.length}`,
+        data: {
+          timeframes: tfs,
+          universe: uni,
+          scannedSymbols: symbols.length,
+          byGrade: { A: byGrade.A.slice(0, 8), B: byGrade.B.slice(0, 8), C: byGrade.C.slice(0, 8), D: byGrade.D.slice(0, 8) },
+          best: compactRanked.slice(0, 24),
+          macro: { fearGreed: fg, fxSessions: fxSessions(new Date), upcomingHighImpact: upcomingHigh }
+        },
+        meta: { scanned: symbols.length, timeframes: tfs, analyzed: cands.length, gradeAB: byGrade.A.length + byGrade.B.length, grades: { A: byGrade.A.length, B: byGrade.B.length, C: byGrade.C.length, D: byGrade.D.length }, signalCards: cards.filter((c) => c !== null) }
       };
     }
     case "deep_analysis": {
       const symbol = str2("symbol");
       const now = new Date;
-      const [c1, c4, cd, sent] = await Promise.all([analyzeSymbol(symbol, { timeframe: "1h", now }), analyzeSymbol(symbol, { timeframe: "4h", now }), analyzeSymbol(symbol, { timeframe: "1d", now }), getSentiment(symbol).catch(() => null)]);
-      const list = [cd, c4, c1].filter(Boolean);
+      const [quote, verify, sent] = await Promise.all([
+        getQuote(symbol, { fresh: true }).catch(() => null),
+        verifyPrice(symbol).catch(() => null),
+        getSentiment(symbol).catch(() => null)
+      ]);
+      const [c15, c1, c4, cd] = await Promise.all([
+        analyzeSymbol(symbol, { timeframe: "15m", now, quote, verify, sentiment: sent }),
+        analyzeSymbol(symbol, { timeframe: "1h", now, quote, verify, sentiment: sent }),
+        analyzeSymbol(symbol, { timeframe: "4h", now, quote, verify, sentiment: sent }),
+        analyzeSymbol(symbol, { timeframe: "1d", now, quote, verify, sentiment: sent })
+      ]);
+      const list = [cd, c4, c1, c15].filter(Boolean);
       if (!list.length)
         return { summary: `Could not analyze ${symbol} (no data)`, data: { error: "no data" } };
       const ranked = [...list].sort(gradeRankCompare);
@@ -9722,7 +9802,7 @@ async function executeTool(name, args, ctx, env) {
       }
       return {
         summary: `${symbol}: ${list.map((c) => `${c.timeframe} ${c.direction === "neutral" ? "no setup" : `${c.direction.toUpperCase()} Grade ${c.grade}`} (${c.strength})`).join(" · ")} · blocked: ${list.filter((c) => c.dataQuality?.blockedBy).map((c) => `${c.timeframe}:${c.dataQuality.blockedBy}`).join(", ") || "none"}${card?.plan ? ` · ${card.plan.status}: ${card.plan.times.recommended.utc}` : ""}`,
-        data: { byGrade, analyses: compactList, sentiment: sent, signalCard: card },
+        data: { byGrade, analyses: compactList, sentiment: sent, verification: verify, signalCard: card },
         meta: { best: { timeframe: best.timeframe, direction: best.direction, grade: best.grade, edgeR: best.edgeR, prob: best.prob, actionable: actionable(best) }, grades: { A: byGrade.A.length, B: byGrade.B.length, C: byGrade.C.length, D: byGrade.D.length }, signalCard: card, signalCards: tfCards.length ? tfCards : card ? [card] : [] }
       };
     }
@@ -10621,9 +10701,9 @@ app.post("/api/signals/scan", async (c) => {
     return c.json({ best: cand ? [cand] : [], all: cand ? [cand] : [], byGrade, saved: saved2, error, card });
   }
   const uni = b.universe ?? "all";
-  const symbols = b.symbols?.length ? b.symbols : uni === "all" ? Object.values(DEFAULT_SCAN_UNIVERSE).flat() : DEFAULT_SCAN_UNIVERSE[uni] ?? [];
+  const symbols = b.symbols?.length ? b.symbols : resolveUniverseSymbols(uni);
   const t0 = Date.now();
-  const all = await scanSafe(symbols, timeframe, b.includeSentiment);
+  const all = await scanWide(symbols, { timeframe, timeframes: b.timeframes, includeSentiment: b.includeSentiment });
   const ranked = all.filter((s) => s.direction !== "neutral" && s.strength >= (b.minStrength ?? 0)).sort(gradeRankCompare);
   const byGrade = groupByGrade(ranked);
   let saved = 0;
@@ -10632,20 +10712,9 @@ app.post("/api/signals/scan", async (c) => {
     if (row && !row.duplicate)
       saved++;
   }
-  return c.json({ all: ranked.concat(all.filter((s) => s.direction === "neutral")), best: ranked.slice(0, 16), byGrade, scanned: symbols.length, analyzed: all.length, saved, ms: Date.now() - t0 });
+  return c.json({ all: ranked.concat(all.filter((s) => s.direction === "neutral")), best: ranked.slice(0, 24), byGrade, scanned: symbols.length, analyzed: all.length, saved, ms: Date.now() - t0 });
 });
 var storable = (c) => c.direction !== "neutral" && (c.grade === "A" || c.grade === "B" || c.grade === "C");
-async function scanSafe(symbols, timeframe, includeSentiment) {
-  const out = [];
-  await Promise.all(symbols.map(async (s) => {
-    try {
-      const c = await analyzeSymbol(s, { timeframe, includeSentiment });
-      if (c)
-        out.push(c);
-    } catch {}
-  }));
-  return out.sort((a, b) => (b.edgeR ?? -9) - (a.edgeR ?? -9));
-}
 app.post("/api/signals/evaluate", async (c) => c.json(await evaluateOpenSignals(c.get("repo"), HISTORY_LOADER2, { maxSignals: 120 })));
 app.delete("/api/signals", async (c) => {
   const id = c.req.query("id");
@@ -11041,7 +11110,7 @@ app.delete("/api/agent/memory/:id", async (c) => {
   return c.json({ ok: true });
 });
 var HISTORY_WINDOW = 24;
-var TOOL_LOOP_MAX = 10;
+var TOOL_LOOP_MAX = 14;
 app.post("/api/agent/chat", async (c) => {
   const b = await body(c);
   const message = (b.message ?? "").trim();

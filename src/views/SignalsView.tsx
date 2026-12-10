@@ -55,8 +55,8 @@ export function SignalsView({
   const [macro, setMacro] = useState<MacroOverview | null>(null);
 
   // Scanner state
-  const [universe, setUniverse] = useState('forex');
-  const [timeframe, setTimeframe] = useState('1h');
+  const [universe, setUniverse] = useState('all');
+  const [timeframe, setTimeframe] = useState('multi');
   const [customSymbols, setCustomSymbols] = useState('');
   const [includeSentiment, setIncludeSentiment] = useState(true);
   const [showScanOptions, setShowScanOptions] = useState(false);
@@ -288,17 +288,19 @@ export function SignalsView({
                 onChange={(e) => setUniverse(e.target.value)}
                 className="flex-1 min-w-[140px] h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
               >
+                <option value="all">All Markets (Wide Scan)</option>
                 <option value="forex">Forex Majors &amp; Crosses</option>
                 <option value="crypto">Crypto Spot</option>
-                <option value="us">US Equities</option>
-                <option value="all">All Markets</option>
+                <option value="us">US Equities &amp; ETFs</option>
+                <option value="global">Gold, Oil &amp; Indices</option>
               </select>
               <select
                 aria-label="Timeframe"
                 value={timeframe}
                 onChange={(e) => setTimeframe(e.target.value)}
-                className="w-20 h-10 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs font-mono-num text-slate-100"
+                className="w-28 h-10 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs font-mono-num text-slate-100"
               >
+                <option value="multi">All TFs</option>
                 {['15m', '30m', '1h', '4h', '1d'].map((tf) => (
                   <option key={tf} value={tf}>
                     {tf}

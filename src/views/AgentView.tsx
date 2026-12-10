@@ -16,6 +16,7 @@ import {
 import { api, fmtPrice, fmtRelativeTime, streamAgentChat } from '../lib/api';
 import type {
   AgentMemory,
+  AttachmentAnalysis,
   ChatMessage,
   ChatSession,
   Grade,
@@ -39,9 +40,9 @@ interface AgentViewProps {
 
 const QUICK_PROMPTS = [
   {
-    label: 'Scan Forex A–D Grades',
-    subtitle: 'All setups with entry, SL & TP',
-    prompt: 'Scan forex 1h signals and show all Grade A, B, C, and D setups separately with entry, SL, and TP.',
+    label: 'Wide Scan A–D Signals',
+    subtitle: 'Forex, Crypto, US, Gold & Oil (15m–1d)',
+    prompt: 'Perform a wide multi-timeframe scan across all markets (Forex, Crypto, US stocks, Gold, Oil, Indices) using sentiment, macro calendar, and price verification, and show all Grade A, B, C, and D setups separately.',
   },
   {
     label: 'Deep Analyze EURUSD',
@@ -143,7 +144,43 @@ interface PendingAttachment {
   name: string;
   preview: string;
   status: 'uploading' | 'ready' | 'error';
+  analysis?: AttachmentAnalysis | null;
   error?: string;
+}
+
+function formatAttachmentBrief(
+  name: string,
+  analysis?: AttachmentAnalysis | null,
+): { title: string; detail: string } {
+  if (!analysis) {
+    return { title: name, detail: 'Image ready' };
+  }
+  const kindRaw = (analysis.kind || 'image').trim();
+  const kindLabel = kindRaw.charAt(0).toUpperCase() + kindRaw.slice(1);
+  if (analysis.positions && analysis.positions.length > 0) {
+    const posParts = analysis.positions.slice(0, 3).map((p) => {
+      const qty = p.qtyText ? ` ${p.qtyText}` : p.qty != null ? ` ${p.qty}` : '';
+      const pnl = p.pnl != null ? ` (${p.pnl >= 0 ? '+' : ''}${p.pnl.toFixed(2)})` : '';
+      return `${p.symbol}${qty}${pnl}`;
+    });
+    const more = analysis.positions.length > 3 ? '…' : '';
+    return {
+      title: `${kindLabel} · ${name}`,
+      detail: `${analysis.positions.length} position${analysis.positions.length === 1 ? '' : 's'}: ${posParts.join(', ')}${more}`,
+    };
+  }
+  if (analysis.instrument) {
+    const tf = analysis.timeframe ? ` ${analysis.timeframe}` : '';
+    const tr = analysis.trend ? ` · ${analysis.trend}` : '';
+    return {
+      title: `${kindLabel} · ${analysis.instrument}${tf}${tr}`,
+      detail: analysis.summary || name,
+    };
+  }
+  return {
+    title: `${kindLabel} · ${name}`,
+    detail: analysis.summary || 'Image analyzed',
+  };
 }
 
 async function prepareImageDataUrl(file: File): Promise<string> {
@@ -326,6 +363,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         mime: 'image/png',
         size: 0,
         previewUrl: a.preview,
+        analysis: a.analysis ?? null,
       })),
     };
     setMessages((prev) => [...prev, tempUserMsg]);
@@ -474,7 +512,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         }
         setPendingAttachments((prev) =>
           prev.map((item) =>
-            item.tempId === tempId ? { ...item, id: res.id, status: 'ready' } : item,
+            item.tempId === tempId
+              ? { ...item, id: res.id, status: 'ready', analysis: res.analysis ?? null }
+              : item,
           ),
         );
         void loadMemories();
@@ -751,15 +791,30 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                     {isUser ? (
                       <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-tr-sm bg-[#171E27] border border-white/10 px-4 py-3 text-sm text-slate-100">
                         {msg.attachments && msg.attachments.length > 0 && (
-                          <div className="mb-2 flex flex-wrap gap-2">
-                            {msg.attachments.map((att) => (
-                              <img
-                                key={att.id}
-                                src={att.previewUrl || `/api/agent/attachments/${att.id}`}
-                                alt={att.name}
-                                className="h-24 w-32 object-cover rounded-lg border border-white/10"
-                              />
-                            ))}
+                          <div className="mb-2.5 space-y-1.5">
+                            {msg.attachments.map((att) => {
+                              const brief = formatAttachmentBrief(att.name, att.analysis);
+                              return (
+                                <div
+                                  key={att.id}
+                                  className="flex items-center gap-2.5 rounded-xl bg-[#10161E] border border-white/10 p-1.5"
+                                >
+                                  <img
+                                    src={att.previewUrl || `/api/agent/attachments/${att.id}`}
+                                    alt={att.name}
+                                    className="h-14 w-20 object-cover rounded-lg border border-white/10 shrink-0"
+                                  />
+                                  <div className="min-w-0 flex-1 pr-1">
+                                    <div className="text-[11px] font-semibold text-slate-200 truncate">
+                                      {brief.title}
+                                    </div>
+                                    <div className="text-[11px] text-slate-400 line-clamp-2 leading-snug mt-0.5">
+                                      {brief.detail}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                         <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
@@ -929,37 +984,54 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         )}
 
         {pendingAttachments.length > 0 && (
-          <div className="mx-4 mb-2 flex flex-wrap gap-2">
-            {pendingAttachments.map((att) => (
-              <div
-                key={att.tempId}
-                className={`relative rounded-lg overflow-hidden border bg-[#11161D] ${
-                  att.status === 'error' ? 'border-rose-500/60' : 'border-white/15'
-                }`}
-              >
-                <img src={att.preview} alt={att.name} className="h-14 w-20 object-cover" />
-                {att.status === 'uploading' && (
-                  <div className="absolute inset-x-0 bottom-0 bg-black/75 text-[10px] text-emerald-300 text-center py-0.5">
-                    Reading...
-                  </div>
-                )}
-                {att.status === 'error' && (
-                  <div className="absolute inset-x-0 bottom-0 bg-rose-950/90 text-[10px] text-rose-200 text-center py-0.5">
-                    Failed
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPendingAttachments((prev) => prev.filter((x) => x.tempId !== att.tempId))
-                  }
-                  className="absolute top-0.5 right-0.5 bg-black/75 rounded-full p-0.5 text-slate-200 cursor-pointer"
-                  aria-label="Remove attachment"
+          <div className="mx-3 sm:mx-4 mb-2 flex flex-col sm:flex-row sm:flex-wrap gap-2">
+            {pendingAttachments.map((att) => {
+              const brief = formatAttachmentBrief(att.name, att.analysis);
+              return (
+                <div
+                  key={att.tempId}
+                  className={`relative flex items-center gap-2.5 rounded-xl border bg-[#11161D] p-1.5 pr-8 max-w-full sm:max-w-md ${
+                    att.status === 'error' ? 'border-rose-500/60' : 'border-white/15'
+                  }`}
                 >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
+                  <img
+                    src={att.preview}
+                    alt={att.name}
+                    className="h-12 w-16 object-cover rounded-lg shrink-0 border border-white/10"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-slate-100 truncate">
+                      {att.status === 'ready' ? brief.title : att.name}
+                    </div>
+                    {att.status === 'uploading' && (
+                      <div className="text-[11px] text-emerald-400 animate-pulse truncate mt-0.5">
+                        Analyzing image...
+                      </div>
+                    )}
+                    {att.status === 'ready' && (
+                      <div className="text-[11px] text-slate-400 line-clamp-2 leading-snug mt-0.5">
+                        {brief.detail}
+                      </div>
+                    )}
+                    {att.status === 'error' && (
+                      <div className="text-[11px] text-rose-300 truncate mt-0.5">
+                        {att.error || 'Analysis failed'}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingAttachments((prev) => prev.filter((x) => x.tempId !== att.tempId))
+                    }
+                    className="absolute top-1.5 right-1.5 bg-white/8 hover:bg-white/15 rounded-full p-1 text-slate-300 cursor-pointer"
+                    aria-label="Remove attachment"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 

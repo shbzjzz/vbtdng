@@ -278,6 +278,48 @@ export interface ToolTraceItem {
   } | null;
 }
 
+export interface AttachmentPositionItem {
+  raw?: string;
+  symbol: string;
+  qtyText?: string | null;
+  qty?: number | null;
+  avgPrice?: number | null;
+  lastPrice?: number | null;
+  pnl?: number | null;
+  pnlPct?: number | null;
+  live?: {
+    price: number;
+    source: string;
+    lagSec?: number | null;
+    pnlVsAvg?: number | null;
+    pnlPctVsAvg?: number | null;
+  } | null;
+  liveError?: string | null;
+}
+
+export interface AttachmentAnalysis {
+  kind?: string;
+  summary?: string;
+  instrument?: string | null;
+  timeframe?: string | null;
+  trend?: string | null;
+  positions?: AttachmentPositionItem[];
+  levels?: Array<{ price: number; type: string }>;
+  totals?: { balance?: number | null; equity?: number | null; floatingPnl?: number | null } | null;
+  chart?: {
+    symbol: string;
+    timeframe: string;
+    price?: number | null;
+    engine?: {
+      direction?: string;
+      grade?: string;
+      strength?: number;
+      setupLabel?: string;
+    } | null;
+  } | null;
+  unreadable?: string[];
+}
+
 export interface ChatAttachment {
   id: string;
   name: string;
@@ -285,11 +327,7 @@ export interface ChatAttachment {
   size: number;
   previewUrl?: string;
   createdAt?: string;
-  analysis?: {
-    kind?: string;
-    summary?: string;
-    symbols?: string[];
-  } | null;
+  analysis?: AttachmentAnalysis | null;
 }
 
 export interface ChatMessage {
