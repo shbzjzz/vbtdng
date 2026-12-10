@@ -1,0 +1,59 @@
+{
+  "name": "Vibe Trading",
+  "short_name": "Vibe Trading",
+  "description": "Personal trading terminal with multi-grade signals, live market charts, paper trading, backtesting, and an AI research agent.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0A0D12",
+  "theme_color": "#0A0D12",
+  "categories": ["finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192-maskable.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Trading Agent",
+      "short_name": "Agent",
+      "description": "Open AI trading assistant",
+      "url": "/?view=agent"
+    },
+    {
+      "name": "Live Signals",
+      "short_name": "Signals",
+      "description": "Open multi-grade signal scanner",
+      "url": "/?view=signals"
+    },
+    {
+      "name": "Charts & Paper",
+      "short_name": "Paper",
+      "description": "Open live charts and paper portfolio",
+      "url": "/?view=paper"
+    }
+  ]
+}

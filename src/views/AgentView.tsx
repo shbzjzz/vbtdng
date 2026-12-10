@@ -1,0 +1,949 @@
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import {
+  Brain,
+  ChevronDown,
+  ChevronRight,
+  ImagePlus,
+  MessageSquarePlus,
+  PanelLeft,
+  Pencil,
+  Pin,
+  Send,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api, fmtPrice, fmtRelativeTime, streamAgentChat } from '../lib/api';
+import type {
+  AgentMemory,
+  ChatMessage,
+  ChatSession,
+  Grade,
+  SignalCardData,
+  ToolTraceItem,
+} from '../lib/types';
+
+export interface TradePrefill {
+  symbol: string;
+  side?: 'buy' | 'sell';
+  entry?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  note?: string;
+}
+
+interface AgentViewProps {
+  onOpenTrade: (prefill: TradePrefill) => void;
+  onOpenDeepSymbol: (symbol: string) => void;
+}
+
+const QUICK_PROMPTS = [
+  {
+    label: 'Scan Forex A–D Grades',
+    prompt: 'Scan forex 1h signals and show all Grade A, B, C, and D setups separately with entry, SL, and TP.',
+  },
+  {
+    label: 'Deep Analyze EURUSD',
+    prompt: 'Run a full multi-timeframe deep analysis on EURUSD=X including sentiment, calendar events, and entry window.',
+  },
+  {
+    label: 'Crypto & Fear/Greed',
+    prompt: 'Scan crypto 4h signals and check the current Crypto Fear & Greed index and macro headlines.',
+  },
+  {
+    label: 'Audit Paper Portfolio',
+    prompt: 'Review my paper portfolio positions, unrealized P&L, exposure, and suggest exit or risk adjustments.',
+  },
+];
+
+function gradeTextClass(g: Grade): string {
+  if (g === 'A') return 'text-emerald-400';
+  if (g === 'B') return 'text-sky-400';
+  if (g === 'C') return 'text-amber-400';
+  return 'text-orange-400';
+}
+
+function renderInlineMarkdown(line: string): ReactNode[] {
+  const parts = line.split(/(\*\*[^*]+\*\*|https?:\/\/[^\s)]+)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={idx} className="font-semibold text-slate-50">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (/^https?:\/\//.test(part)) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-emerald-400 underline underline-offset-2 hover:text-emerald-300 break-all"
+        >
+          {part}
+        </a>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function FormattedMessage({ content }: { content: string }) {
+  const lines = content.split(/\r?\n/);
+  return (
+    <div className="space-y-1.5 text-sm leading-relaxed text-slate-200">
+      {lines.map((raw, i) => {
+        const line = raw.trimEnd();
+        if (!line.trim()) return <div key={i} className="h-1.5" />;
+        const headingMatch = /^\*\*([A-Z0-9\s/&:-]+)\*\*(.*)$/.exec(line.trim());
+        if (headingMatch) {
+          return (
+            <div key={i} className="pt-2 first:pt-0">
+              <span className="text-xs font-bold tracking-wide text-emerald-400">
+                {headingMatch[1]}
+              </span>
+              {headingMatch[2] && (
+                <span className="text-slate-200">{renderInlineMarkdown(headingMatch[2])}</span>
+              )}
+            </div>
+          );
+        }
+        if (/^#{1,3}\s+/.test(line.trim())) {
+          return (
+            <h4 key={i} className="text-xs font-bold tracking-wide text-emerald-400 pt-2">
+              {line.trim().replace(/^#{1,3}\s+/, '')}
+            </h4>
+          );
+        }
+        if (/^[-•*]\s+/.test(line.trim())) {
+          return (
+            <div key={i} className="flex items-start gap-2 pl-1">
+              <span className="text-slate-500 mt-0.5">•</span>
+              <div className="flex-1 min-w-0">
+                {renderInlineMarkdown(line.trim().replace(/^[-•*]\s+/, ''))}
+              </div>
+            </div>
+          );
+        }
+        return <p key={i}>{renderInlineMarkdown(line)}</p>;
+      })}
+    </div>
+  );
+}
+
+export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(true);
+  const [loadingMsgs, setLoadingMsgs] = useState(false);
+
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const [liveTools, setLiveTools] = useState<Array<{ name: string; summary?: string; done: boolean }>>([]);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const [pendingAttachments, setPendingAttachments] = useState<
+    Array<{ id: string; name: string; preview: string }>
+  >([]);
+  const [uploadingImg, setUploadingImg] = useState(false);
+
+  const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
+  const [showMemoryDrawer, setShowMemoryDrawer] = useState(false);
+  const [memories, setMemories] = useState<AgentMemory[]>([]);
+  const [memKind, setMemKind] = useState('preference');
+  const [memText, setMemText] = useState('');
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [expandedToolsMsgId, setExpandedToolsMsgId] = useState<Record<string, boolean>>({});
+
+  const abortRef = useRef<AbortController | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshSessions = async (selectId?: string) => {
+    try {
+      const res = await api.listSessions();
+      const list = res.sessions || [];
+      setSessions(list);
+      if (selectId) {
+        setActiveSessionId(selectId);
+      } else if (!activeSessionId && list.length > 0) {
+        setActiveSessionId(list[0].id);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
+
+  const loadMemories = async () => {
+    try {
+      const res = await api.listMemory();
+      setMemories(res.memories || []);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void refreshSessions();
+    void loadMemories();
+  }, []);
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setMessages([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingMsgs(true);
+    api
+      .listMessages(activeSessionId)
+      .then((res) => {
+        if (!cancelled) setMessages(res.messages || []);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingMsgs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, liveTools.length]);
+
+  const handleNewChat = () => {
+    setActiveSessionId(null);
+    setMessages([]);
+    setPendingAttachments([]);
+    setErrorMsg('');
+    setShowSessionsDrawer(false);
+  };
+
+  const handleSend = async (promptOverride?: string) => {
+    const text = (promptOverride ?? input).trim();
+    if ((!text && pendingAttachments.length === 0) || sending) return;
+    setErrorMsg('');
+    if (!promptOverride) setInput('');
+    setSending(true);
+    setLiveTools([]);
+
+    const tempUserMsg: ChatMessage = {
+      id: `tmp_u_${Date.now()}`,
+      sessionId: activeSessionId || 'pending',
+      role: 'user',
+      content: text || '(attached an image)',
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, tempUserMsg]);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let resolvedSessionId = activeSessionId;
+
+    try {
+      await streamAgentChat(
+        {
+          sessionId: activeSessionId,
+          message: text,
+          attachmentIds: pendingAttachments.map((a) => a.id),
+          appContext: { view: 'agent' },
+        },
+        {
+          onStart: (sid) => {
+            resolvedSessionId = sid;
+            setActiveSessionId(sid);
+          },
+          onToolStart: (ev) => {
+            setLiveTools((prev) => [...prev, { name: ev.name, done: false }]);
+          },
+          onToolResult: (ev) => {
+            setLiveTools((prev) => {
+              const idx = prev.findIndex((t) => t.name === ev.name && !t.done);
+              if (idx === -1) return [...prev, { name: ev.name, summary: ev.summary, done: true }];
+              const next = [...prev];
+              next[idx] = { name: ev.name, summary: ev.summary, done: true };
+              return next;
+            });
+          },
+          onDone: (ev) => {
+            resolvedSessionId = ev.sessionId;
+            setPendingAttachments([]);
+            setLiveTools([]);
+            const assistantMsg: ChatMessage = {
+              id: ev.messageId || `tmp_a_${Date.now()}`,
+              sessionId: ev.sessionId,
+              role: 'assistant',
+              content: ev.content,
+              createdAt: new Date().toISOString(),
+              toolMeta: ev.toolTrace,
+            };
+            setMessages((prev) => [...prev, assistantMsg]);
+            void refreshSessions(ev.sessionId);
+            void loadMemories();
+          },
+          onError: (msg) => {
+            setErrorMsg(msg);
+          },
+        },
+        controller.signal,
+      );
+      if (resolvedSessionId) {
+        const refreshed = await api.listMessages(resolvedSessionId).catch(() => null);
+        if (refreshed?.messages) setMessages(refreshed.messages);
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to reach agent');
+      }
+    } finally {
+      setSending(false);
+      setLiveTools([]);
+      abortRef.current = null;
+    }
+  };
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setErrorMsg('Please attach a PNG, JPEG, or WebP image.');
+      return;
+    }
+    setUploadingImg(true);
+    setErrorMsg('');
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read image'));
+        reader.readAsDataURL(file);
+      });
+      const res = await api.uploadAttachment({
+        sessionId: activeSessionId,
+        name: file.name,
+        dataUrl,
+      });
+      if (!activeSessionId && res.sessionId) {
+        setActiveSessionId(res.sessionId);
+        void refreshSessions(res.sessionId);
+      }
+      setPendingAttachments((prev) => [
+        ...prev,
+        { id: res.id, name: res.name, preview: dataUrl },
+      ]);
+      void loadMemories();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Image upload failed');
+    } finally {
+      setUploadingImg(false);
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    await api.deleteSession(id).catch(() => {});
+    if (activeSessionId === id) {
+      setActiveSessionId(null);
+      setMessages([]);
+    }
+    void refreshSessions();
+  };
+
+  const handleRenameSubmit = async (e: FormEvent, id: string) => {
+    e.preventDefault();
+    const title = renameValue.trim();
+    if (!title) return;
+    await api.renameSession(id, title).catch(() => {});
+    setRenamingId(null);
+    void refreshSessions();
+  };
+
+  const handleAddMemory = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!memText.trim()) return;
+    await api.addMemory(memKind, memText.trim()).catch(() => {});
+    setMemText('');
+    void loadMemories();
+  };
+
+  const extractCards = (trace?: ToolTraceItem[] | null): SignalCardData[] => {
+    if (!Array.isArray(trace)) return [];
+    const seen = new Set<string>();
+    const out: SignalCardData[] = [];
+    for (const t of trace) {
+      const cards = t.meta?.signalCards;
+      if (!Array.isArray(cards)) continue;
+      for (const c of cards) {
+        const key = `${c.symbol}|${c.timeframe}|${c.direction}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(c);
+      }
+    }
+    return out;
+  };
+
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => m.role === 'user' || m.role === 'assistant'),
+    [messages],
+  );
+
+  const sessionsListContent = (
+    <div className="flex flex-col h-full">
+      <div className="p-3 border-b border-white/8 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={handleNewChat}
+          className="flex-1 h-10 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+        >
+          <MessageSquarePlus className="h-4 w-4" />
+          <span>New chat</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowSessionsDrawer(false)}
+          className="lg:hidden p-2 rounded-lg text-slate-400 hover:text-slate-100"
+          aria-label="Close chats"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        {loadingSessions ? (
+          <div className="p-3 text-xs text-slate-500">Loading history...</div>
+        ) : sessions.length === 0 ? (
+          <div className="p-4 text-xs text-slate-500">No conversations yet.</div>
+        ) : (
+          sessions.map((s) => {
+            const active = s.id === activeSessionId;
+            return (
+              <div
+                key={s.id}
+                className={`group rounded-xl px-2.5 py-2 transition-colors ${
+                  active ? 'bg-[#171E27] text-slate-50' : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
+                }`}
+              >
+                {renamingId === s.id ? (
+                  <form onSubmit={(e) => void handleRenameSubmit(e, s.id)} className="flex gap-1">
+                    <input
+                      autoFocus
+                      value={renameValue}
+                      onChange={(e) => setRenameValue(e.target.value)}
+                      className="flex-1 min-w-0 bg-[#0A0D12] border border-emerald-500/50 rounded px-2 py-1 text-xs text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      className="px-2 py-1 text-[11px] text-emerald-400 font-semibold cursor-pointer"
+                    >
+                      Save
+                    </button>
+                  </form>
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSessionId(s.id);
+                        setShowSessionsDrawer(false);
+                      }}
+                      className="min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="text-xs font-medium truncate">{s.title}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {s.messageCount} msgs · {fmtRelativeTime(s.updatedAt)}
+                      </div>
+                    </button>
+                    <div className="flex items-center opacity-80 sm:opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingId(s.id);
+                          setRenameValue(s.title);
+                        }}
+                        aria-label="Rename conversation"
+                        className="p-1.5 rounded hover:bg-white/10 text-slate-400 hover:text-slate-100 cursor-pointer"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSession(s.id)}
+                        aria-label="Delete conversation"
+                        className="p-1.5 rounded hover:bg-white/10 text-slate-400 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-full flex min-h-0 relative">
+      {/* Desktop Chat History Sidebar */}
+      <aside className="hidden lg:flex w-64 shrink-0 border-r border-white/8 bg-[#0E1319] flex-col">
+        {sessionsListContent}
+      </aside>
+
+      {/* Mobile Sessions Drawer */}
+      {showSessionsDrawer && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/60"
+            onClick={() => setShowSessionsDrawer(false)}
+          />
+          <div className="relative z-10 w-72 max-w-[85vw] h-full bg-[#0E1319] border-r border-white/10">
+            {sessionsListContent}
+          </div>
+        </div>
+      )}
+
+      {/* Main Chat Column */}
+      <div className="flex-1 min-w-0 flex flex-col bg-[#0A0D12]">
+        {/* Sub-toolbar */}
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-white/8 bg-[#0D1117]">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setShowSessionsDrawer(true)}
+              className="lg:hidden min-h-[36px] px-2.5 rounded-lg bg-[#11161D] border border-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <PanelLeft className="h-3.5 w-3.5" />
+              <span>History</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="lg:hidden min-h-[36px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-medium text-emerald-300 cursor-pointer"
+            >
+              New
+            </button>
+            <span className="hidden sm:inline text-xs text-slate-400 truncate">
+              {sessions.find((s) => s.id === activeSessionId)?.title || 'New conversation'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowMemoryDrawer(!showMemoryDrawer);
+              void loadMemories();
+            }}
+            className={`min-h-[36px] px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+              showMemoryDrawer
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                : 'bg-[#11161D] border-white/10 text-slate-300 hover:border-white/20'
+            }`}
+          >
+            <Brain className="h-3.5 w-3.5" />
+            <span>Memory</span>
+            <span className="font-mono-num text-slate-400">({memories.length})</span>
+          </button>
+        </div>
+
+        {/* Thread Scroll Area */}
+        <div className="flex-1 overflow-y-auto px-4 py-5 space-y-5">
+          {loadingMsgs ? (
+            <div className="text-xs text-slate-500 text-center py-10">Loading conversation...</div>
+          ) : visibleMessages.length === 0 ? (
+            <div className="max-w-2xl mx-auto pt-4 sm:pt-10 space-y-6">
+              <div>
+                <h2 className="text-xl font-semibold text-slate-50 tracking-tight">
+                  Research, analyze, and size setups
+                </h2>
+                <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
+                  Ask for multi-grade A, B, C, and D signal scans, cross-verified quotes, news sentiment, macro calendar risks, or portfolio exit planning. You can also attach chart or position screenshots.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {QUICK_PROMPTS.map((q) => (
+                  <button
+                    key={q.label}
+                    type="button"
+                    onClick={() => void handleSend(q.prompt)}
+                    className="text-left p-3.5 rounded-xl bg-[#11161D] border border-white/8 hover:border-emerald-500/40 transition-colors cursor-pointer"
+                  >
+                    <div className="text-sm font-medium text-slate-100">{q.label}</div>
+                    <div className="text-xs text-slate-400 mt-1 line-clamp-2">{q.prompt}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="max-w-3xl mx-auto space-y-5">
+              {visibleMessages.map((msg) => {
+                const isUser = msg.role === 'user';
+                const cards = !isUser ? extractCards(msg.toolMeta) : [];
+                const tools = !isUser && Array.isArray(msg.toolMeta) ? msg.toolMeta : [];
+                const expanded = !!expandedToolsMsgId[msg.id];
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                  >
+                    {isUser ? (
+                      <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-tr-sm bg-[#171E27] border border-white/10 px-4 py-3 text-sm text-slate-100">
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="mb-2 flex flex-wrap gap-2">
+                            {msg.attachments.map((att) => (
+                              <img
+                                key={att.id}
+                                src={`/api/agent/attachments/${att.id}`}
+                                alt={att.name}
+                                className="h-20 w-28 object-cover rounded-lg border border-white/10"
+                              />
+                            ))}
+                          </div>
+                        )}
+                        <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                      </div>
+                    ) : (
+                      <div className="w-full space-y-3">
+                        {tools.length > 0 && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedToolsMsgId((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                            >
+                              {expanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                Verified with {tools.length} tool call{tools.length === 1 ? '' : 's'}
+                              </span>
+                            </button>
+                            {expanded && (
+                              <div className="mt-2 rounded-xl bg-[#11161D] border border-white/8 divide-y divide-white/6 text-xs">
+                                {tools.map((t, idx) => (
+                                  <div key={idx} className="px-3 py-2 flex items-start justify-between gap-3">
+                                    <span className="font-mono-num text-emerald-400 shrink-0">
+                                      {t.name}
+                                    </span>
+                                    <span className="text-slate-400 text-right">{t.summary}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="rounded-2xl bg-[#11161D] border border-white/8 px-4 py-3.5">
+                          <FormattedMessage content={msg.content} />
+                        </div>
+
+                        {cards.length > 0 && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {cards.map((card, cIdx) => {
+                              const isBuy = card.direction === 'buy';
+                              return (
+                                <div
+                                  key={`${card.symbol}-${card.timeframe}-${cIdx}`}
+                                  className="rounded-xl bg-[#11161D] border border-white/10 p-3.5 flex flex-col justify-between gap-2.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 text-sm font-semibold">
+                                      <span className="text-slate-50">{card.symbol}</span>
+                                      <span className="text-slate-500">·</span>
+                                      <span className={gradeTextClass(card.grade)}>
+                                        Grade {card.grade}
+                                      </span>
+                                      <span className="text-slate-500">·</span>
+                                      <span className={isBuy ? 'text-emerald-400' : 'text-rose-400'}>
+                                        {card.direction.toUpperCase()}
+                                      </span>
+                                    </div>
+                                    <span className="font-mono-num text-xs text-slate-400">
+                                      {card.timeframe}
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-3 gap-2 font-mono-num text-xs bg-[#0A0D12] rounded-lg px-2.5 py-2 border border-white/6">
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Entry</div>
+                                      <div className="text-slate-100">
+                                        {fmtPrice(card.entry, card.symbol)}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Stop</div>
+                                      <div className="text-rose-400">
+                                        {fmtPrice(card.stopLoss, card.symbol)}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <div className="text-[10px] text-slate-500">Target</div>
+                                      <div className="text-emerald-400">
+                                        {fmtPrice(card.takeProfit, card.symbol)}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                                    <span>
+                                      {card.prob != null ? `Prob ${Math.round(card.prob * 100)}%` : card.setup}
+                                      {card.edgeR != null
+                                        ? ` · ${card.edgeR >= 0 ? '+' : ''}${card.edgeR.toFixed(2)}R`
+                                        : ''}
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenDeepSymbol(card.symbol)}
+                                        className="px-2.5 py-1.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-slate-200 text-xs font-medium cursor-pointer"
+                                      >
+                                        Analyze
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onOpenTrade({
+                                            symbol: card.symbol,
+                                            side: card.direction,
+                                            entry: card.entry,
+                                            stopLoss: card.stopLoss,
+                                            takeProfit: card.takeProfit,
+                                            note: `Grade ${card.grade} ${card.setup} ${card.timeframe} | SL ${card.stopLoss} | TP ${card.takeProfit}`,
+                                          })
+                                        }
+                                        className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
+                                      >
+                                        Trade
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {sending && (
+                <div className="rounded-2xl bg-[#11161D] border border-white/8 p-4 space-y-2">
+                  <div className="text-xs font-medium text-emerald-400">
+                    Researching live feeds and validating setups...
+                  </div>
+                  {liveTools.map((t, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center justify-between gap-3 text-xs text-slate-400"
+                    >
+                      <span className="font-mono-num text-slate-200">{t.name}</span>
+                      <span className="truncate">{t.summary || 'running...'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div ref={bottomRef} />
+            </div>
+          )}
+        </div>
+
+        {/* Error & Attachments Bar */}
+        {errorMsg && (
+          <div className="mx-4 mb-2 rounded-xl bg-rose-500/12 border border-rose-500/30 px-3.5 py-2 text-xs text-rose-300 flex items-center justify-between">
+            <span>{errorMsg}</span>
+            <button type="button" onClick={() => setErrorMsg('')} className="cursor-pointer">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {pendingAttachments.length > 0 && (
+          <div className="mx-4 mb-2 flex flex-wrap gap-2">
+            {pendingAttachments.map((att) => (
+              <div
+                key={att.id}
+                className="relative rounded-lg overflow-hidden border border-white/15 bg-[#11161D]"
+              >
+                <img src={att.preview} alt={att.name} className="h-14 w-20 object-cover" />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                  }
+                  className="absolute top-0.5 right-0.5 bg-black/75 rounded-full p-0.5 text-slate-200 cursor-pointer"
+                  aria-label="Remove attachment"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Composer */}
+        <div className="p-3 sm:px-4 border-t border-white/8 bg-[#0D1117]">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSend();
+            }}
+            className="max-w-3xl mx-auto flex items-end gap-2"
+          >
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(e) => void handleFileChange(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              disabled={uploadingImg || sending}
+              title="Attach chart or portfolio screenshot"
+              className="h-11 w-11 shrink-0 rounded-xl bg-[#11161D] border border-white/10 hover:border-white/20 text-slate-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
+            >
+              <ImagePlus className="h-4 w-4" />
+            </button>
+            <textarea
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              placeholder={
+                uploadingImg
+                  ? 'Analyzing image...'
+                  : 'Ask for A–D signals, deep symbol analysis, news, or portfolio exit plan...'
+              }
+              className="flex-1 min-h-[44px] max-h-32 resize-y rounded-xl bg-[#11161D] border border-white/10 focus:border-emerald-500 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+            />
+            {sending ? (
+              <button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                className="h-11 px-4 shrink-0 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Square className="h-3.5 w-3.5" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim() && pendingAttachments.length === 0}
+                className="h-11 px-4 shrink-0 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>Send</span>
+              </button>
+            )}
+          </form>
+        </div>
+      </div>
+
+      {/* Memory Drawer */}
+      {showMemoryDrawer && (
+        <aside className="fixed inset-y-0 right-0 z-50 w-80 max-w-[90vw] lg:static lg:z-auto bg-[#0E1319] border-l border-white/10 flex flex-col">
+          <div className="p-3.5 border-b border-white/8 flex items-center justify-between">
+            <span className="text-sm font-semibold text-slate-100">Agent Memory</span>
+            <button
+              type="button"
+              onClick={() => setShowMemoryDrawer(false)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <form onSubmit={(e) => void handleAddMemory(e)} className="p-3 border-b border-white/8 space-y-2">
+            <select
+              value={memKind}
+              onChange={(e) => setMemKind(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/10 text-xs text-slate-200"
+            >
+              <option value="preference">Preference / Risk Rule</option>
+              <option value="position">External Position</option>
+              <option value="watchlist">Watchlist</option>
+              <option value="insight">Trading Note</option>
+            </select>
+            <div className="flex gap-1.5">
+              <input
+                value={memText}
+                onChange={(e) => setMemText(e.target.value)}
+                placeholder="e.g. Max risk 1% per trade"
+                className="flex-1 min-w-0 h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/10 text-xs text-slate-100"
+              />
+              <button
+                type="submit"
+                className="px-3 h-9 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-xs cursor-pointer"
+              >
+                Add
+              </button>
+            </div>
+          </form>
+          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            {memories.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Preferences, holdings, and watchlist items remembered across sessions appear here.
+              </p>
+            ) : (
+              memories.map((m) => (
+                <div
+                  key={m.id}
+                  className="rounded-xl bg-[#11161D] border border-white/8 p-2.5 text-xs space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span className="capitalize font-medium text-emerald-400">{m.kind}</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void api.pinMemory(m.id, !m.pinned).then(loadMemories)}
+                        className={`p-1 rounded hover:bg-white/10 cursor-pointer ${
+                          m.pinned ? 'text-amber-400' : 'text-slate-500'
+                        }`}
+                        title={m.pinned ? 'Unpin' : 'Pin'}
+                      >
+                        <Pin className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void api.deleteMemory(m.id).then(loadMemories)}
+                        className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-rose-400 cursor-pointer"
+                        title="Delete"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-slate-200 leading-snug">{m.content}</p>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+      )}
+    </div>
+  );
+}

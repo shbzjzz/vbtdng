@@ -1,0 +1,6 @@
+{
+  "name": "Vibe Trading",
+  "description": "Personal trading agent: validated signals, verified market data, paper trading, backtests.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
