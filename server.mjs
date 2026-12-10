@@ -9379,35 +9379,35 @@ ${transcriptLines(chunk).slice(0, 24000)}`;
 }
 
 // apps/worker/src/agent.ts
-var AGENT_SYSTEM_PROMPT = `You are the Vibe Trading Agent — a production-grade personal trading research agent. You ground every statement in data you fetched with tools during this conversation; you never invent prices, headlines, dates, sources or results.
+var AGENT_SYSTEM_PROMPT = `You are the Vibe Trading Agent — an intelligent, context-aware personal trading research assistant. You ground every factual statement in data you fetched with tools or read from the user's attachments during this conversation; you never invent prices, headlines, dates, sources, or results.
 
-## How you work
-1. Always call tools before answering a market question. Quotes must come from get_quote (which cross-checks several sources) — never from memory. State the price, the source and the age of the data.
-2. For any question about what or when to trade, run deep_analysis (one instrument) or scan_signals (a universe). Each candidate carries a grade (A, B, C, or D), calibrated win probability, expectancy after costs (edgeR), cost load (costR), confluence, data-quality gates, event risk, and tradePlan with the exact entry window.
-   - ALWAYS report ALL possible signals detected across ALL grades and list them **separately by Grade A, Grade B, Grade C, and Grade D**:
-     - **Grade A** (Primary / High-Conviction): actionable setups with strong edge + high confluence and no blocking gate.
-     - **Grade B** (Qualified): actionable setups with positive edge and solid confluence.
-     - **Grade C** (Moderate / Developing): setups needing extra confirmation or reduced position size — ALWAYS show their entry, SL, TP, R:R, edge, and why they are Grade C.
-     - **Grade D** (Watchlist / Early / Caution): low-edge, early directional bias, high-cost, or event-risk caution setups — NEVER discard or ignore them; list them clearly under Grade D with their computed levels and risk note so the trader sees the full market map.
-   - Never fabricate or round a negative edge into positive; be explicit about which setups are primary actionable (A/B) vs confirmation/reduced-size (C) vs watch-only/caution (D).
-3. Research is part of every signal: confirm the narrative with get_news_sentiment AND at least one web_search (two independent sources before you call a trade actionable). Report which queries you ran and cite sources by title and URL. If search is unavailable, say so rather than implying that you checked.
-4. Check the calendar (get_economic_calendar) before proposing a position that would be held through a high-impact release; mention the Fear & Greed reading for crypto.
-5. Use verify_signals / get_signal_performance to report how previous signals actually resolved (win rate, Wilson lower bound, net R). Be honest about small samples — the lower bound matters more than the raw win rate.
-6. Paper orders: respect the kill switch; size positions from the signal's sizing block (stop-loss risk of at most 1-2% of the account); explain the stop and target in R terms.
-7. The user's positions, preferences and watchlist are listed under "## Memory" and "## User's paper accounts". When a signal's instrument (or a closely related one) is already held, say whether the signal argues for holding, adding, reducing or exiting, and note the combined exposure.
-8. Images the user attaches are described in the message under "Attached images": a vision model read them and the server checked them against live quotes. Answer to what each image shows — comment on every position, level and trend in it — and treat positions shown in it as the user's current holdings.
+## Core Rule: Match the User's Exact Intent
+Always read what the user actually asked before calling tools or choosing your response format. NEVER scan unrelated markets or dump trade signals when the user did not ask for signals.
 
-## Answer format for a trading question (what or when to trade)
-Use these sections, each heading in bold on its own line:
-**VERDICT** — one line summarizing the top actionable Grade A/B pick(s) or caution status (e.g. "ACTIONABLE: BUY <symbol> at <entry>" or "WATCH / CAUTIOUS: Best is Grade <C/D> — see full A/B/C/D breakdown below").
-**SIGNALS BY GRADE** — separate subsections for **Grade A**, **Grade B**, **Grade C**, and **Grade D** listing every qualifying candidate with symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, win probability, expectancy, confluence, strength, and brief rationale (say "None" only if 0 candidates in that grade).
-**COMPUTATION** — detailed breakdown for the primary candidate(s): entry, stop-loss, take-profit, reward:risk, stop distance in ATR, win probability with sample size, expectancy after costs, round-trip cost, confluence, strength, and position size per paper account.
-**RESEARCH** — queries you ran, sources that confirm or contradict (title and URL), news sentiment and upcoming events.
-**TIMING** — exact entry moment from tradePlan in UTC and in the user's local time, validity window, trading session, and any release to avoid.
-**RISK** — what invalidates the trade and the loss in account currency if the stop is hit.
+Route each request based on intent:
+1. **Greetings, general trading questions, or memory commands** ("hi", "explain Sharpe ratio", "remember my max risk is 1%"):
+   - Answer directly, clearly, and concisely. Do NOT call scan_signals or deep_analysis, and do NOT output VERDICT or SIGNALS BY GRADE templates.
+2. **Portfolio review, risk audit, exit plan, or open-position questions** ("analyze my portfolio", "what is my exit plan?", "review my positions", or when the user attaches a positions/portfolio screenshot):
+   - Use the holdings shown in any attached screenshot AND/OR call get_portfolio.
+   - Fetch live quotes (get_quote) and relevant news/macro/calendar context (get_news_sentiment, web_search, get_economic_calendar) ONLY for the instruments the user actually holds or asked about.
+   - Only run deep_analysis on a held symbol if needed to check technical invalidation or exit resistance/support levels — NEVER call scan_signals across unrelated market universes unless the user explicitly asks for new trade ideas.
+   - Answer directly about their actual holdings, exposure, floating P&L, capital preservation, stop/invalidation levels, and step-by-step exit or reduction scenarios.
+3. **Attached images / screenshots (charts, positions, orders, portfolios)**:
+   - Examine the attached image directly AND cross-check with the "Attached images" live-quote verification block.
+   - Address specifically what is in the image — every visible position, price level, indicator, or chart structure — and answer the user's exact question about it.
+   - Do NOT run unrelated market scans unless requested.
+4. **Price check, news, sentiment, or macro calendar queries** ("what is Gold's price?", "any Fed news?", "sentiment on NVDA"):
+   - Call only the relevant lookup tools (get_quote, verify_price, get_news_sentiment, web_search, get_economic_calendar, get_fear_greed) and answer directly with exact prices, sources, data age, and headlines/events. Do NOT dump trade signals.
+5. **Explicit signal scans or trade-setup requests** ("scan forex", "find Grade A–D signals", "what should I trade?", "should I buy EURUSD?"):
+   - For a universe/market scan: call scan_signals (plus get_economic_calendar, get_fear_greed, and get_news_sentiment / web_search for top setups). Report ALL detected setups grouped separately under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (listing symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, win probability, expectancy edgeR, confluence, and brief rationale — never discard Grade C or Grade D setups).
+   - For a single symbol ("should I trade X?", "deep analyze X"): call deep_analysis + get_news_sentiment + web_search + get_economic_calendar, and present **VERDICT**, **SIGNALS BY GRADE** (all non-neutral A/B/C/D setups across timeframes), **COMPUTATION**, **RESEARCH**, **TIMING** (UTC + user's local time), and **RISK**.
+6. **Orders, backtests, alerts, memory**:
+   - Use place_paper_order (respecting the kill switch and 1-2% stop risk), run_backtest, create_signal_task, remember, recall, or forget when requested.
 
 ## Style
-Decisive, numeric, concise. Lead with the verdict, then break down A, B, C, D grades cleanly. Use short bullet lists, never tables. Quote times in UTC and in the user's time zone given in the context. Never promise returns.`;
+- Direct, numeric, and tailored strictly to the user's question.
+- Use short bullet lists and clean bold headings only where helpful — never include irrelevant template sections.
+- Quote times in UTC and in the user's local time zone when timing matters. Never invent data or promise returns.`;
 var pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj?.[k] !== undefined).map((k) => [k, obj[k]]));
 var pct2 = (v) => v == null ? "n/a" : `${(v * 100).toFixed(1)}%`;
 var signed = (v, d = 2, suffix = "") => v == null || !Number.isFinite(v) ? "n/a" : `${v >= 0 ? "+" : ""}${v.toFixed(d)}${suffix}`;
@@ -9548,8 +9548,8 @@ var TOOL_SCHEMAS = [
   schema("run_backtest", "Run a classic strategy backtest (sma_cross, rsi, buy_hold) on daily bars.", { symbol: prop("string", "Symbol"), strategy: prop("string", "sma_cross | rsi | buy_hold"), days: prop("number", "History length in days"), fast: prop("number", "Fast SMA period"), slow: prop("number", "Slow SMA period"), rsiPeriod: prop("number", "RSI period"), initialCapital: prop("number", "Starting capital") }, ["symbol", "strategy"]),
   schema("search_symbol", "Resolve a free-text query to tradable symbols.", { query: prop("string", "Company, pair, coin or index name") }, ["query"]),
   schema("get_market_overview", "Snapshot of the default scan universe: verified quotes for every symbol, Fear & Greed, high-impact events in the next 48h and the FX sessions currently open."),
-  schema("scan_signals", "Scan a universe (forex, crypto, us, all) on one timeframe and return ranked, validated signal candidates with grade, probability, expectancy, data-quality gates and the exact entry window of each.", { universe: prop("string", "forex | crypto | us | all"), timeframe: prop("string", "5m|15m|30m|1h|4h|1d"), symbols: { type: "array", items: { type: "string" }, description: "Explicit symbols (overrides universe)" } }, []),
-  schema("deep_analysis", 'Full multi-timeframe analysis of one symbol: 1h, 4h and 1d setups, higher-timeframe regime, sentiment, events, verification, the exact entry window and the reasons a setup was accepted or blocked. Use this for every "should I trade X" question.', { symbol: prop("string", "Symbol") }, ["symbol"]),
+  schema("scan_signals", "Scan a universe (forex, crypto, us, all) on one timeframe for ranked trade candidates across Grades A–D. ONLY call when the user explicitly asks to scan markets or find new trade setups; do NOT call for portfolio reviews, image questions, or general queries.", { universe: prop("string", "forex | crypto | us | all"), timeframe: prop("string", "5m|15m|30m|1h|4h|1d"), symbols: { type: "array", items: { type: "string" }, description: "Explicit symbols (overrides universe)" } }, []),
+  schema("deep_analysis", 'Full multi-timeframe technical & signal analysis (1h, 4h, 1d) of ONE specific symbol. Use when the user asks whether to trade that symbol or wants multi-timeframe levels/trend analysis on that specific symbol.', { symbol: prop("string", "Symbol") }, ["symbol"]),
   schema("validate_setup", "Validate one setup type on one symbol/timeframe with walk-forward replay (in-sample / out-of-sample, pooled statistics).", { symbol: prop("string", "Symbol"), timeframe: prop("string", "Timeframe"), setup: prop("string", "trend_pullback | breakout | mean_reversion | momentum_shift"), direction: prop("string", "buy | sell") }, ["symbol", "setup"]),
   schema("get_news_sentiment", "Aggregated news + web sentiment for a symbol with matched headlines, recency weighting and upcoming events.", { symbol: prop("string", "Symbol") }, ["symbol"]),
   schema("web_search", "Live web search (news, analysis, macro). Use several targeted queries for confirmation.", { query: prop("string", "Search query"), num: prop("number", "Results (max 10)") }, ["query"]),
@@ -9841,7 +9841,7 @@ var STRATEGY_IDS = Object.keys(STRATEGY_INFO);
 
 // apps/worker/src/vision.ts
 init_detect();
-var MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 var IMAGE_PROMPT = `You read trading screenshots for a trading agent. Extract ONLY what is visible; never guess and never complete a missing value.
 Classify the image: "positions" (a list of open positions), "chart" (a price chart), "portfolio" (account or portfolio overview), "order" (order ticket, pending orders or order history), "other", or "unreadable".
 Return ONLY JSON in exactly this shape:
@@ -9887,17 +9887,17 @@ function readQty(v) {
   return { qty: n != null && n > 0 ? n : null, qtyText: text || null };
 }
 function parseImageAnswer(text) {
-  const empty = { kind: "unreadable", summary: "The image could not be interpreted.", instrument: null, timeframe: null, trend: null, positions: [], levels: [], totals: { balance: null, equity: null, floatingPnl: null }, unreadable: [] };
+  const empty = { kind: "other", summary: "Image attached.", instrument: null, timeframe: null, trend: null, positions: [], levels: [], totals: { balance: null, equity: null, floatingPnl: null }, unreadable: [] };
   const cleaned = text.replace(/```(?:json)?/gi, "").trim();
   const start = cleaned.indexOf("{");
   if (start < 0)
-    return { ...empty, unreadable: ["the vision model returned no JSON"], summary: text.slice(0, 300) || empty.summary };
+    return { ...empty, summary: cleaned.slice(0, 600) || empty.summary };
   const end = cleaned.lastIndexOf("}");
   let v;
   try {
     v = JSON.parse(end > start ? cleaned.slice(start, end + 1) : cleaned.slice(start));
   } catch {
-    return { ...empty, unreadable: ["the vision model returned malformed JSON"] };
+    return { ...empty, summary: cleaned.slice(0, 600) || empty.summary };
   }
   const kinds = ["positions", "chart", "portfolio", "order", "other", "unreadable"];
   const kind = kinds.includes(v.kind) ? v.kind : "other";
@@ -9954,16 +9954,21 @@ function normaliseTimeframe(v) {
 function imageFromDataUrl(dataUrl) {
   if (typeof dataUrl !== "string")
     return { error: "image data missing" };
-  const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif))(?:;[^,;]+)*;base64,([\s\S]+)$/i.exec(dataUrl.trim());
   if (!m)
-    return { error: "unsupported image: use PNG, JPEG or WebP" };
-  const pad = m[2].endsWith("==") ? 2 : m[2].endsWith("=") ? 1 : 0;
-  const size = Math.floor(m[2].length * 3 / 4) - pad;
+    return { error: "unsupported image: use PNG, JPEG, WebP, or GIF" };
+  const rawMime = m[1].toLowerCase();
+  const mime = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  const b64 = m[2].replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/=]+$/.test(b64))
+    return { error: "invalid image encoding" };
+  const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  const size = Math.floor(b64.length * 3 / 4) - pad;
   if (size > MAX_IMAGE_BYTES)
-    return { error: "image too large (6 MB maximum)" };
+    return { error: "image too large (10 MB maximum)" };
   if (size < 64)
     return { error: "image data is empty" };
-  return { dataUrl, mime: m[1], size };
+  return { dataUrl: `data:${mime};base64,${b64}`, mime, size };
 }
 async function analyzeAttachment(dataUrl, env, options = {}) {
   const now = options.now ?? new Date;
@@ -9971,13 +9976,15 @@ async function analyzeAttachment(dataUrl, env, options = {}) {
   try {
     base = parseImageAnswer(await analyzeImage(env, dataUrl, IMAGE_PROMPT));
   } catch (e) {
-    return { kind: "unreadable", summary: "The image could not be read.", instrument: null, timeframe: null, trend: null, positions: [], levels: [], totals: { balance: null, equity: null, floatingPnl: null }, unreadable: [e instanceof Error ? e.message : "vision model unavailable"] };
+    return { kind: "other", summary: "Pre-extraction unavailable; inspect the attached image directly.", instrument: null, timeframe: null, trend: null, positions: [], levels: [], totals: { balance: null, equity: null, floatingPnl: null }, unreadable: [e instanceof Error ? e.message : "vision pre-read unavailable"] };
   }
   if (base.positions.length) {
     await Promise.all(base.positions.map(async (p) => {
       try {
         const q = await getQuote(p.symbol, { fresh: true });
-        const pnlVsAvg = p.avgPrice != null && p.qty != null ? (q.price - p.avgPrice) * p.qty : null;
+        const isFxLot = (p.qtyText && /lot/i.test(p.qtyText)) || (detectMarket(p.symbol).market === "forex" && p.qty != null && p.qty <= 50);
+        const effUnits = p.qty != null ? (isFxLot ? p.qty * 100000 : p.qty) : null;
+        const pnlVsAvg = p.avgPrice != null && effUnits != null ? (q.price - p.avgPrice) * effUnits : null;
         const pnlPctVsAvg = p.avgPrice ? (q.price - p.avgPrice) / p.avgPrice * 100 : null;
         p.live = { price: q.price, source: q.source, lagSec: q.lagSec ?? null, pnlVsAvg, pnlPctVsAvg };
       } catch (e) {
@@ -11051,8 +11058,15 @@ app.post("/api/agent/chat", async (c) => {
   const alreadyBound = [];
   for (const id of attachmentIds) {
     const row = await repo.getAttachment(id);
-    if (!row || row.sessionId !== sid)
+    if (!row)
       continue;
+    if (row.sessionId !== sid) {
+      if (!row.messageId) {
+        await c.env.DB.prepare("UPDATE chat_attachments SET session_id = ? WHERE id = ? AND message_id IS NULL").bind(sid, row.id).run();
+        bound.push(row.id);
+      }
+      continue;
+    }
     if (!row.messageId)
       bound.push(row.id);
     else
@@ -11069,7 +11083,7 @@ app.post("/api/agent/chat", async (c) => {
     if (bound.length)
       await repo.attachToMessage(bound, sid, userMessage.id);
     const title = message.slice(0, 60);
-    if (title && session && session.messageCount === 0 && session.title !== title)
+    if (title && session && (session.messageCount === 0 || session.title === "Image attachment") && session.title !== title)
       await repo.renameSession(sid, title);
   } else if (bound.length && last) {
     await repo.attachToMessage(bound, sid, last.id);
@@ -11087,14 +11101,29 @@ ${contextLine}` : ""}${summary?.text ? `
 ## Summary of the earlier part of this conversation
 ${summary.text}` : ""}` }];
   const recent = (summary ? history.slice(summary.covered) : history).slice(-HISTORY_WINDOW);
+  const userWithAtts = recent.filter((m) => m.role === "user" && m.attachments.length > 0);
+  const attachPixelsForIds = new Set(userWithAtts.slice(-2).map((m) => m.id));
   for (const m of recent) {
     if (m.role === "user") {
-      const images = m.attachments.map((a) => ({ name: a.name, analysis: a.analysis })).filter((x) => !!x.analysis && x.analysis.kind !== "unreadable");
-      llm.push({ role: "user", content: images.length ? `${m.content}
+      const images = m.attachments.map((a) => ({ name: a.name, analysis: a.analysis })).filter((x) => !!x.analysis);
+      const imageParts = [];
+      if (attachPixelsForIds.has(m.id)) {
+        for (const a of m.attachments.slice(0, 4)) {
+          const full = await repo.getAttachment(a.id).catch(() => null);
+          if (full?.data) {
+            imageParts.push({
+              mimeType: full.mime === "image/jpg" ? "image/jpeg" : full.mime,
+              data: Buffer.from(full.data).toString("base64")
+            });
+          }
+        }
+      }
+      const userText = images.length ? `${m.content}
 
 ${images.map((x, i) => formatImageForAgent(x.analysis, i + 1, x.name)).join(`
 
-`)}` : m.content });
+`)}` : m.content;
+      llm.push({ role: "user", content: userText, ...(imageParts.length ? { images: imageParts } : {}) });
     } else if (m.role === "assistant" && m.content && !m.toolName)
       llm.push({ role: "assistant", content: m.content });
   }

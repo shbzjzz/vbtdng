@@ -40,18 +40,22 @@ interface AgentViewProps {
 const QUICK_PROMPTS = [
   {
     label: 'Scan Forex A–D Grades',
+    subtitle: 'All setups with entry, SL & TP',
     prompt: 'Scan forex 1h signals and show all Grade A, B, C, and D setups separately with entry, SL, and TP.',
   },
   {
     label: 'Deep Analyze EURUSD',
+    subtitle: '15m–1d confluence, news & timing',
     prompt: 'Run a full multi-timeframe deep analysis on EURUSD=X including sentiment, calendar events, and entry window.',
   },
   {
     label: 'Crypto & Fear/Greed',
+    subtitle: '4h setups + macro sentiment',
     prompt: 'Scan crypto 4h signals and check the current Crypto Fear & Greed index and macro headlines.',
   },
   {
     label: 'Audit Paper Portfolio',
+    subtitle: 'Exposure, P&L & exit plan',
     prompt: 'Review my paper portfolio positions, unrealized P&L, exposure, and suggest exit or risk adjustments.',
   },
 ];
@@ -133,6 +137,57 @@ function FormattedMessage({ content }: { content: string }) {
   );
 }
 
+interface PendingAttachment {
+  tempId: string;
+  id: string | null;
+  name: string;
+  preview: string;
+  status: 'uploading' | 'ready' | 'error';
+  error?: string;
+}
+
+async function prepareImageDataUrl(file: File): Promise<string> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image'));
+    reader.readAsDataURL(file);
+  });
+
+  // Keep small PNG/JPEG/WebP files crisp without re-encoding unless oversized or unusual format
+  const supported = /^data:image\/(?:png|jpeg|webp);base64,/i.test(rawDataUrl);
+  if (supported && file.size <= 1_800_000) {
+    return rawDataUrl;
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode image'));
+      el.src = objectUrl;
+    });
+    const maxEdge = 1600;
+    const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const w = Math.max(1, Math.round((img.naturalWidth || 800) * scale));
+    const h = Math.max(1, Math.round((img.naturalHeight || 600) * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return rawDataUrl;
+    ctx.drawImage(img, 0, 0, w, h);
+    const png = canvas.toDataURL('image/png');
+    if (png.length < 2_400_000) return png;
+    return canvas.toDataURL('image/jpeg', 0.88);
+  } catch {
+    return rawDataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -145,9 +200,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const [liveTools, setLiveTools] = useState<Array<{ name: string; summary?: string; done: boolean }>>([]);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const [pendingAttachments, setPendingAttachments] = useState<
-    Array<{ id: string; name: string; preview: string }>
-  >([]);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [uploadingImg, setUploadingImg] = useState(false);
 
   const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
@@ -162,6 +215,10 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const uploadPromisesRef = useRef<Map<string, Promise<{ id: string; sessionId: string } | null>>>(
+    new Map(),
+  );
+  const skipNextFetchRef = useRef<string | null>(null);
 
   const refreshSessions = async (selectId?: string) => {
     try {
@@ -195,8 +252,27 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   }, []);
 
   useEffect(() => {
+    if (!showSessionsDrawer && !showMemoryDrawer) return;
+    const handleBack = (e: Event) => {
+      if (showMemoryDrawer) {
+        e.preventDefault();
+        setShowMemoryDrawer(false);
+      } else if (showSessionsDrawer) {
+        e.preventDefault();
+        setShowSessionsDrawer(false);
+      }
+    };
+    window.addEventListener('vibe:back', handleBack);
+    return () => window.removeEventListener('vibe:back', handleBack);
+  }, [showSessionsDrawer, showMemoryDrawer]);
+
+  useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
+      return;
+    }
+    if (skipNextFetchRef.current === activeSessionId) {
+      skipNextFetchRef.current = null;
       return;
     }
     let cancelled = false;
@@ -228,38 +304,80 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   };
 
   const handleSend = async (promptOverride?: string) => {
-    const text = (promptOverride ?? input).trim();
-    if ((!text && pendingAttachments.length === 0) || sending) return;
+    const rawText = (promptOverride ?? input).trim();
+    const hasPending = pendingAttachments.length > 0;
+    if ((!rawText && !hasPending) || sending) return;
     setErrorMsg('');
     if (!promptOverride) setInput('');
     setSending(true);
     setLiveTools([]);
 
+    const currentSnapshot = [...pendingAttachments];
+    const tempUserMsgId = `tmp_u_${Date.now()}`;
     const tempUserMsg: ChatMessage = {
-      id: `tmp_u_${Date.now()}`,
+      id: tempUserMsgId,
       sessionId: activeSessionId || 'pending',
       role: 'user',
-      content: text || '(attached an image)',
+      content: rawText || '(attached an image)',
       createdAt: new Date().toISOString(),
+      attachments: currentSnapshot.map((a) => ({
+        id: a.id || a.tempId,
+        name: a.name,
+        mime: 'image/png',
+        size: 0,
+        previewUrl: a.preview,
+      })),
     };
     setMessages((prev) => [...prev, tempUserMsg]);
 
+    // Await any in-flight image uploads so attachmentIds are guaranteed ready before sending
+    let effectiveSessionId = activeSessionId;
+    const readyAttachmentIds: string[] = [];
+    for (const att of currentSnapshot) {
+      if (att.id) {
+        readyAttachmentIds.push(att.id);
+        continue;
+      }
+      const inFlight = uploadPromisesRef.current.get(att.tempId);
+      if (inFlight) {
+        const res = await inFlight;
+        if (res?.id) {
+          readyAttachmentIds.push(res.id);
+          if (!effectiveSessionId && res.sessionId) {
+            effectiveSessionId = res.sessionId;
+          }
+        }
+      }
+    }
+
+    if (!rawText && readyAttachmentIds.length === 0) {
+      setSending(false);
+      setMessages((prev) => prev.filter((m) => m.id !== tempUserMsgId));
+      setErrorMsg('Image could not be uploaded. Please retry attaching the image.');
+      return;
+    }
+
+    setPendingAttachments([]);
+
     const controller = new AbortController();
     abortRef.current = controller;
-    let resolvedSessionId = activeSessionId;
+    let resolvedSessionId = effectiveSessionId;
 
     try {
       await streamAgentChat(
         {
-          sessionId: activeSessionId,
-          message: text,
-          attachmentIds: pendingAttachments.map((a) => a.id),
+          sessionId: effectiveSessionId,
+          message: rawText,
+          attachmentIds: readyAttachmentIds,
           appContext: { view: 'agent' },
         },
         {
           onStart: (sid) => {
             resolvedSessionId = sid;
-            setActiveSessionId(sid);
+            if (sid && sid !== activeSessionId) {
+              skipNextFetchRef.current = sid;
+              setActiveSessionId(sid);
+            }
           },
           onToolStart: (ev) => {
             setLiveTools((prev) => [...prev, { name: ev.name, done: false }]);
@@ -275,7 +393,6 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           },
           onDone: (ev) => {
             resolvedSessionId = ev.sessionId;
-            setPendingAttachments([]);
             setLiveTools([]);
             const assistantMsg: ChatMessage = {
               id: ev.messageId || `tmp_a_${Date.now()}`,
@@ -286,6 +403,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
               toolMeta: ev.toolTrace,
             };
             setMessages((prev) => [...prev, assistantMsg]);
+            if (ev.sessionId) {
+              skipNextFetchRef.current = ev.sessionId;
+            }
             void refreshSessions(ev.sessionId);
             void loadMemories();
           },
@@ -314,38 +434,70 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
-      setErrorMsg('Please attach a PNG, JPEG, or WebP image.');
+    const isImageFile =
+      file.type.startsWith('image/') ||
+      /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/i.test(file.name);
+    if (!isImageFile) {
+      setErrorMsg('Please attach a valid image file (PNG, JPEG, WebP, or GIF).');
       return;
     }
+
+    const tempId = `att_tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setUploadingImg(true);
     setErrorMsg('');
+
+    let dataUrl = '';
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read image'));
-        reader.readAsDataURL(file);
-      });
-      const res = await api.uploadAttachment({
+      dataUrl = await prepareImageDataUrl(file);
+    } catch (err) {
+      setUploadingImg(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Could not read image');
+      return;
+    }
+
+    setPendingAttachments((prev) => [
+      ...prev,
+      { tempId, id: null, name: file.name, preview: dataUrl, status: 'uploading' },
+    ]);
+
+    const uploadPromise = api
+      .uploadAttachment({
         sessionId: activeSessionId,
         name: file.name,
         dataUrl,
+      })
+      .then((res) => {
+        if (!activeSessionId && res.sessionId) {
+          skipNextFetchRef.current = res.sessionId;
+          setActiveSessionId(res.sessionId);
+          void refreshSessions(res.sessionId);
+        }
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.tempId === tempId ? { ...item, id: res.id, status: 'ready' } : item,
+          ),
+        );
+        void loadMemories();
+        return { id: res.id, sessionId: res.sessionId };
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Image upload failed';
+        setErrorMsg(msg);
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.tempId === tempId ? { ...item, status: 'error', error: msg } : item,
+          ),
+        );
+        return null;
+      })
+      .finally(() => {
+        uploadPromisesRef.current.delete(tempId);
+        if (uploadPromisesRef.current.size === 0) {
+          setUploadingImg(false);
+        }
       });
-      if (!activeSessionId && res.sessionId) {
-        setActiveSessionId(res.sessionId);
-        void refreshSessions(res.sessionId);
-      }
-      setPendingAttachments((prev) => [
-        ...prev,
-        { id: res.id, name: res.name, preview: dataUrl },
-      ]);
-      void loadMemories();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Image upload failed');
-    } finally {
-      setUploadingImg(false);
-    }
+
+    uploadPromisesRef.current.set(tempId, uploadPromise);
   };
 
   const handleDeleteSession = async (id: string) => {
@@ -416,7 +568,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           <X className="h-4 w-4" />
         </button>
       </div>
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+      <div className="flex-1 min-h-0 overflow-y-auto scroll-touch p-2 space-y-1">
         {loadingSessions ? (
           <div className="p-3 text-xs text-slate-500">Loading history...</div>
         ) : sessions.length === 0 ? (
@@ -513,9 +665,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
       )}
 
       {/* Main Chat Column */}
-      <div className="flex-1 min-w-0 flex flex-col bg-[#0A0D12]">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#0A0D12]">
         {/* Sub-toolbar */}
-        <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-white/8 bg-[#0D1117]">
+        <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2 border-b border-white/8 bg-[#0D1117]">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
@@ -556,17 +708,17 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         </div>
 
         {/* Thread Scroll Area */}
-        <div className="flex-1 overflow-y-auto px-4 py-5 space-y-5">
+        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-touch px-4 py-4 space-y-4">
           {loadingMsgs ? (
             <div className="text-xs text-slate-500 text-center py-10">Loading conversation...</div>
           ) : visibleMessages.length === 0 ? (
-            <div className="max-w-2xl mx-auto pt-4 sm:pt-10 space-y-6">
+            <div className="max-w-2xl mx-auto pt-2 sm:pt-8 space-y-5">
               <div>
-                <h2 className="text-xl font-semibold text-slate-50 tracking-tight">
+                <h2 className="text-lg sm:text-xl font-semibold text-slate-50 tracking-tight">
                   Research, analyze, and size setups
                 </h2>
-                <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
-                  Ask for multi-grade A, B, C, and D signal scans, cross-verified quotes, news sentiment, macro calendar risks, or portfolio exit planning. You can also attach chart or position screenshots.
+                <p className="text-xs sm:text-sm text-slate-400 mt-1 leading-relaxed">
+                  Scan A–D signals, check multi-timeframe confluence, verify news &amp; macro risks, or upload chart screenshots.
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -575,10 +727,10 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                     key={q.label}
                     type="button"
                     onClick={() => void handleSend(q.prompt)}
-                    className="text-left p-3.5 rounded-xl bg-[#11161D] border border-white/8 hover:border-emerald-500/40 transition-colors cursor-pointer"
+                    className="text-left px-3.5 py-3 rounded-xl bg-[#11161D] border border-white/8 hover:border-emerald-500/40 transition-colors cursor-pointer"
                   >
                     <div className="text-sm font-medium text-slate-100">{q.label}</div>
-                    <div className="text-xs text-slate-400 mt-1 line-clamp-2">{q.prompt}</div>
+                    <div className="text-xs text-slate-400 mt-0.5">{q.subtitle}</div>
                   </button>
                 ))}
               </div>
@@ -603,9 +755,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                             {msg.attachments.map((att) => (
                               <img
                                 key={att.id}
-                                src={`/api/agent/attachments/${att.id}`}
+                                src={att.previewUrl || `/api/agent/attachments/${att.id}`}
                                 alt={att.name}
-                                className="h-20 w-28 object-cover rounded-lg border border-white/10"
+                                className="h-24 w-32 object-cover rounded-lg border border-white/10"
                               />
                             ))}
                           </div>
@@ -780,14 +932,26 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           <div className="mx-4 mb-2 flex flex-wrap gap-2">
             {pendingAttachments.map((att) => (
               <div
-                key={att.id}
-                className="relative rounded-lg overflow-hidden border border-white/15 bg-[#11161D]"
+                key={att.tempId}
+                className={`relative rounded-lg overflow-hidden border bg-[#11161D] ${
+                  att.status === 'error' ? 'border-rose-500/60' : 'border-white/15'
+                }`}
               >
                 <img src={att.preview} alt={att.name} className="h-14 w-20 object-cover" />
+                {att.status === 'uploading' && (
+                  <div className="absolute inset-x-0 bottom-0 bg-black/75 text-[10px] text-emerald-300 text-center py-0.5">
+                    Reading...
+                  </div>
+                )}
+                {att.status === 'error' && (
+                  <div className="absolute inset-x-0 bottom-0 bg-rose-950/90 text-[10px] text-rose-200 text-center py-0.5">
+                    Failed
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() =>
-                    setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                    setPendingAttachments((prev) => prev.filter((x) => x.tempId !== att.tempId))
                   }
                   className="absolute top-0.5 right-0.5 bg-black/75 rounded-full p-0.5 text-slate-200 cursor-pointer"
                   aria-label="Remove attachment"
@@ -800,7 +964,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         )}
 
         {/* Composer */}
-        <div className="p-3 sm:px-4 border-t border-white/8 bg-[#0D1117]">
+        <div className="shrink-0 p-2.5 sm:px-4 border-t border-white/8 bg-[#0D1117]">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -811,14 +975,14 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
             <input
               ref={fileRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp"
+              accept="image/*"
               onChange={(e) => void handleFileChange(e)}
               className="hidden"
             />
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
-              disabled={uploadingImg || sending}
+              disabled={sending}
               title="Attach chart or portfolio screenshot"
               className="h-11 w-11 shrink-0 rounded-xl bg-[#11161D] border border-white/10 hover:border-white/20 text-slate-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
             >
@@ -836,10 +1000,10 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
               }}
               placeholder={
                 uploadingImg
-                  ? 'Analyzing image...'
-                  : 'Ask for A–D signals, deep symbol analysis, news, or portfolio exit plan...'
+                  ? 'Reading attached image...'
+                  : 'Ask about your portfolio, chart, signals, or market...'
               }
-              className="flex-1 min-h-[44px] max-h-32 resize-y rounded-xl bg-[#11161D] border border-white/10 focus:border-emerald-500 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              className="flex-1 min-h-[44px] max-h-28 resize-none rounded-xl bg-[#11161D] border border-white/10 focus:border-emerald-500 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
             {sending ? (
               <button
@@ -866,7 +1030,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
       {/* Memory Drawer */}
       {showMemoryDrawer && (
-        <aside className="fixed inset-y-0 right-0 z-50 w-80 max-w-[90vw] lg:static lg:z-auto bg-[#0E1319] border-l border-white/10 flex flex-col">
+        <aside className="fixed inset-y-0 right-0 z-50 w-80 max-w-[90vw] lg:static lg:z-auto bg-[#0E1319] border-l border-white/10 flex flex-col min-h-0">
           <div className="p-3.5 border-b border-white/8 flex items-center justify-between">
             <span className="text-sm font-semibold text-slate-100">Agent Memory</span>
             <button
@@ -903,7 +1067,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
               </button>
             </div>
           </form>
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          <div className="flex-1 min-h-0 overflow-y-auto scroll-touch p-3 space-y-2">
             {memories.length === 0 ? (
               <p className="text-xs text-slate-500">
                 Preferences, holdings, and watchlist items remembered across sessions appear here.

@@ -40,8 +40,16 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
         setOpen(false);
       }
     };
+    const handleBack = (e: Event) => {
+      e.preventDefault();
+      setOpen(false);
+    };
     document.addEventListener('mousedown', handleClick);
-    return () => document.removeEventListener('mousedown', handleClick);
+    window.addEventListener('vibe:back', handleBack);
+    return () => {
+      document.removeEventListener('mousedown', handleClick);
+      window.removeEventListener('vibe:back', handleBack);
+    };
   }, [open]);
 
   const handleMarkAll = async () => {
@@ -126,7 +134,7 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-white/6">
+          <div className="flex-1 min-h-0 overflow-y-auto scroll-touch divide-y divide-white/6">
             {loading && items.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400">Loading alerts...</div>
             ) : items.length === 0 ? (

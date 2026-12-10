@@ -16,6 +16,10 @@
   body,
   #root {
     height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -39,7 +43,18 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-/* Subtle custom scrollbars for dark terminal surfaces */
+.scroll-touch {
+  -webkit-overflow-scrolling: touch;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

@@ -75,7 +75,7 @@ export function BacktestView() {
   }, [activeRun]);
 
   return (
-    <div className="max-w-7xl mx-auto p-4 sm:p-6 space-y-5">
+    <div className="max-w-7xl mx-auto p-4 sm:p-6 pb-8 space-y-5">
       <form
         onSubmit={(e) => void handleRun(e)}
         className="rounded-xl bg-[#11161D] border border-white/8 p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 items-end"

@@ -23,6 +23,7 @@ export function SettingsView({
   const [connEnv, setConnEnv] = useState<'paper' | 'live'>('paper');
   const [creds, setCreds] = useState<Record<string, string>>({});
   const [statusMsg, setStatusMsg] = useState('');
+  const [showAddForm, setShowAddForm] = useState(false);
 
   const loadData = async () => {
     try {
@@ -65,6 +66,7 @@ export function SettingsView({
       });
       setConnName('');
       setCreds({});
+      setShowAddForm(false);
       setStatusMsg('Connection saved securely.');
       void loadData();
     } catch (err) {
@@ -73,9 +75,9 @@ export function SettingsView({
   };
 
   return (
-    <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-6">
+    <div className="max-w-4xl mx-auto p-4 sm:p-6 pb-8 space-y-5">
       {/* Trading Kill Switch */}
-      <section className="rounded-xl bg-[#11161D] border border-white/8 p-5 flex flex-wrap items-center justify-between gap-4">
+      <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             {killSwitchEngaged ? (
@@ -88,7 +90,7 @@ export function SettingsView({
           <p className="text-xs text-slate-400">
             {killSwitchEngaged
               ? 'Order execution and broker connection tests are currently halted.'
-              : 'Normal operation: paper execution and scheduled monitoring are enabled.'}
+              : 'Paper execution and scheduled monitoring are active.'}
           </p>
         </div>
         <button
@@ -105,16 +107,28 @@ export function SettingsView({
       </section>
 
       {/* Broker Connections Vault */}
-      <section className="rounded-xl bg-[#11161D] border border-white/8 p-5 space-y-4">
-        <div>
-          <h3 className="text-sm font-semibold text-slate-100">Broker Connections</h3>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Encrypted API credentials scoped strictly to your account.
-          </p>
+      <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Broker Connections</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Encrypted credentials scoped strictly to your account.
+            </p>
+          </div>
+          {brokers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAddForm(!showAddForm)}
+              className="h-9 px-3.5 rounded-lg bg-[#171E27] hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{showAddForm ? 'Cancel' : 'Add Broker'}</span>
+            </button>
+          )}
         </div>
 
-        {brokers.length > 0 && (
-          <form onSubmit={(e) => void handleCreateConnection(e)} className="space-y-3 pt-1">
+        {showAddForm && brokers.length > 0 && (
+          <form onSubmit={(e) => void handleCreateConnection(e)} className="space-y-3 pt-2 border-t border-white/8">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Broker</label>

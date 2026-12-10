@@ -38,8 +38,8 @@ export function AuthScreen({ initialRegister = false, onAuthenticated }: AuthScr
   };
 
   return (
-    <div className="min-h-screen bg-[#0A0D12] text-slate-100 flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-[#11161D] border border-white/10 rounded-2xl p-6 sm:p-8">
+    <div className="fixed inset-0 overflow-y-auto scroll-touch bg-[#0A0D12] text-slate-100 flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-[#11161D] border border-white/10 rounded-2xl p-6 sm:p-8 my-auto">
         <div className="flex items-center gap-3 mb-6">
           <div className="h-10 w-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
             <CandlestickChart className="h-5 w-5" />

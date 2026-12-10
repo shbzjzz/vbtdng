@@ -283,6 +283,7 @@ export interface ChatAttachment {
   name: string;
   mime: string;
   size: number;
+  previewUrl?: string;
   createdAt?: string;
   analysis?: {
     kind?: string;

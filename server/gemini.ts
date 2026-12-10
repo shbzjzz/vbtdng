@@ -1,9 +1,15 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import type { Content, FunctionDeclaration, Part, Schema } from "@google/genai";
 
+export interface ChatImagePart {
+  mimeType: string;
+  data: string;
+}
+
 export interface ChatMessage {
   role: string;
   content: string | null;
+  images?: ChatImagePart[];
   tool_calls?: ToolCallResult[];
   tool_call_id?: string;
   name?: string;
@@ -256,9 +262,23 @@ function buildContents(
     }
 
     if (m.role === "user") {
+      const userParts: Part[] = [];
+      if (Array.isArray(m.images)) {
+        for (const img of m.images) {
+          if (img?.mimeType && img?.data) {
+            userParts.push({
+              inlineData: {
+                mimeType: img.mimeType,
+                data: img.data,
+              },
+            });
+          }
+        }
+      }
+      userParts.push({ text: m.content ?? "" });
       rawContents.push({
         role: "user",
-        parts: [{ text: m.content ?? "" }],
+        parts: userParts,
       });
       continue;
     }
@@ -569,11 +589,15 @@ export async function geminiWebSearch(query: string, num = 8): Promise<WebSearch
 }
 
 export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promise<string> {
-  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  const match = /^data:(image\/(?:png|jpeg|jpg|webp|gif))(?:;[^,;]+)*;base64,([\s\S]+)$/i.exec(
+    String(dataUrl ?? "").trim(),
+  );
   if (!match) {
-    throw new Error("Unsupported image: use PNG, JPEG or WebP");
+    throw new Error("Unsupported image: use PNG, JPEG, WebP, or GIF");
   }
-  const [, mimeType, data] = match;
+  const rawMime = match[1].toLowerCase();
+  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  const data = match[2].replace(/\s+/g, "");
   const ai = getClient();
 
   const { result: response } = await runWithModelFailover(null, (model) =>
@@ -589,6 +613,9 @@ export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promi
           },
           { text: prompt },
         ],
+      },
+      config: {
+        temperature: 0.1,
       },
     }),
   );

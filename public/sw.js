@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vibe-trading-v3';
+const CACHE_NAME = 'vibe-trading-v4';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -38,7 +38,7 @@ self.addEventListener('install', (event) => {
     caches.open(CACHE_NAME).then((cache) =>
       Promise.allSettled(
         PRECACHE_URLS.map((url) =>
-          fetch(url, { cache: 'no-cache' })
+          fetch(url, { cache: 'no-store' })
             .then((res) => (res.ok ? cache.put(url, res) : null))
             .catch(() => null),
         ),
@@ -52,9 +52,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys
-          .filter((k) => k.startsWith('vibe-trading-') && k !== CACHE_NAME)
-          .map((k) => caches.delete(k)),
+        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)),
       ),
     ),
   );
@@ -72,7 +70,7 @@ self.addEventListener('fetch', (event) => {
 
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-store' })
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
@@ -96,7 +94,7 @@ self.addEventListener('fetch', (event) => {
 
   if (url.pathname === '/manifest.json') {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-store' })
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();

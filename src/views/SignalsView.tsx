@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
-  Activity,
   BarChart3,
   Clock,
   ExternalLink,
@@ -8,6 +7,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { api, fmtPrice, fmtRelativeTime } from '../lib/api';
@@ -59,6 +59,7 @@ export function SignalsView({
   const [timeframe, setTimeframe] = useState('1h');
   const [customSymbols, setCustomSymbols] = useState('');
   const [includeSentiment, setIncludeSentiment] = useState(true);
+  const [showScanOptions, setShowScanOptions] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState('');
   const [gradeFilter, setGradeFilter] = useState<'ALL' | Grade>('ALL');
@@ -215,92 +216,88 @@ export function SignalsView({
     macro?.calendar?.[0];
 
   return (
-    <div className="max-w-7xl mx-auto p-4 sm:p-6 space-y-5">
-      {/* Macro Context Bar */}
-      <div className="rounded-xl bg-[#11161D] border border-white/8 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-slate-300">
-          <div>
-            <span className="text-slate-500">Crypto Fear &amp; Greed </span>
-            <span className="font-mono-num font-semibold text-slate-100">
-              {macro?.fearGreed ? `${macro.fearGreed.value} (${macro.fearGreed.label})` : '—'}
+    <div className="max-w-7xl mx-auto p-4 sm:p-6 pb-8 space-y-4">
+      {/* Sub-navigation + Compact Macro Strip */}
+      <div className="space-y-2.5">
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#11161D] border border-white/8 overflow-x-auto no-scrollbar max-w-full sm:w-fit">
+          {[
+            { id: 'scanner', label: 'A–D Scanner' },
+            { id: 'deep', label: 'Deep MTF' },
+            { id: 'ledger', label: `Ledger (${savedSignals.length})` },
+            { id: 'tasks', label: `Alerts (${tasks.length})` },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSubTab(tab.id as SignalSubTab)}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                subTab === tab.id
+                  ? 'bg-[#171E27] text-emerald-400'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-400">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>
+              Fear &amp; Greed{' '}
+              <strong className="font-mono-num text-slate-200 font-medium">
+                {macro?.fearGreed ? `${macro.fearGreed.value} (${macro.fearGreed.label})` : '—'}
+              </strong>
             </span>
-          </div>
-          <span className="text-slate-600">·</span>
-          <div>
-            <span className="text-slate-500">FX Sessions </span>
-            <span className="font-medium text-slate-100">
-              {openSessions.length ? openSessions.join(', ') : 'Weekend / Closed'}
+            <span className="text-slate-700">·</span>
+            <span>
+              Sessions{' '}
+              <strong className="text-slate-200 font-medium">
+                {openSessions.length ? openSessions.join(', ') : 'Closed'}
+              </strong>
             </span>
-          </div>
-          {nextEvent && (
-            <>
-              <span className="text-slate-600">·</span>
-              <div className="truncate max-w-md">
-                <span className="text-slate-500">Next Event </span>
-                <span className="text-amber-400 font-medium">
+            {nextEvent && (
+              <>
+                <span className="text-slate-700 hidden sm:inline">·</span>
+                <span className="truncate max-w-xs sm:max-w-md text-amber-400/90">
                   {nextEvent.currency ? `${nextEvent.currency} ` : ''}
                   {nextEvent.title}
                 </span>
-              </div>
-            </>
-          )}
-        </div>
-        <button
-          type="button"
-          onClick={() => void loadMacro()}
-          className="text-slate-400 hover:text-slate-100 inline-flex items-center gap-1 cursor-pointer"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>Refresh</span>
-        </button>
-      </div>
-
-      {/* Sub-navigation */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-[#11161D] border border-white/8 w-fit">
-        {[
-          { id: 'scanner', label: 'A–D Scanner' },
-          { id: 'deep', label: 'Deep Multi-Timeframe' },
-          { id: 'ledger', label: `Saved Ledger (${savedSignals.length})` },
-          { id: 'tasks', label: `Auto-Scan (${tasks.length})` },
-        ].map((tab) => (
+              </>
+            )}
+          </div>
           <button
-            key={tab.id}
             type="button"
-            onClick={() => setSubTab(tab.id as SignalSubTab)}
-            className={`min-h-[38px] px-3.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-              subTab === tab.id
-                ? 'bg-[#171E27] text-emerald-400'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
+            onClick={() => void loadMacro()}
+            aria-label="Refresh macro context"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 cursor-pointer"
           >
-            {tab.label}
+            <RefreshCw className="h-3.5 w-3.5" />
           </button>
-        ))}
+        </div>
       </div>
 
       {/* 1. SCANNER */}
       {subTab === 'scanner' && (
         <div className="space-y-4">
-          <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 flex flex-wrap items-end gap-3">
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Market Universe</label>
+          <div className="rounded-xl bg-[#11161D] border border-white/8 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <select
+                aria-label="Market universe"
                 value={universe}
                 onChange={(e) => setUniverse(e.target.value)}
-                className="h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                className="flex-1 min-w-[140px] h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
               >
                 <option value="forex">Forex Majors &amp; Crosses</option>
                 <option value="crypto">Crypto Spot</option>
                 <option value="us">US Equities</option>
                 <option value="all">All Markets</option>
               </select>
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Timeframe</label>
               <select
+                aria-label="Timeframe"
                 value={timeframe}
                 onChange={(e) => setTimeframe(e.target.value)}
-                className="h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                className="w-20 h-10 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs font-mono-num text-slate-100"
               >
                 {['15m', '30m', '1h', '4h', '1d'].map((tf) => (
                   <option key={tf} value={tf}>
@@ -308,36 +305,48 @@ export function SignalsView({
                   </option>
                 ))}
               </select>
+              <button
+                type="button"
+                onClick={() => setShowScanOptions(!showScanOptions)}
+                aria-label="Scan options"
+                className={`h-10 w-10 shrink-0 rounded-lg border flex items-center justify-center cursor-pointer ${
+                  showScanOptions || customSymbols.trim()
+                    ? 'bg-[#171E27] border-emerald-500/40 text-emerald-400'
+                    : 'bg-[#0A0D12] border-white/10 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <SlidersHorizontal className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void runScan()}
+                disabled={scanning}
+                className="h-10 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-55 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span>{scanning ? 'Scanning...' : 'Scan'}</span>
+              </button>
             </div>
-            <div className="flex-1 min-w-[180px]">
-              <label className="block text-[11px] text-slate-400 mb-1">
-                Custom Symbols (optional)
-              </label>
-              <input
-                value={customSymbols}
-                onChange={(e) => setCustomSymbols(e.target.value)}
-                placeholder="e.g. XAUUSD, BTC-USDT, NVDA"
-                className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
-              />
-            </div>
-            <label className="h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/10 flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeSentiment}
-                onChange={(e) => setIncludeSentiment(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              <span>Include news sentiment</span>
-            </label>
-            <button
-              type="button"
-              onClick={() => void runScan()}
-              disabled={scanning}
-              className="h-10 px-5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-55 text-slate-950 font-semibold text-xs flex items-center gap-2 cursor-pointer whitespace-nowrap"
-            >
-              <Search className="h-3.5 w-3.5" />
-              <span>{scanning ? 'Scanning...' : 'Scan Signals'}</span>
-            </button>
+
+            {showScanOptions && (
+              <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-white/6">
+                <input
+                  value={customSymbols}
+                  onChange={(e) => setCustomSymbols(e.target.value)}
+                  placeholder="Custom symbols e.g. XAUUSD, BTC-USDT, NVDA"
+                  className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
+                />
+                <label className="h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/10 flex items-center gap-2 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={includeSentiment}
+                    onChange={(e) => setIncludeSentiment(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  <span>News sentiment</span>
+                </label>
+              </div>
+            )}
           </div>
 
           {scanError && (
@@ -347,7 +356,7 @@ export function SignalsView({
           )}
 
           {/* Grade Filter Bar */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             {(['ALL', ...GRADES] as const).map((g) => {
               const count = g === 'ALL' ? counts.total : counts[g];
               const active = gradeFilter === g;
@@ -362,7 +371,7 @@ export function SignalsView({
                       : 'bg-[#11161D] border-white/8 text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {g === 'ALL' ? `All Grades (${count})` : `Grade ${g} (${count})`}
+                  {g === 'ALL' ? `All (${count})` : `Grade ${g} (${count})`}
                 </button>
               );
             })}
@@ -380,8 +389,11 @@ export function SignalsView({
               </p>
             </div>
           ) : (
-            <div className="space-y-6">
-              {(gradeFilter === 'ALL' ? GRADES : [gradeFilter]).map((grade) => {
+            <div className="space-y-5">
+              {(gradeFilter === 'ALL'
+                ? GRADES.filter((g) => (byGrade[g] || []).length > 0)
+                : [gradeFilter]
+              ).map((grade) => {
                 const list = byGrade[grade] || [];
                 return (
                   <section key={grade} className="space-y-2.5">
@@ -739,50 +751,25 @@ export function SignalsView({
             </div>
           </div>
 
-          <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-x-auto">
+          <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
             {savedSignals.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 Saved Grade A, B, and C signals appear here with live forward outcome tracking.
               </div>
             ) : (
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-white/8 text-slate-400">
-                  <tr>
-                    <th className="py-3 px-4 font-medium">Instrument</th>
-                    <th className="py-3 px-3 font-medium">Grade</th>
-                    <th className="py-3 px-3 font-medium">Side</th>
-                    <th className="py-3 px-3 font-medium text-right">Entry</th>
-                    <th className="py-3 px-3 font-medium text-right">SL / TP</th>
-                    <th className="py-3 px-3 font-medium">Status</th>
-                    <th className="py-3 px-4 font-medium text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/6">
+              <>
+                <div className="sm:hidden divide-y divide-white/6">
                   {savedSignals.map((s, idx) => (
-                    <tr key={s.id || idx} className="hover:bg-white/[0.02]">
-                      <td className="py-2.5 px-4 font-medium text-slate-100">
-                        {s.symbol} <span className="text-slate-500">· {s.timeframe}</span>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span className={`font-semibold ${gradeStyle(s.grade).split(' ')[0]}`}>
-                          {s.grade}
-                        </span>
-                      </td>
-                      <td className={`py-2.5 px-3 font-semibold ${s.direction === 'buy' ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {s.direction.toUpperCase()}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-num text-right text-slate-200">
-                        {fmtPrice(s.entry, s.symbol)}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-num text-right text-slate-400">
-                        {fmtPrice(s.stopLoss, s.symbol)} / {fmtPrice(s.takeProfit, s.symbol)}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-300">
-                        {s.status === 'resolved'
-                          ? `${s.outcome || 'resolved'} (${s.netR != null ? `${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R` : ''})`
-                          : s.planStatus || s.status || 'open'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
+                    <div key={s.id || idx} className="p-3.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 font-semibold">
+                          <span className="text-slate-100">{s.symbol}</span>
+                          <span className="text-slate-500">· {s.timeframe}</span>
+                          <span className={gradeStyle(s.grade).split(' ')[0]}>{s.grade}</span>
+                          <span className={s.direction === 'buy' ? 'text-emerald-400' : 'text-rose-400'}>
+                            {s.direction.toUpperCase()}
+                          </span>
+                        </div>
                         <button
                           type="button"
                           onClick={() =>
@@ -794,15 +781,79 @@ export function SignalsView({
                               takeProfit: s.takeProfit,
                             })
                           }
-                          className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                          className="text-emerald-400 font-semibold cursor-pointer"
                         >
                           Trade
                         </button>
-                      </td>
-                    </tr>
+                      </div>
+                      <div className="flex items-center justify-between font-mono-num text-slate-400">
+                        <span>Entry {fmtPrice(s.entry, s.symbol)}</span>
+                        <span>SL {fmtPrice(s.stopLoss, s.symbol)} / TP {fmtPrice(s.takeProfit, s.symbol)}</span>
+                      </div>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+                <div className="hidden sm:block overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/8 text-slate-400">
+                      <tr>
+                        <th className="py-3 px-4 font-medium">Instrument</th>
+                        <th className="py-3 px-3 font-medium">Grade</th>
+                        <th className="py-3 px-3 font-medium">Side</th>
+                        <th className="py-3 px-3 font-medium text-right">Entry</th>
+                        <th className="py-3 px-3 font-medium text-right">SL / TP</th>
+                        <th className="py-3 px-3 font-medium">Status</th>
+                        <th className="py-3 px-4 font-medium text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/6">
+                      {savedSignals.map((s, idx) => (
+                        <tr key={s.id || idx} className="hover:bg-white/[0.02]">
+                          <td className="py-2.5 px-4 font-medium text-slate-100">
+                            {s.symbol} <span className="text-slate-500">· {s.timeframe}</span>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span className={`font-semibold ${gradeStyle(s.grade).split(' ')[0]}`}>
+                              {s.grade}
+                            </span>
+                          </td>
+                          <td className={`py-2.5 px-3 font-semibold ${s.direction === 'buy' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {s.direction.toUpperCase()}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-right text-slate-200">
+                            {fmtPrice(s.entry, s.symbol)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-right text-slate-400">
+                            {fmtPrice(s.stopLoss, s.symbol)} / {fmtPrice(s.takeProfit, s.symbol)}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300">
+                            {s.status === 'resolved'
+                              ? `${s.outcome || 'resolved'} (${s.netR != null ? `${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R` : ''})`
+                              : s.planStatus || s.status || 'open'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenTrade({
+                                  symbol: s.symbol,
+                                  side: s.direction === 'sell' ? 'sell' : 'buy',
+                                  entry: s.entry,
+                                  stopLoss: s.stopLoss,
+                                  takeProfit: s.takeProfit,
+                                })
+                              }
+                              className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                            >
+                              Trade
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
         </div>
@@ -930,5 +981,3 @@ export function SignalsView({
     </div>
   );
 }
-
-void Activity;

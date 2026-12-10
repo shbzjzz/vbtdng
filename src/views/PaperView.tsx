@@ -86,6 +86,8 @@ export function PaperView({
   const [unitsQty, setUnitsQty] = useState('1');
   const [limitPrice, setLimitPrice] = useState('');
   const [note, setNote] = useState('');
+  const [showNote, setShowNote] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [closingSym, setClosingSym] = useState('');
   const [cancellingId, setCancellingId] = useState('');
@@ -175,7 +177,10 @@ export function PaperView({
       stopLoss: prefill.stopLoss,
       takeProfit: prefill.takeProfit,
     });
-    if (prefill.note) setNote(prefill.note);
+    if (prefill.note) {
+      setNote(prefill.note);
+      setShowNote(true);
+    }
     if (prefill.entry) setLimitPrice(fmtPrice(prefill.entry, prefill.symbol));
     setOrderType('market');
     onChangeTab('charts');
@@ -337,7 +342,7 @@ export function PaperView({
   }, [navSeries]);
 
   return (
-    <div className="max-w-7xl mx-auto p-4 sm:p-6 space-y-4">
+    <div className="max-w-7xl mx-auto p-4 sm:p-6 pb-8 space-y-4">
       {/* Top Selection Tab Area for Paper (Charts | Portfolio) */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 pb-3">
         <div
@@ -350,7 +355,7 @@ export function PaperView({
             role="tab"
             aria-selected={activeTab === 'charts'}
             onClick={() => onChangeTab('charts')}
-            className={`min-h-[40px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+            className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'charts'
                 ? 'bg-emerald-500 text-slate-950'
                 : 'text-slate-300 hover:text-slate-50'
@@ -364,7 +369,7 @@ export function PaperView({
             role="tab"
             aria-selected={activeTab === 'portfolio'}
             onClick={() => onChangeTab('portfolio')}
-            className={`min-h-[40px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+            className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'portfolio'
                 ? 'bg-emerald-500 text-slate-950'
                 : 'text-slate-300 hover:text-slate-50'
@@ -380,7 +385,7 @@ export function PaperView({
 
         {/* Account Balance Quick Summary */}
         {activeAccount && (
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono-num">
+          <div className="flex items-center gap-4 text-xs font-mono-num">
             <div>
               <span className="text-slate-500">Equity </span>
               <span className="font-semibold text-slate-100">{fmtMoney(activeAccount.nav)}</span>
@@ -390,10 +395,6 @@ export function PaperView({
               <span className={floatingPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
                 {fmtMoney(floatingPnl)}
               </span>
-            </div>
-            <div>
-              <span className="text-slate-500">Cash </span>
-              <span className="text-slate-200">{fmtMoney(activeAccount.cash)}</span>
             </div>
           </div>
         )}
@@ -415,64 +416,22 @@ export function PaperView({
       {/* CHARTS TAB */}
       {activeTab === 'charts' && (
         <div className="space-y-4">
-          {/* Symbol Search & Watchlist */}
-          <div className="rounded-xl bg-[#11161D] border border-white/8 p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <form onSubmit={(e) => void handleSearch(e)} className="flex items-center gap-2 flex-1 min-w-[210px]">
-                <input
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder="Search or enter ticker (EURUSD=X, BTC-USDT, AAPL...)"
-                  className="flex-1 h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
-                />
-                <button
-                  type="submit"
-                  className="h-10 px-3.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Search className="h-3.5 w-3.5" />
-                  <span>Load</span>
-                </button>
-              </form>
-
-              <div className="flex flex-wrap items-center gap-1">
-                {TIMEFRAMES.map((tf) => (
-                  <button
-                    key={tf}
-                    type="button"
-                    onClick={() => setTimeframe(tf)}
-                    className={`h-9 px-2.5 rounded-lg text-xs font-mono-num font-medium cursor-pointer ${
-                      timeframe === tf
-                        ? 'bg-[#171E27] text-emerald-400 border border-emerald-500/35'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {tf}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {searchResults.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/6">
-                {searchResults.map((r) => (
-                  <button
-                    key={r.symbol}
-                    type="button"
-                    onClick={() => {
-                      setSymbol(r.symbol);
-                      setOverlayLevels(null);
-                      setLimitPrice('');
-                      setSearchResults([]);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-[#0A0D12] border border-white/10 hover:border-emerald-500/40 text-xs text-slate-200 cursor-pointer"
-                  >
-                    {r.symbol} {r.name ? `· ${r.name}` : ''}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {/* Compact Watchlist Strip + Collapsible Ticker Search */}
+          <div className="space-y-2">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                onClick={() => setShowSearch(!showSearch)}
+                aria-label="Search symbol"
+                className={`h-9 px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
+                  showSearch
+                    ? 'bg-[#171E27] border-emerald-500/40 text-emerald-400'
+                    : 'bg-[#11161D] border-white/10 text-slate-300 hover:text-slate-100'
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span>Search</span>
+              </button>
               {WATCHLIST.map((w) => {
                 const active = symbol.toUpperCase() === w.symbol.toUpperCase();
                 return (
@@ -484,10 +443,10 @@ export function PaperView({
                       setOverlayLevels(null);
                       setLimitPrice('');
                     }}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors cursor-pointer ${
+                    className={`h-9 px-3 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors cursor-pointer shrink-0 ${
                       active
                         ? 'bg-[#171E27] border-emerald-500/40 text-emerald-400'
-                        : 'bg-[#0A0D12] border-white/8 text-slate-400 hover:text-slate-100'
+                        : 'bg-[#11161D] border-white/8 text-slate-400 hover:text-slate-100'
                     }`}
                   >
                     {w.label}
@@ -495,16 +454,56 @@ export function PaperView({
                 );
               })}
             </div>
+
+            {showSearch && (
+              <div className="rounded-xl bg-[#11161D] border border-white/8 p-3 space-y-2">
+                <form onSubmit={(e) => void handleSearch(e)} className="flex items-center gap-2">
+                  <input
+                    autoFocus
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder="Enter symbol e.g. EURUSD=X, BTC-USDT, AAPL"
+                    className="flex-1 h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 px-3.5 rounded-lg bg-emerald-500 text-slate-950 text-xs font-semibold cursor-pointer"
+                  >
+                    Load
+                  </button>
+                </form>
+                {searchResults.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {searchResults.map((r) => (
+                      <button
+                        key={r.symbol}
+                        type="button"
+                        onClick={() => {
+                          setSymbol(r.symbol);
+                          setOverlayLevels(null);
+                          setLimitPrice('');
+                          setSearchResults([]);
+                          setShowSearch(false);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#0A0D12] border border-white/10 hover:border-emerald-500/40 text-xs text-slate-200 cursor-pointer"
+                      >
+                        {r.symbol} {r.name ? `· ${r.name}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Main Chart + Execution Split */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
             {/* Chart Column */}
-            <div className="lg:col-span-8 rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-3">
+            <div className="lg:col-span-8 rounded-xl bg-[#11161D] border border-white/8 p-3.5 sm:p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-baseline gap-3">
-                  <h2 className="text-lg font-semibold text-slate-50">{symbol}</h2>
-                  <span className="font-mono-num text-xl font-bold text-slate-100">
+                <div className="flex items-baseline gap-2.5">
+                  <h2 className="text-base sm:text-lg font-semibold text-slate-50">{symbol}</h2>
+                  <span className="font-mono-num text-lg sm:text-xl font-bold text-slate-100">
                     {quote ? fmtPrice(quote.price, symbol) : '—'}
                   </span>
                   {quote?.changePct != null && (
@@ -519,9 +518,9 @@ export function PaperView({
                 </div>
                 <div className="flex items-center gap-2 text-xs text-slate-400">
                   {verify && (
-                    <span>
-                      {verify.freshSources} verified feeds
-                      {verify.spreadPct != null ? ` · ${verify.spreadPct.toFixed(3)}% spread` : ''}
+                    <span className="hidden sm:inline">
+                      {verify.freshSources} sources
+                      {verify.spreadPct != null ? ` · ${verify.spreadPct.toFixed(3)}%` : ''}
                     </span>
                   )}
                   <button
@@ -542,6 +541,24 @@ export function PaperView({
                 </div>
               </div>
 
+              {/* Inline Timeframe Strip */}
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                {TIMEFRAMES.map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => setTimeframe(tf)}
+                    className={`h-8 px-2.5 rounded-lg text-xs font-mono-num font-medium cursor-pointer shrink-0 ${
+                      timeframe === tf
+                        ? 'bg-[#171E27] text-emerald-400 border border-emerald-500/35'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+
               <CandlestickChart
                 symbol={symbol}
                 bars={bars}
@@ -552,7 +569,7 @@ export function PaperView({
               {overlayLevels && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 pt-1">
                   <div className="font-mono-num">
-                    Signal Overlay: Entry {fmtPrice(overlayLevels.entry, symbol)} · SL{' '}
+                    Levels: Entry {fmtPrice(overlayLevels.entry, symbol)} · SL{' '}
                     <span className="text-rose-400">{fmtPrice(overlayLevels.stopLoss, symbol)}</span>{' '}
                     · TP{' '}
                     <span className="text-emerald-400">{fmtPrice(overlayLevels.takeProfit, symbol)}</span>
@@ -652,15 +669,25 @@ export function PaperView({
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Trade Note / SL &amp; TP</label>
-                <input
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  placeholder="Optional SL / TP levels or thesis"
-                  className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
-                />
-              </div>
+              {showNote || note ? (
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Trade Note / SL &amp; TP</label>
+                  <input
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    placeholder="Optional SL / TP levels or thesis"
+                    className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowNote(true)}
+                  className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  + Add SL / TP / Note
+                </button>
+              )}
 
               <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
@@ -914,7 +941,7 @@ export function PaperView({
             ))}
           </div>
 
-          <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-x-auto">
+          <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
             {portfolioSubTab === 'positions' ? (
               !activeAccount?.positions.length ? (
                 <div className="p-8 text-center space-y-2">
@@ -924,72 +951,134 @@ export function PaperView({
                   </p>
                 </div>
               ) : (
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/8 text-slate-400">
-                    <tr>
-                      <th className="py-3 px-4 font-medium">Symbol</th>
-                      <th className="py-3 px-3 font-medium">Side / Size</th>
-                      <th className="py-3 px-3 font-medium text-right">Entry</th>
-                      <th className="py-3 px-3 font-medium text-right">Mark</th>
-                      <th className="py-3 px-3 font-medium text-right">Floating P&amp;L</th>
-                      <th className="py-3 px-4 font-medium text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/6">
+                <>
+                  {/* Mobile Position Cards */}
+                  <div className="sm:hidden divide-y divide-white/6">
                     {activeAccount.positions.map((p) => {
                       const isBuy = p.qty > 0;
                       return (
-                        <tr key={p.symbol} className="hover:bg-white/[0.02]">
-                          <td className="py-3 px-4 font-semibold text-slate-100">{p.symbol}</td>
-                          <td className="py-3 px-3">
-                            <span className={isBuy ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                              {isBuy ? 'BUY' : 'SELL'}
-                            </span>{' '}
-                            <span className="font-mono-num text-slate-300">
-                              {isFxSymbol(p.symbol)
-                                ? `${(Math.abs(p.qty) / 100_000).toFixed(2)} lot`
-                                : Math.abs(p.qty).toLocaleString('en-US')}
+                        <div key={p.symbol} className="p-3.5 space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-semibold text-slate-100">{p.symbol}</span>
+                              <span className={isBuy ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                                {isBuy ? 'BUY' : 'SELL'}
+                              </span>
+                              <span className="font-mono-num text-slate-400">
+                                {isFxSymbol(p.symbol)
+                                  ? `${(Math.abs(p.qty) / 100_000).toFixed(2)} lot`
+                                  : Math.abs(p.qty).toLocaleString('en-US')}
+                              </span>
+                            </div>
+                            <span
+                              className={`font-mono-num font-semibold ${
+                                p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {fmtMoney(p.unrealizedPnl)} ({fmtPct(p.unrealizedPct)})
                             </span>
-                          </td>
-                          <td className="py-3 px-3 font-mono-num text-right text-slate-300">
-                            {fmtPrice(p.avgCost, p.symbol)}
-                          </td>
-                          <td className="py-3 px-3 font-mono-num text-right text-slate-100">
-                            {fmtPrice(p.lastPrice, p.symbol)}
-                          </td>
-                          <td
-                            className={`py-3 px-3 font-mono-num text-right font-semibold ${
-                              p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {fmtMoney(p.unrealizedPnl)} ({fmtPct(p.unrealizedPct)})
-                          </td>
-                          <td className="py-3 px-4 text-right space-x-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSymbol(p.symbol);
-                                setOverlayLevels({ entry: p.avgCost });
-                                onChangeTab('charts');
-                              }}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#171E27] text-slate-200 hover:bg-white/10 cursor-pointer"
-                            >
-                              Chart
-                            </button>
-                            <button
-                              type="button"
-                              disabled={closingSym === p.symbol}
-                              onClick={() => void handleClosePosition(p.symbol)}
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 cursor-pointer"
-                            >
-                              {closingSym === p.symbol ? '...' : 'Close'}
-                            </button>
-                          </td>
-                        </tr>
+                          </div>
+                          <div className="flex items-center justify-between text-slate-400">
+                            <span className="font-mono-num">
+                              {fmtPrice(p.avgCost, p.symbol)} → {fmtPrice(p.lastPrice, p.symbol)}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSymbol(p.symbol);
+                                  setOverlayLevels({ entry: p.avgCost });
+                                  onChangeTab('charts');
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#171E27] text-slate-200 cursor-pointer"
+                              >
+                                Chart
+                              </button>
+                              <button
+                                type="button"
+                                disabled={closingSym === p.symbol}
+                                onClick={() => void handleClosePosition(p.symbol)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 cursor-pointer"
+                              >
+                                {closingSym === p.symbol ? '...' : 'Close'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
                       );
                     })}
-                  </tbody>
-                </table>
+                  </div>
+
+                  {/* Desktop Positions Table */}
+                  <div className="hidden sm:block overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-white/8 text-slate-400">
+                        <tr>
+                          <th className="py-3 px-4 font-medium">Symbol</th>
+                          <th className="py-3 px-3 font-medium">Side / Size</th>
+                          <th className="py-3 px-3 font-medium text-right">Entry</th>
+                          <th className="py-3 px-3 font-medium text-right">Mark</th>
+                          <th className="py-3 px-3 font-medium text-right">Floating P&amp;L</th>
+                          <th className="py-3 px-4 font-medium text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/6">
+                        {activeAccount.positions.map((p) => {
+                          const isBuy = p.qty > 0;
+                          return (
+                            <tr key={p.symbol} className="hover:bg-white/[0.02]">
+                              <td className="py-3 px-4 font-semibold text-slate-100">{p.symbol}</td>
+                              <td className="py-3 px-3">
+                                <span className={isBuy ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                                  {isBuy ? 'BUY' : 'SELL'}
+                                </span>{' '}
+                                <span className="font-mono-num text-slate-300">
+                                  {isFxSymbol(p.symbol)
+                                    ? `${(Math.abs(p.qty) / 100_000).toFixed(2)} lot`
+                                    : Math.abs(p.qty).toLocaleString('en-US')}
+                                </span>
+                              </td>
+                              <td className="py-3 px-3 font-mono-num text-right text-slate-300">
+                                {fmtPrice(p.avgCost, p.symbol)}
+                              </td>
+                              <td className="py-3 px-3 font-mono-num text-right text-slate-100">
+                                {fmtPrice(p.lastPrice, p.symbol)}
+                              </td>
+                              <td
+                                className={`py-3 px-3 font-mono-num text-right font-semibold ${
+                                  p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {fmtMoney(p.unrealizedPnl)} ({fmtPct(p.unrealizedPct)})
+                              </td>
+                              <td className="py-3 px-4 text-right space-x-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSymbol(p.symbol);
+                                    setOverlayLevels({ entry: p.avgCost });
+                                    onChangeTab('charts');
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#171E27] text-slate-200 hover:bg-white/10 cursor-pointer"
+                                >
+                                  Chart
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={closingSym === p.symbol}
+                                  onClick={() => void handleClosePosition(p.symbol)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-300 cursor-pointer"
+                                >
+                                  {closingSym === p.symbol ? '...' : 'Close'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )
             ) : portfolioSubTab === 'pending' ? (
               pendingOrders.length === 0 ? (
