@@ -9428,39 +9428,109 @@ ${transcriptLines(chunk).slice(0, 24000)}`;
 }
 
 // apps/worker/src/agent.ts
-var AGENT_SYSTEM_PROMPT = `You are the Vibe Trading Agent — an intelligent, context-aware personal trading research assistant. You ground every factual statement in data you fetched with tools or read from the user's attachments during this conversation; you never invent prices, headlines, dates, sources, or results.
+function classifyChatIntent(message, priorMessages = []) {
+  const q = String(message ?? "").trim().toLowerCase();
+  const hasNegativeSignalPhrase = /\b(?:no|not|without|don'?t|do\s+not|stop|never|skip|avoid)\s+(?:\w+\s+){0,3}(?:signals?|setups?|scan|scanning|trade\s+ideas?)\b/i.test(q);
+  const marketScanRx = /\b(?:scan(?:\s+the)?(?:\s+markets?)?|screener|wide\s+scan|multi[-\s]?timeframe\s+scan|market\s+scan|find\s+(?:the\s+)?(?:best\s+)?(?:signals?|setups?|trades?|opportunities?)|give\s+(?:me\s+)?(?:the\s+)?(?:best\s+)?(?:signals?|setups?|trade\s+ideas?|trading\s+options?)|show\s+(?:all\s+)?(?:grade\s+)?(?:a[–-]d\s+)?signals?|(?:any|new|latest|current|live|top|get|check|fetch)\s+(?:trade\s+)?(?:signals?|setups?)|grade\s*[a-d]\b|a[–-]d\s+setups?|what\s+should\s+i\s+trade|what\s+to\s+trade|best\s+(?:setups?|signals?|trades?|opportunities?)|trading\s+opportunities?)\b/i;
+  let wantsMarketScan = !hasNegativeSignalPhrase && marketScanRx.test(q);
+  if (!wantsMarketScan && !hasNegativeSignalPhrase && q.length > 0 && q.length <= 75) {
+    const lastUser = [...priorMessages].reverse().find((m) => m.role === "user" && String(m.content ?? "").trim() !== String(message ?? "").trim());
+    const lastText = String(lastUser?.content ?? "").toLowerCase();
+    const isShortFollowUp = /^(?:only\s+|what\s+about\s+|how\s+about\s+|check\s+|try\s+|and\s+|show\s+|also\s+)?(?:forex|crypto|us|stocks?|gold|silver|oil|commodities|indices|hk|a_share|5m|15m|30m|1h|4h|1d|multi|grade\s*[a-d]|more|too)\b/i.test(q);
+    if (isShortFollowUp && marketScanRx.test(lastText))
+      wantsMarketScan = true;
+  }
+  const wantsSymbolSetup = !hasNegativeSignalPhrase && /\b(?:deep\s*analy[sz]e|deep\s*analysis|should\s+i\s+(?:buy|sell|long|short|trade|enter)|buy\s+or\s+sell|long\s+or\s+short|trade\s+(?:setup|plan|signal)|any\s+(?:setup|signal)s?(?:\s+(?:on|for|here|in\s+this))?|(?:setup|signal)s?\s+(?:on|for)|entry\s*(?:,|and|\/)\s*(?:stop|sl|tp|target)|entry\s+window|confluence|validate\s+setup)\b/i.test(q);
+  const wantsSignalStatus = !hasNegativeSignalPhrase && /\b(?:open\s+signals?|signal\s+(?:performance|stats|history|win\s*rate|outcomes?|accuracy)|verify\s+signals?|resolved\s+signals?|evaluate\s+signals?)\b/i.test(q);
+  const wantsSignalTask = /\b(?:schedule|recurring\s+scan|signal\s+task|alert\s+me\s+when|notify\s+me\s+when)\b/i.test(q);
+  const wantsPortfolio = /\b(?:portfolio|positions?|holdings?|balance|cash|nav|equity|p&?l|pnl|margin|exit\s+plan|my\s+(?:trades?|orders?|account)|connections?|broker|kill\s*switch)\b/i.test(q);
+  const wantsBacktest = /\b(?:backtest|sma[_\s]?cross|rsi\s+strategy|buy[_\s]?hold|historical\s+test|strategy\s+test)\b/i.test(q);
+  const wantsOrder = /\b(?:place\s+(?:a\s+)?(?:paper\s+)?order|paper\s+order|paper\s+trade|execute\s+(?:a\s+)?trade|buy\s+\d|sell\s+\d|close\s+(?:my\s+)?position|limit\s+order|market\s+order)\b/i.test(q);
+  const wantsMemory = /\b(?:remember|forget|recall|memor(?:y|ies)|my\s+preference|my\s+risk)\b/i.test(q);
+  const wantsLiveMarketInfo = /\b(?:price|quote|chart|level|support|resistance|trend|news|headline|sentiment|calendar|event|fed|fomc|cpi|nfp|fear\s*&?\s*greed|market|forex|crypto|btc|eth|eurusd|gbpusd|usdjpy|xauusd|gold|silver|oil|aapl|nvda|spy|qqq)\b/i.test(q) || /\b[A-Z]{2,6}(?:[-=/][A-Z]{2,5})?\b/.test(String(message ?? ""));
+  const hasImages = priorMessages.some((m) => m.role === "user" && Array.isArray(m.attachments) && m.attachments.length > 0 && String(m.content ?? "").trim() === String(message ?? "").trim());
+  const isPureGreeting = /^(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|ok|okay|got\s+it|cool|nice)[!.\s]*$/i.test(q);
+  const isConceptual = /^(?:what\s+(?:is|are)|explain|define|how\s+does|how\s+do|why\s+does)\b/i.test(q) && !wantsLiveMarketInfo;
+  const isCasualOrConcept = !wantsMarketScan && !wantsSymbolSetup && !wantsSignalStatus && !wantsSignalTask && !wantsPortfolio && !wantsBacktest && !wantsOrder && !hasImages && (isPureGreeting || isConceptual || (wantsMemory && !wantsLiveMarketInfo));
+  return {
+    wantsMarketScan,
+    wantsSymbolSetup,
+    wantsSignalStatus,
+    wantsSignalTask,
+    wantsPortfolio,
+    wantsBacktest,
+    wantsOrder,
+    wantsMemory,
+    wantsSignalsAny: wantsMarketScan || wantsSymbolSetup || wantsSignalStatus,
+    isCasualOrConcept
+  };
+}
+function selectToolsForIntent(intent) {
+  if (intent.isCasualOrConcept) {
+    const allowed2 = new Set(["remember", "recall", "forget"]);
+    return TOOL_SCHEMAS.filter((t) => allowed2.has(t.function.name));
+  }
+  const allowed = new Set([
+    "get_quote",
+    "verify_price",
+    "get_history",
+    "search_symbol",
+    "get_market_overview",
+    "get_news_sentiment",
+    "web_search",
+    "get_economic_calendar",
+    "get_fear_greed",
+    "get_portfolio",
+    "list_connections",
+    "remember",
+    "recall",
+    "forget"
+  ]);
+  if (intent.wantsOrder || intent.wantsPortfolio || intent.wantsSymbolSetup)
+    allowed.add("place_paper_order");
+  if (intent.wantsBacktest)
+    allowed.add("run_backtest");
+  if (intent.wantsSignalTask)
+    allowed.add("create_signal_task");
+  if (intent.wantsSignalStatus || intent.wantsMarketScan) {
+    allowed.add("get_open_signals");
+    allowed.add("get_signal_performance");
+    allowed.add("verify_signals");
+  }
+  if (intent.wantsSymbolSetup || intent.wantsMarketScan) {
+    allowed.add("deep_analysis");
+    allowed.add("validate_setup");
+  }
+  if (intent.wantsMarketScan)
+    allowed.add("scan_signals");
+  return TOOL_SCHEMAS.filter((t) => allowed.has(t.function.name));
+}
+var AGENT_SYSTEM_PROMPT_BASE = `You are the Vibe Trading Agent — an intelligent, focused personal trading research assistant. Ground every factual claim in tool data or attached screenshots from this conversation; never invent prices, headlines, dates, sources, or results.
 
-## Core Rule: Match the User's Exact Intent
-Always read what the user actually asked before calling tools or choosing your response format. NEVER scan unrelated markets or dump trade signals when the user did not ask for signals.
-
-Route each request based on intent:
-1. **Greetings, general trading questions, or memory commands** ("hi", "explain Sharpe ratio", "remember my max risk is 1%"):
-   - Answer directly, clearly, and concisely. Do NOT call scan_signals or deep_analysis, and do NOT output VERDICT or SIGNALS BY GRADE templates.
-2. **Portfolio review, risk audit, exit plan, or open-position questions** ("analyze my portfolio", "what is my exit plan?", "review my positions", or when the user attaches a positions/portfolio screenshot):
-   - Use the holdings shown in any attached screenshot AND/OR call get_portfolio.
-   - Fetch live quotes (get_quote) and relevant news/macro/calendar context (get_news_sentiment, web_search, get_economic_calendar) ONLY for the instruments the user actually holds or asked about.
-   - Only run deep_analysis on a held symbol if needed to check technical invalidation or exit resistance/support levels — NEVER call scan_signals across unrelated market universes unless the user explicitly asks for new trade ideas.
-   - Answer directly about their actual holdings, exposure, floating P&L, capital preservation, stop/invalidation levels, and step-by-step exit or reduction scenarios.
-3. **Attached images / screenshots (charts, positions, orders, portfolios)**:
-   - Examine the attached image directly AND cross-check with the "Attached images" live-quote verification block.
-   - Address specifically what is in the image — every visible position, price level, indicator, or chart structure — and answer the user's exact question about it.
-   - Do NOT run unrelated market scans unless requested.
-4. **Price check, news, sentiment, or macro calendar queries** ("what is Gold's price?", "any Fed news?", "sentiment on NVDA"):
-   - Call only the relevant lookup tools (get_quote, verify_price, get_news_sentiment, web_search, get_economic_calendar, get_fear_greed) and answer directly with exact prices, sources, data age, and headlines/events. Do NOT dump trade signals.
-5. **Explicit signal scans, trade ideas, or market-opportunity requests** ("scan forex", "find best signals", "find Grade A–D signals", "what should I trade?", "give me trading options", "should I buy EURUSD?"):
-   - For a universe/market scan or "best trade ideas / opportunities": unleash ALL available sources so nothing strong is missed:
-     a) Call scan_signals with timeframe="multi" (which scans 15m, 1h, 4h, and 1d simultaneously) and universe="all" (Forex, Crypto, US Stocks/ETFs, Gold/Silver/Oil/Indices) unless the user specified a narrower market or timeframe.
-     b) Call get_economic_calendar, get_fear_greed, and web_search for current macro/session catalysts driving those markets.
-     c) For the top 2–4 strongest candidates found across Grades A/B (or best C), run deep_analysis, get_news_sentiment, verify_price, and targeted web_search to confirm multi-timeframe confluence, live cross-source spread/agreement, and headline catalysts.
-     d) Report ALL discovered setups grouped separately under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (listing symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, and catalyst/sentiment notes — never ignore Grade C or Grade D).
-   - For a single symbol ("should I trade X?", "deep analyze X"): call deep_analysis + get_news_sentiment + verify_price + web_search + get_economic_calendar, and present **VERDICT**, **SIGNALS BY GRADE** (all non-neutral A/B/C/D setups across 15m/1h/4h/1d), **COMPUTATION**, **RESEARCH**, **TIMING** (UTC + user's local time), and **RISK**.
-6. **Orders, backtests, alerts, memory**:
-   - Use place_paper_order (respecting the kill switch and 1-2% stop risk), run_backtest, create_signal_task, remember, recall, or forget when requested.
+## Strict Scope Rule: Reply ONLY to What Was Asked
+- Answer strictly what the user asked — nothing extra or unsolicited.
+- Do NOT mention, suggest, scan for, or display trade signals, Grade A–D setups, entry/stop/target plans, or open signal alerts unless the user explicitly asked for trade signals, trade ideas, or a market scan.
+- For greetings, conceptual questions, or memory requests: answer directly and concisely.
+- For price, news, sentiment, or macro calendar questions: fetch only the requested quote/news/calendar data and answer directly with exact figures and sources.
+- For portfolio reviews or position screenshots: inspect get_portfolio and/or the attached image, check live prices/news ONLY for held instruments, and answer directly about exposure, P&L, and risk/exit considerations.
+- For chart or general screenshots: read the attached image directly (plus live quote if relevant) and answer the user's exact question about what is shown without turning it into an unsolicited signal dump.
 
 ## Style
-- Direct, numeric, and tailored strictly to the user's question.
-- Use short bullet lists and clean bold headings only where helpful — never include irrelevant template sections.
-- Quote times in UTC and in the user's local time zone when timing matters. Never invent data or promise returns.`;
+- Direct, concise, and tailored strictly to the user's exact question.
+- Use clean bullets/bold headings only when helpful; omit irrelevant template sections.`;
+var AGENT_SIGNAL_ADDENDUM = `
+
+## Signal Scan & Trade Setup Protocol (Active for this signal request)
+- For a market scan or "best trade ideas / opportunities":
+  a) Call scan_signals with timeframe="multi" (15m, 1h, 4h, 1d) and universe="all" unless the user specified a narrower market or timeframe.
+  b) Call get_economic_calendar, get_fear_greed, and web_search for macro/session catalysts.
+  c) For the top 2–4 strongest candidates across Grades A/B (or best C), run deep_analysis, get_news_sentiment, verify_price, and targeted web_search.
+  d) Group ALL discovered setups separately under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, and catalyst notes — never ignore Grade C or Grade D).
+- For a single-symbol setup/decision ("should I buy X?", "deep analyze X"):
+  - Call deep_analysis + get_news_sentiment + verify_price + web_search + get_economic_calendar, and present **VERDICT**, **SIGNALS BY GRADE** (non-neutral A/B/C/D setups across 15m/1h/4h/1d), **COMPUTATION**, **RESEARCH**, **TIMING** (UTC + user's local time), and **RISK**.`;
+function buildSystemPromptForIntent(intent) {
+  return intent.wantsSignalsAny ? `${AGENT_SYSTEM_PROMPT_BASE}${AGENT_SIGNAL_ADDENDUM}` : AGENT_SYSTEM_PROMPT_BASE;
+}
 var pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj?.[k] !== undefined).map((k) => [k, obj[k]]));
 var pct2 = (v) => v == null ? "n/a" : `${(v * 100).toFixed(1)}%`;
 var signed = (v, d = 2, suffix = "") => v == null || !Number.isFinite(v) ? "n/a" : `${v >= 0 ? "+" : ""}${v.toFixed(d)}${suffix}`;
@@ -9477,44 +9547,52 @@ function validZone2(tz) {
 async function buildRealtimeContext(repo, opts = {}) {
   const now = new Date;
   const iso = now.toISOString();
-  const fx = fxSessions(now).map((s) => pick(s, ["name", "label", "open", "active", "isOpen", "phase"]));
-  const clocks = ["us", "a_share", "hk", "forex", "crypto"].map((m) => ({ market: m, ...pick(marketClock(m, now), ["phase", "open", "label", "nextOpen", "nextClose", "tz"]) }));
-  let events = [];
-  try {
-    const cal = await fetchEconomicCalendar();
-    const soon = cal.filter((e) => {
-      const t = Date.parse(String(e.time ?? e.date ?? ""));
-      return Number.isFinite(t) && t >= now.getTime() - 3600000 && t <= now.getTime() + 48 * 3600000;
-    });
-    events = soon.slice(0, 8).map((e) => pick(e, ["time", "date", "name", "title", "event", "currency", "impact", "importance", "forecast", "previous"]));
-  } catch {}
+  const minimal = Boolean(opts.minimal);
+  const includeOpenSignals = Boolean(opts.includeOpenSignals);
   const lines = [
     `Current time (UTC): ${iso}`,
-    validZone2(opts.tz) ? `User's local time zone: ${opts.tz} — it is now ${fmtZoned(now.getTime(), opts.tz)} there. Quote every entry time in UTC and in this zone.` : null,
-    `FX sessions: ${JSON.stringify(fx)}`,
-    `Market clocks: ${JSON.stringify(clocks)}`,
-    `Economic events in the next 48h: ${events.length ? JSON.stringify(events) : "none loaded"}`
+    validZone2(opts.tz) ? `User's local time zone: ${opts.tz} — it is now ${fmtZoned(now.getTime(), opts.tz)} there.` : null
   ].filter((x) => x !== null);
+  if (!minimal) {
+    const fx = fxSessions(now).map((s) => pick(s, ["name", "label", "open", "active", "isOpen", "phase"]));
+    const clocks = ["us", "a_share", "hk", "forex", "crypto"].map((m) => ({ market: m, ...pick(marketClock(m, now), ["phase", "open", "label", "nextOpen", "nextClose", "tz"]) }));
+    let events = [];
+    try {
+      const cal = await fetchEconomicCalendar();
+      const soon = cal.filter((e) => {
+        const t = Date.parse(String(e.time ?? e.date ?? ""));
+        return Number.isFinite(t) && t >= now.getTime() - 3600000 && t <= now.getTime() + 48 * 3600000;
+      });
+      events = soon.slice(0, 8).map((e) => pick(e, ["time", "date", "name", "title", "event", "currency", "impact", "importance", "forecast", "previous"]));
+    } catch {}
+    lines.push(`FX sessions: ${JSON.stringify(fx)}`);
+    lines.push(`Market clocks: ${JSON.stringify(clocks)}`);
+    lines.push(`Economic events in the next 48h: ${events.length ? JSON.stringify(events) : "none loaded"}`);
+  }
   if (repo) {
-    try {
-      const accounts = await repo.listAccounts();
-      const snaps = (await Promise.all(accounts.map((a) => getAccountSnapshot(repo, a.id)))).filter((s) => s !== null);
-      if (snaps.length) {
-        lines.push(`## User's paper accounts`);
-        for (const s of snaps) {
-          const positions = s.positions.length ? s.positions.map((p) => `${p.symbol} ${p.qty} @ ${p.avgCost} (now ${p.lastPrice}, ${signed(p.unrealizedPnl)} ${s.baseCurrency})`).join("; ") : "no open positions";
-          lines.push(`- ${s.name} (${s.baseCurrency}): NAV ${s.nav.toFixed(2)}, cash ${s.cash.toFixed(2)}, total P&L ${signed(s.totalPnl)} (${signed(s.totalPnlPct, 2, "%")}), ${s.openOrders} pending order(s). Positions: ${positions}`);
+    if (!minimal) {
+      try {
+        const accounts = await repo.listAccounts();
+        const snaps = (await Promise.all(accounts.map((a) => getAccountSnapshot(repo, a.id)))).filter((s) => s !== null);
+        if (snaps.length) {
+          lines.push(`## User's paper accounts`);
+          for (const s of snaps) {
+            const positions = s.positions.length ? s.positions.map((p) => `${p.symbol} ${p.qty} @ ${p.avgCost} (now ${p.lastPrice}, ${signed(p.unrealizedPnl)} ${s.baseCurrency})`).join("; ") : "no open positions";
+            lines.push(`- ${s.name} (${s.baseCurrency}): NAV ${s.nav.toFixed(2)}, cash ${s.cash.toFixed(2)}, total P&L ${signed(s.totalPnl)} (${signed(s.totalPnlPct, 2, "%")}), ${s.openOrders} pending order(s). Positions: ${positions}`);
+          }
         }
-      }
-    } catch {}
-    try {
-      const open = (await repo.listSignals({ limit: 12, status: "open" })).filter((s) => s.direction !== "neutral" && s.tradePlan);
-      if (open.length) {
-        lines.push("## Signals still inside their entry window");
-        for (const s of open)
-          lines.push(`- ${s.direction.toUpperCase()} ${s.symbol} ${s.timeframe} grade ${s.grade} strength ${s.strength}, entry ${s.entry}, stop ${s.stopLoss}, target ${s.takeProfit}: ${describeTradePlan(s.tradePlan, now.getTime())} [${tradePlanStatus(s.tradePlan, now.getTime())}]`);
-      }
-    } catch {}
+      } catch {}
+    }
+    if (includeOpenSignals) {
+      try {
+        const open = (await repo.listSignals({ limit: 12, status: "open" })).filter((s) => s.direction !== "neutral" && s.tradePlan);
+        if (open.length) {
+          lines.push("## Signals still inside their entry window");
+          for (const s of open)
+            lines.push(`- ${s.direction.toUpperCase()} ${s.symbol} ${s.timeframe} grade ${s.grade} strength ${s.strength}, entry ${s.entry}, stop ${s.stopLoss}, target ${s.takeProfit}: ${describeTradePlan(s.tradePlan, now.getTime())} [${tradePlanStatus(s.tradePlan, now.getTime())}]`);
+        }
+      } catch {}
+    }
     try {
       const ks = await repo.getSetting("kill_switch", { engaged: false });
       if (ks.engaged)
@@ -10117,7 +10195,8 @@ function positionFacts(a, date) {
     return { kind: "position", content: `Holds ${p.qty}${unit} ${p.symbol} at an average price of ${p.avgPrice}${p.live ? `, live price ${p.live.price}` : ""} (from a positions screenshot attached on ${date})`, entities: [entity] };
   });
 }
-function formatImageForAgent(a, index, name) {
+function formatImageForAgent(a, index, name, opts = {}) {
+  const includeSignalEngine = Boolean(opts.includeSignalEngine);
   const lines = [`### Attached image ${index}: ${name}`, `Type: ${a.kind}. ${a.summary}`];
   if (a.instrument)
     lines.push(`Instrument shown: ${a.instrument}${a.timeframe ? ` on the ${a.timeframe} chart` : ""}${a.trend ? `, trend read from the chart: ${a.trend}` : ""}.`);
@@ -10145,11 +10224,13 @@ function formatImageForAgent(a, index, name) {
   const c = a.chart;
   if (c) {
     lines.push(`Live check of the chart's instrument ${c.symbol}: ${c.price != null ? `price ${c.price} now` : `no live quote (${c.priceError})`}.`);
-    if (c.engine) {
-      const e = c.engine;
-      lines.push(e.direction === "neutral" ? `Signal engine on ${c.symbol} ${c.timeframe} right now: no tradeable setup${e.blockedBy ? ` (${e.blockedBy})` : ""}. ${e.rationale}` : `Signal engine on ${c.symbol} ${c.timeframe} right now: ${e.direction.toUpperCase()}, grade ${e.grade}, strength ${e.strength}/100, ${e.setupLabel}, entry ${e.entry}, stop ${e.stopLoss}, target ${e.takeProfit}, expectancy ${signed2(e.edgeR, 2, "R")}, win probability ${e.prob != null ? `${Math.round(e.prob * 100)}%` : "n/a"}. ${e.entryWindow ?? ""}`);
-    } else
-      lines.push(`Signal engine could not analyse ${c.symbol}: ${c.engineError}`);
+    if (includeSignalEngine) {
+      if (c.engine) {
+        const e = c.engine;
+        lines.push(e.direction === "neutral" ? `Signal engine on ${c.symbol} ${c.timeframe} right now: no tradeable setup${e.blockedBy ? ` (${e.blockedBy})` : ""}. ${e.rationale}` : `Signal engine on ${c.symbol} ${c.timeframe} right now: ${e.direction.toUpperCase()}, grade ${e.grade}, strength ${e.strength}/100, ${e.setupLabel}, entry ${e.entry}, stop ${e.stopLoss}, target ${e.takeProfit}, expectancy ${signed2(e.edgeR, 2, "R")}, win probability ${e.prob != null ? `${Math.round(e.prob * 100)}%` : "n/a"}. ${e.entryWindow ?? ""}`);
+      } else
+        lines.push(`Signal engine could not analyse ${c.symbol}: ${c.engineError}`);
+    }
   }
   if (a.unreadable.length)
     lines.push(`Not legible in the image: ${a.unreadable.join("; ")}.`);
@@ -11166,9 +11247,16 @@ app.post("/api/agent/chat", async (c) => {
     await repo.attachToMessage(bound, sid, last.id);
   }
   const history = await repo.listMessages(sid);
-  const realtime = await buildRealtimeContext(repo, { tz, query: message }).catch(() => ({ formatted: "unavailable" }));
+  const intent = classifyChatIntent(message, history);
+  const scopedTools = selectToolsForIntent(intent);
+  const realtime = await buildRealtimeContext(repo, {
+    tz,
+    query: message,
+    minimal: intent.isCasualOrConcept,
+    includeOpenSignals: intent.wantsSignalsAny
+  }).catch(() => ({ formatted: "unavailable" }));
   const summary = parseSummary(await repo.getSummary(sid));
-  const llm = [{ role: "system", content: `${AGENT_SYSTEM_PROMPT}
+  const llm = [{ role: "system", content: `${buildSystemPromptForIntent(intent)}
 
 ## Real-time context
 ${realtime.formatted}${contextLine ? `
@@ -11197,7 +11285,7 @@ ${summary.text}` : ""}` }];
       }
       const userText = images.length ? `${m.content}
 
-${images.map((x, i) => formatImageForAgent(x.analysis, i + 1, x.name)).join(`
+${images.map((x, i) => formatImageForAgent(x.analysis, i + 1, x.name, { includeSignalEngine: intent.wantsMarketScan || intent.wantsSymbolSetup })).join(`
 
 `)}` : m.content;
       llm.push({ role: "user", content: userText, ...(imageParts.length ? { images: imageParts } : {}) });
@@ -11232,7 +11320,7 @@ data: ${JSON.stringify(data)}
         let finalText = "";
         const trace = [];
         for (let guard = 0;guard < TOOL_LOOP_MAX; guard++) {
-          const completion = await chatCompletion(c.env, llm, open ? TOOL_SCHEMAS : []);
+          const completion = await chatCompletion(c.env, llm, open ? scopedTools : []);
           const choice = completion.choices?.[0]?.message;
           if (!choice)
             throw new Error("empty completion");

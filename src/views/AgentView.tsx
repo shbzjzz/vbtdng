@@ -955,7 +955,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
               {sending && (
                 <div className="rounded-2xl bg-[#11161D] border border-white/8 p-4 space-y-2">
                   <div className="text-xs font-medium text-emerald-400">
-                    Researching live feeds and validating setups...
+                    {liveTools.length > 0 ? 'Checking requested data...' : 'Thinking...'}
                   </div>
                   {liveTools.map((t, idx) => (
                     <div
