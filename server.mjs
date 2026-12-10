@@ -1,4 +1,5 @@
 import { geminiChatCompletion, geminiWebSearch, geminiAnalyzeImage } from "./server/gemini.ts";
+import { PostgresD1Shim } from "./server/postgres-db.ts";
 var __defProp = Object.defineProperty;
 var __returnValue = (v) => v;
 function __exportSetter(name, newValue) {
@@ -3577,7 +3578,7 @@ function createRepo(db, userId = null) {
     async listOrders(accountId) {
       if (userId && !await this.getAccount(accountId))
         return [];
-      return (await all("SELECT * FROM paper_orders WHERE account_id = ? ORDER BY created_at ASC, rowid ASC", accountId)).map(orderFromRow);
+      return (await all("SELECT * FROM paper_orders WHERE account_id = ? ORDER BY created_at ASC, id ASC", accountId)).map(orderFromRow);
     },
     async getOrder(id) {
       const r = userId ? await first("SELECT o.* FROM paper_orders o JOIN paper_accounts a ON a.id = o.account_id WHERE o.id = ? AND a.user_id = ?", id, userId) : await first("SELECT * FROM paper_orders WHERE id = ?", id);
@@ -3706,7 +3707,7 @@ function createRepo(db, userId = null) {
       }
     },
     async resolvedSignals(limit = 500) {
-      const rows = userId ? await all("SELECT * FROM signals WHERE user_id = ? AND status IN ('win','loss','expired') ORDER BY exit_ts DESC, created_at DESC LIMIT ?", userId, Math.min(Math.max(limit, 1), 5000)) : await all("SELECT * FROM signals WHERE status IN ('win','loss','expired') ORDER BY exit_ts DESC, created_at DESC LIMIT ?", Math.min(Math.max(limit, 1), 5000));
+      const rows = userId ? await all("SELECT * FROM signals WHERE user_id = ? AND status IN ('win','loss','expired') ORDER BY exit_ts DESC NULLS LAST, created_at DESC LIMIT ?", userId, Math.min(Math.max(limit, 1), 5000)) : await all("SELECT * FROM signals WHERE status IN ('win','loss','expired') ORDER BY exit_ts DESC NULLS LAST, created_at DESC LIMIT ?", Math.min(Math.max(limit, 1), 5000));
       return rows.map((r) => {
         const s = signalFromRow(r);
         return { id: s.id, status: s.status, direction: s.direction, timeframe: s.timeframe, setup: s.setup, grade: s.grade, symbol: s.symbol, market: s.market, rMultiple: s.rMultiple, netR: s.netR, pnlPct: s.pnlPct, exitReason: s.exitReason, createdAt: s.createdAt, exitTs: s.exitTs, strength: s.strength };
@@ -3865,11 +3866,11 @@ function createRepo(db, userId = null) {
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant')) AS message_count,
                 (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant')) AS updated_at,
                 (SELECT x.content FROM chat_messages x WHERE x.id = 'summary:' || s.id) AS summary
-         FROM chat_sessions s WHERE s.user_id = ? ORDER BY updated_at DESC, s.created_at DESC` : `SELECT s.id, s.title, s.created_at,
+         FROM chat_sessions s WHERE s.user_id = ? ORDER BY updated_at DESC NULLS LAST, s.created_at DESC` : `SELECT s.id, s.title, s.created_at,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant')) AS message_count,
                 (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant')) AS updated_at,
                 (SELECT x.content FROM chat_messages x WHERE x.id = 'summary:' || s.id) AS summary
-         FROM chat_sessions s ORDER BY updated_at DESC, s.created_at DESC`;
+         FROM chat_sessions s ORDER BY updated_at DESC NULLS LAST, s.created_at DESC`;
       return (userId ? await all(sql, userId) : await all(sql)).map(chatSessionFromRow);
     },
     async createSession(title) {
@@ -3891,7 +3892,7 @@ function createRepo(db, userId = null) {
     async listMessages(sessionId) {
       if (userId && !await this.getSession(sessionId))
         return [];
-      const rows = await all("SELECT * FROM chat_messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY created_at ASC, rowid ASC", sessionId);
+      const rows = await all("SELECT * FROM chat_messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY created_at ASC, id ASC", sessionId);
       const msgs = rows.map(chatMessageFromRow);
       if (!msgs.length)
         return msgs;
@@ -10500,6 +10501,13 @@ app.use("/api/*", async (c, next) => {
   }
   const path = url.pathname;
   const pub = path === "/api" || path === "/api/auth/login" || path === "/api/auth/me" || path === "/api/ping";
+  if (c.env.DB instanceof PostgresD1Shim && !c.env.DB.ready && path !== "/api/ping") {
+    try {
+      await c.env.DB.ensureReady();
+    } catch {
+      return c.json({ error: "Database connection unavailable. Check DATABASE_URL configuration." }, 503);
+    }
+  }
   const user = await getSessionUser(c.env.DB, parseCookie(c.req.header("Cookie"), "vt_session"));
   c.set("user", user);
   const repo = createRepo(c.env.DB, user?.id ?? null);
@@ -10509,8 +10517,8 @@ app.use("/api/*", async (c, next) => {
     return c.json({ error: "unauthorized" }, 401);
   await next();
 });
-app.get("/api", (c) => c.json({ ok: true, service: "vibe-trading-api", time: new Date().toISOString(), vault: vaultReady() }));
-app.get("/api/ping", (c) => c.json({ ok: true, now: Date.now(), uptimeSec: Math.round((Date.now() - BOOTED_AT) / 1000), bootId: BOOT_ID }));
+app.get("/api", (c) => c.json({ ok: true, service: "vibe-trading-api", time: new Date().toISOString(), vault: vaultReady(), db: c.env.DB.engine ?? "sqlite" }));
+app.get("/api/ping", (c) => c.json({ ok: true, now: Date.now(), uptimeSec: Math.round((Date.now() - BOOTED_AT) / 1000), bootId: BOOT_ID, db: c.env.DB.engine ?? "sqlite", dbReady: c.env.DB instanceof PostgresD1Shim ? c.env.DB.ready : true }));
 app.get("/api/auth/me", async (c) => {
   const row = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM users").first().catch(() => ({ n: 0 }));
   const user = c.get("user");
@@ -11965,32 +11973,8 @@ var DATA_DIR = process.env.DATA_DIR ?? join(ROOT, "data", "db");
 var DB_PATH = process.env.DB_PATH ?? join(DATA_DIR, "custom.db");
 var DIST = process.env.DIST_DIR ?? join(ROOT, "apps/web/dist");
 var CRON_EVERY_MS = Math.max(1, Number(process.env.CRON_MINUTES ?? 10)) * 60000;
-mkdirSync2(DATA_DIR, { recursive: true });
-if (!existsSync(DB_PATH) && existsSync(join(ROOT, "db", "custom.db"))) {
-  copyFileSync(join(ROOT, "db", "custom.db"), DB_PATH);
-}
-if (!existsSync(join(DATA_DIR, ".vault-key")) && existsSync(join(ROOT, "db", ".vault-key"))) {
-  copyFileSync(join(ROOT, "db", ".vault-key"), join(DATA_DIR, ".vault-key"));
-}
-var db = new D1DatabaseShim(DB_PATH);
+var DATABASE_URL = process.env.DATABASE_URL?.trim();
 var USER_SCOPED_TABLES = ["broker_connections", "paper_accounts", "backtest_runs", "chat_sessions", "signals", "scan_tasks", "notifications", "agent_memory"];
-for (const table of USER_SCOPED_TABLES) {
-  const cols = db.raw.prepare(`PRAGMA table_info(${table})`).all();
-  if (cols.length > 0 && !cols.some((col) => col.name === "user_id")) {
-    db.raw.exec(`ALTER TABLE ${table} ADD COLUMN user_id TEXT`);
-  }
-}
-var schema2 = readFileSync(join(ROOT, "apps/worker/src/db/schema.sql"), "utf8");
-for (const stmt of schema2.replace(/--[^\n]*/g, "").split(";"))
-  if (stmt.trim())
-    db.raw.exec(stmt);
-for (const table of USER_SCOPED_TABLES) {
-  const cols = db.raw.prepare(`PRAGMA table_info(${table})`).all();
-  if (!cols.some((col) => col.name === "user_id")) {
-    db.raw.exec(`ALTER TABLE ${table} ADD COLUMN user_id TEXT`);
-  }
-  db.raw.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_user ON ${table}(user_id)`);
-}
 async function assignUnownedDataToUser(database, ownerId) {
   if (!ownerId)
     return;
@@ -12004,9 +11988,51 @@ async function assignUnownedDataToUser(database, ownerId) {
     }
   }
 }
-const existingOwner = db.raw.prepare("SELECT id FROM users ORDER BY is_owner DESC, created_at ASC LIMIT 1").get();
-if (existingOwner?.id) {
-  await assignUnownedDataToUser(db, existingOwner.id);
+mkdirSync2(DATA_DIR, { recursive: true });
+var db;
+if (DATABASE_URL) {
+  db = new PostgresD1Shim(DATABASE_URL);
+  try {
+    await db.ensureReady();
+    const existingOwner = await db.prepare("SELECT id FROM users ORDER BY is_owner DESC, created_at ASC LIMIT 1").first();
+    if (existingOwner?.id) {
+      await assignUnownedDataToUser(db, existingOwner.id);
+    }
+    console.log("[db] connected to PostgreSQL (Supabase) and verified schema");
+  } catch (err) {
+    console.error("[db] PostgreSQL startup connection failed:", err instanceof Error ? err.message : String(err));
+  }
+} else {
+  if (!existsSync(DB_PATH) && existsSync(join(ROOT, "db", "custom.db"))) {
+    copyFileSync(join(ROOT, "db", "custom.db"), DB_PATH);
+  }
+  if (!existsSync(join(DATA_DIR, ".vault-key")) && existsSync(join(ROOT, "db", ".vault-key"))) {
+    copyFileSync(join(ROOT, "db", ".vault-key"), join(DATA_DIR, ".vault-key"));
+  }
+  db = new D1DatabaseShim(DB_PATH);
+  db.engine = "sqlite";
+  for (const table of USER_SCOPED_TABLES) {
+    const cols = db.raw.prepare(`PRAGMA table_info(${table})`).all();
+    if (cols.length > 0 && !cols.some((col) => col.name === "user_id")) {
+      db.raw.exec(`ALTER TABLE ${table} ADD COLUMN user_id TEXT`);
+    }
+  }
+  var schema2 = readFileSync(join(ROOT, "apps/worker/src/db/schema.sql"), "utf8");
+  for (const stmt of schema2.replace(/--[^\n]*/g, "").split(";"))
+    if (stmt.trim())
+      db.raw.exec(stmt);
+  for (const table of USER_SCOPED_TABLES) {
+    const cols = db.raw.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((col) => col.name === "user_id")) {
+      db.raw.exec(`ALTER TABLE ${table} ADD COLUMN user_id TEXT`);
+    }
+    db.raw.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_user ON ${table}(user_id)`);
+  }
+  const existingOwner = db.raw.prepare("SELECT id FROM users ORDER BY is_owner DESC, created_at ASC LIMIT 1").get();
+  if (existingOwner?.id) {
+    await assignUnownedDataToUser(db, existingOwner.id);
+  }
+  console.log("[db] using local SQLite at", DB_PATH);
 }
 function vaultKey() {
   if (process.env.VAULT_KEY)
@@ -12037,6 +12063,9 @@ async function tick() {
   running = true;
   const t0 = Date.now();
   try {
+    if (db instanceof PostgresD1Shim && !db.ready) {
+      await db.ensureReady();
+    }
     const res = await runCron(env);
     const out = res?.outcomes ?? {};
     const errCount = Number(out.errors ?? 0);
@@ -12133,13 +12162,12 @@ if (typeof Bun !== "undefined") {
   stopServer = () => server.close();
 }
 console.log(`Vibe Trading listening on http://${HOST}:${PORT}  (open http://localhost:${PORT})`);
-console.log(`data: ${DB_PATH}  ·  spa: ${DIST}${existsSync(join(DIST, "index.html")) ? "" : '  (NOT BUILT — run "bun run build")'}  ·  cron: every ${CRON_EVERY_MS / 60000} min`);
+console.log(`data: ${DATABASE_URL ? "postgresql (DATABASE_URL)" : DB_PATH}  ·  spa: ${DIST}${existsSync(join(DIST, "index.html")) ? "" : '  (NOT BUILT — run "bun run build")'}  ·  cron: every ${CRON_EVERY_MS / 60000} min`);
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 function shutdown(signal) {
   console.log(`
 [server] ${signal} — shutting down`);
   stopServer();
-  db.close();
-  process.exit(0);
+  Promise.resolve(db.close()).finally(() => process.exit(0));
 }
