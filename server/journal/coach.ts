@@ -21,6 +21,7 @@ export interface JournalAnalytics {
   grossLossUsd: number;
   profitFactor: number | null;
   avgR: number | null;
+  avgRSampleCount: number;
   expectancyUsd: number;
   bySymbol: Record<string, JournalBucket>;
   byStrategy: Record<string, JournalBucket>;
@@ -103,6 +104,7 @@ export function computeJournalAnalytics(entries: JournalEntry[]): JournalAnalyti
     avgR: rVals.length
       ? Math.round((rVals.reduce((a, b) => a + b, 0) / rVals.length) * 100) / 100
       : null,
+    avgRSampleCount: rVals.length,
     expectancyUsd: closed.length ? Math.round((netPnlUsd / closed.length) * 100) / 100 : 0,
     bySymbol: groupBucket(closed, (e) => e.symbol),
     byStrategy: groupBucket(closed, (e) => e.strategyTag || e.setupTag || "untagged"),

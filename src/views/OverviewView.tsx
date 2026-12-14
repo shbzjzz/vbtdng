@@ -9,7 +9,16 @@ import {
   ShieldAlert,
   TrendingUp,
 } from 'lucide-react';
-import { api, fmtDrawdownPct, fmtMoney, fmtPct, fmtPrice, fmtRelativeTime } from '../lib/api';
+import {
+  api,
+  fmtDrawdownPct,
+  fmtMoney,
+  fmtPct,
+  fmtPrice,
+  fmtRelativeTime,
+  fmtTimestamp,
+  getTimeZoneShortLabel,
+} from '../lib/api';
 import { subscribePortfolioChanged } from '../lib/events';
 import type {
   AppView,
@@ -43,6 +52,7 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
   const [macroAsOf, setMacroAsOf] = useState<string | null>(null);
   const [calCurrency, setCalCurrency] = useState('');
   const [calImpact, setCalImpact] = useState('');
+  const [showAllProtective, setShowAllProtective] = useState(false);
   const [dismissInviteNotice, setDismissInviteNotice] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('vibe_invite_notice_dismissed') === '1';
@@ -379,26 +389,41 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
                 <strong>{unprotectedPositions.map((u) => `${u.symbol} (${u.accountName})`).join(', ')}</strong>
               </div>
             )}
-            {activeProtective.length === 0 ? (
+            {!hasLoaded ? (
+              <p className="text-xs text-slate-500 py-3 text-center">Loading protective orders...</p>
+            ) : activeProtective.length === 0 ? (
               <p className="text-xs text-slate-500 py-3 text-center">
                 No active protective triggers attached.
               </p>
             ) : (
-              <div className="divide-y divide-white/6 text-xs">
-                {activeProtective.slice(0, 8).map((po) => (
-                  <div key={po.id} className="py-2 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-semibold text-slate-100">{po.symbol}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[#0A0D12] border border-white/10 font-mono-num text-[10px] uppercase text-slate-300">
-                        {po.kind.replace('_', ' ')}
+              <div className="space-y-2">
+                <div className="divide-y divide-white/6 text-xs">
+                  {(showAllProtective ? activeProtective : activeProtective.slice(0, 8)).map((po) => (
+                    <div key={po.id} className="py-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-slate-100">{po.symbol}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#0A0D12] border border-white/10 font-mono-num text-[10px] uppercase text-slate-300">
+                          {po.kind.replace('_', ' ')}
+                        </span>
+                        <span className="text-slate-500 truncate">{po.accountName}</span>
+                      </div>
+                      <span className="font-mono-num text-slate-200 shrink-0">
+                        {po.side.toUpperCase()} @ {fmtPrice(po.triggerPrice, po.symbol)}
                       </span>
-                      <span className="text-slate-500 truncate">{po.accountName}</span>
                     </div>
-                    <span className="font-mono-num text-slate-200 shrink-0">
-                      {po.side.toUpperCase()} @ {fmtPrice(po.triggerPrice, po.symbol)}
-                    </span>
-                  </div>
-                ))}
+                  ))}
+                </div>
+                {activeProtective.length > 8 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllProtective((v) => !v)}
+                    className="w-full py-1.5 rounded-lg bg-[#0A0D12] border border-white/8 text-[11px] text-slate-300 hover:text-emerald-300 cursor-pointer"
+                  >
+                    {showAllProtective
+                      ? 'Show fewer'
+                      : `Show all ${activeProtective.length} active SL/TP orders`}
+                  </button>
+                )}
               </div>
             )}
           </section>
@@ -411,6 +436,7 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
                 <Calendar className="h-4 w-4 text-amber-400" />
                 <span>Economic Calendar</span>
+                <span className="text-[10px] font-mono-num text-slate-500">({getTimeZoneShortLabel()})</span>
               </div>
               <div className="flex items-center gap-1.5">
                 <select
@@ -496,7 +522,12 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
                       <div className="text-slate-300 mt-0.5 truncate">{ev.title}</div>
                     </div>
                     <div className="text-right font-mono-num text-[11px] text-slate-400 shrink-0">
-                      {ev.minutesTo != null ? (ev.minutesTo <= 0 ? 'Now' : `${ev.minutesTo}m`) : ev.time || '—'}
+                      {ev.time ? <div>{fmtTimestamp(ev.time)}</div> : null}
+                      {ev.minutesTo != null && (
+                        <div className="text-[10px] text-slate-500">
+                          {ev.minutesTo <= 0 ? 'Now' : ev.minutesTo < 120 ? `in ${ev.minutesTo}m` : `in ${Math.round(ev.minutesTo / 60)}h`}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}

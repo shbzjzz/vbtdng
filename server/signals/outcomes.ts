@@ -233,7 +233,10 @@ function bucketStats(rows: ResolvedSignalRow[]) {
     wilsonLower: wilsonLower2(wins.length, decided.length),
     avgR: avg(unique.map(grossROf)),
     netR: avg(unique.map(netROf)),
-    totalNetR: sum(unique.map(netROf)),
+    totalNetR: (() => {
+      const s = sum(unique.map(netROf));
+      return s == null ? null : Math.round(s * 1000) / 1000;
+    })(),
     profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
     avgWinR: avg(wins.map(netROf)),
     avgLossR: avg(losses.map(netROf)),
@@ -297,9 +300,12 @@ export function computeSignalStats(
     exitTs,
     createdAt,
   });
+  const stats = bucketStats(deduped);
   return {
-    ...bucketStats(deduped),
+    ...stats,
+    resolved: stats.n,
     open: openCount,
+    totalSignals: stats.n + openCount,
     avgPnlPct: deduped.length
       ? deduped.reduce((a, r) => a + (r.pnlPct ?? 0), 0) / deduped.length
       : null,

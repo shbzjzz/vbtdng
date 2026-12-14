@@ -508,7 +508,7 @@ async function fetchRss(
       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
       Accept: "application/rss+xml, application/xml, text/xml",
     },
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(4_500),
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`${source} ${res.status}`);
@@ -750,6 +750,8 @@ function entitySentiment(entity: ResolvedEntity, text: string) {
 const labelOf = (score: number): "bullish" | "bearish" | "neutral" =>
   score > 0.15 ? "bullish" : score < -0.15 ? "bearish" : "neutral";
 
+const inflightSentiment = new Map<string, Promise<SentimentResult>>();
+
 export async function getSentiment(
   rawSymbol: string,
   options?: string | { displayName?: string; now?: Date; includeWeb?: boolean },
@@ -761,34 +763,36 @@ export async function getSentiment(
   const hit = sentimentCache.get(cacheKey);
   if (hit && Date.now() - hit.at < SENTIMENT_CACHE_TTL) return hit.value;
 
-  const yahooTicker =
-    entity.market === "us" || entity.market === "global"
-      ? entity.canonical
-      : entity.market === "crypto"
-        ? `${entity.canonical.split("-")[0]}-USD`
-        : null;
-  const cointelegraph = entity.market === "crypto";
+  const inflightKey = `${cacheKey}|${opts.includeWeb === false ? "rss" : "web"}`;
+  const pending = inflightSentiment.get(inflightKey);
+  if (pending) return pending;
 
-  const headlineJobs = entity.queries.map((q) => fetchGoogleNews(q, 12, entity.lang));
-  if (yahooTicker) headlineJobs.push(fetchYahooHeadlines(yahooTicker, 12));
-  if (cointelegraph) {
-    headlineJobs.push(fetchRss("https://cointelegraph.com/rss", "CoinTelegraph", 40));
-  }
+  const work = (async () => {
+    const yahooTicker =
+      entity.market === "us" || entity.market === "global"
+        ? entity.canonical
+        : entity.market === "crypto"
+          ? `${entity.canonical.split("-")[0]}-USD`
+          : null;
+    const cointelegraph = entity.market === "crypto";
 
-  const webJobs =
-    opts.includeWeb === false
-      ? []
-      : [
-          runWebSearch(`${entity.aliases[0]} latest news analysis`, 8),
-          runWebSearch(`${entity.aliases[0]} sentiment today`, 6),
-        ];
+    const headlineJobs = entity.queries.map((q) => fetchGoogleNews(q, 12, entity.lang));
+    if (yahooTicker) headlineJobs.push(fetchYahooHeadlines(yahooTicker, 12));
+    if (cointelegraph) {
+      headlineJobs.push(fetchRss("https://cointelegraph.com/rss", "CoinTelegraph", 40));
+    }
 
-  const [headlineLists, webLists, events, fearGreed] = await Promise.all([
-    Promise.allSettled(headlineJobs),
-    Promise.allSettled(webJobs),
-    fetchEconomicCalendar().catch(() => [] as CalendarEvent[]),
-    entity.market === "crypto" ? fetchFearGreed().catch(() => null) : Promise.resolve(null),
-  ]);
+    const webJobs =
+      opts.includeWeb === false
+        ? []
+        : [runWebSearch(`${entity.aliases[0]} latest news analysis`, 6)];
+
+    const [headlineLists, webLists, events, fearGreed] = await Promise.all([
+      Promise.allSettled(headlineJobs),
+      Promise.allSettled(webJobs),
+      fetchEconomicCalendar().catch(() => [] as CalendarEvent[]),
+      entity.market === "crypto" ? fetchFearGreed().catch(() => null) : Promise.resolve(null),
+    ]);
 
   const collected: Array<RssItem & { reliability: number }> = [];
   const seen: string[] = [];
@@ -941,4 +945,10 @@ export async function getSentiment(
 
   sentimentCache.set(cacheKey, { at: Date.now(), value: result });
   return result;
+  })().finally(() => {
+    inflightSentiment.delete(inflightKey);
+  });
+
+  inflightSentiment.set(inflightKey, work);
+  return work;
 }

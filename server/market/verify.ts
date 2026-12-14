@@ -4,21 +4,21 @@ import { getChain, SOURCES, VERIFY_SOURCES } from "./gateway.ts";
 import { marketClock } from "./time.ts";
 
 const THRESHOLD_PCT: Record<MarketKind, number> = {
-  forex: 0.15,
-  us: 0.2,
-  global: 0.3,
-  a_share: 0.2,
-  hk: 0.2,
-  crypto: 0.4,
+  forex: 0.35,
+  us: 0.25,
+  global: 0.35,
+  a_share: 0.25,
+  hk: 0.25,
+  crypto: 0.45,
 };
 
 const STALE_SEC: Record<MarketKind, number> = {
-  forex: 180,
-  us: 180,
-  global: 300,
-  a_share: 180,
-  hk: 180,
-  crypto: 120,
+  forex: 600,
+  us: 240,
+  global: 360,
+  a_share: 240,
+  hk: 240,
+  crypto: 150,
 };
 
 export interface SourceVerificationCheck {
@@ -46,6 +46,7 @@ export interface PriceVerificationResult {
   spreadPct: number | null;
   thresholdPct: number;
   status: "verified" | "single_source" | "divergent" | "no_data";
+  disagreementDetail?: string | null;
   freshSources: number;
   marketOpen: boolean;
   sessionLabel: string;
@@ -117,6 +118,7 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
   );
 
   const priced = checks.filter((c) => c.price != null);
+  const liquidPriced = priced.filter((c) => c.note !== "illiquid book — excluded");
   const fresh = priced.filter((c) => !c.stale);
   if (!priced.length) {
     return {
@@ -127,6 +129,7 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
       spreadPct: null,
       thresholdPct,
       status: "no_data",
+      disagreementDetail: null,
       freshSources: 0,
       marketOpen: clock.open,
       sessionLabel: clock.label,
@@ -135,7 +138,7 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
     };
   }
 
-  const pool = fresh.length ? fresh : priced;
+  const pool = fresh.length ? fresh : liquidPriced.length ? liquidPriced : priced;
   const prices = pool.map((v) => v.price as number).sort((a, b) => a - b);
   const mid = Math.floor(prices.length / 2);
   let consensus: number;
@@ -152,34 +155,46 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
   for (const v of priced) {
     v.deviationPct = consensus ? (((v.price as number) - consensus) / consensus) * 100 : 0;
   }
-  const spreadPct = consensus ? ((prices[prices.length - 1] - prices[0]) / consensus) * 100 : null;
-  const allPrices = priced.map((v) => v.price as number).sort((a, b) => a - b);
-  const allSpreadPct =
-    consensus && allPrices.length >= 2
-      ? ((allPrices[allPrices.length - 1] - allPrices[0]) / consensus) * 100
+  const spreadPct =
+    consensus && prices.length >= 2 ? ((prices[prices.length - 1] - prices[0]) / consensus) * 100 : null;
+  const liquidPrices = liquidPriced.map((v) => v.price as number).sort((a, b) => a - b);
+  const liquidSpreadPct =
+    consensus && liquidPrices.length >= 2
+      ? ((liquidPrices[liquidPrices.length - 1] - liquidPrices[0]) / consensus) * 100
       : spreadPct;
-  const reportedSpreadPct =
-    allSpreadPct != null && (spreadPct == null || allSpreadPct > spreadPct)
-      ? allSpreadPct
-      : spreadPct;
+
+  // When >=2 fresh sources exist, judge spread strictly from fresh sources so stale/illiquid backups do not cause false divergence.
+  const effectiveSpreadPct = fresh.length >= 2 ? spreadPct : liquidSpreadPct;
   const freshSources = fresh.length;
   const grossDivergence =
-    allSpreadPct != null && allSpreadPct > Math.max(thresholdPct * 3, 1.5);
+    fresh.length < 2 &&
+    liquidSpreadPct != null &&
+    liquidSpreadPct > Math.max(thresholdPct * 4, 2.0);
 
   let status: PriceVerificationResult["status"];
   if (!freshSources && clock.open && !grossDivergence) status = "no_data";
-  else if (grossDivergence || (spreadPct != null && spreadPct > thresholdPct)) status = "divergent";
+  else if (grossDivergence || (effectiveSpreadPct != null && effectiveSpreadPct > thresholdPct)) status = "divergent";
   else if (freshSources <= 1 && clock.open) status = "single_source";
   else status = "verified";
+
+  let disagreementDetail: string | null = null;
+  if (status === "divergent") {
+    const compareList = fresh.length >= 2 ? fresh : liquidPriced.length >= 2 ? liquidPriced : priced;
+    const summary = compareList
+      .map((c) => `${c.label} ${Number(c.price).toPrecision(6)}`)
+      .join(" vs ");
+    disagreementDetail = `${summary} (spread ${(effectiveSpreadPct ?? 0).toFixed(2)}% > ${thresholdPct.toFixed(2)}% limit)`;
+  }
 
   return {
     symbol: detected.canonical,
     market: detected.market,
     consensus,
     consensusAsOf: newest?.asOf ?? null,
-    spreadPct: reportedSpreadPct != null ? Math.round(reportedSpreadPct * 1000) / 1000 : null,
+    spreadPct: effectiveSpreadPct != null ? Math.round(effectiveSpreadPct * 1000) / 1000 : null,
     thresholdPct,
     status,
+    disagreementDetail,
     freshSources,
     marketOpen: clock.open,
     sessionLabel: clock.label,

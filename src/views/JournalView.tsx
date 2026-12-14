@@ -380,6 +380,10 @@ export function JournalView() {
             {
               label: 'Avg R',
               val: analytics.avgR != null ? `${analytics.avgR >= 0 ? '+' : ''}${analytics.avgR.toFixed(2)}R` : '—',
+              sub:
+                analytics.avgRSampleCount != null
+                  ? `${analytics.avgRSampleCount}/${analytics.closedTrades} with SL`
+                  : undefined,
             },
             {
               label: 'Expectancy / Trade',
@@ -392,6 +396,9 @@ export function JournalView() {
               <div className={`font-mono-num text-sm sm:text-base font-semibold mt-1 ${k.tone || 'text-slate-100'}`}>
                 {k.val}
               </div>
+              {'sub' in k && k.sub && (
+                <div className="text-[10px] text-slate-500 mt-0.5 font-mono-num">{k.sub}</div>
+              )}
             </div>
           ))}
         </div>

@@ -13,6 +13,13 @@ import {
 } from "../risk/manager.ts";
 import type { MarketKind, ProtectiveOrder } from "../types.ts";
 import { dispatchNotification } from "../alerts/service.ts";
+import {
+  computeBrokerCreditBonus,
+  computeBrokerFeeUsd,
+  getBrokerSpreadBps,
+  getPaperBrokerProfile,
+  type PaperBrokerProfile,
+} from "./brokers.ts";
 
 export const FEE_BPS = 2;
 export const SLIPPAGE_BPS = 2;
@@ -231,11 +238,52 @@ const fallbackConversion = (symbol: string, price: number): number => {
   return pair && pair.base === "USD" && price > 0 ? 1 / price : 1;
 };
 
+export async function getActivePaperBroker(
+  store: AppRepo,
+  accountId?: string | null,
+): Promise<PaperBrokerProfile> {
+  if (accountId) {
+    const perAcc = await store.getSetting<string | null>(`paper_broker:${accountId}`, null).catch(() => null);
+    if (perAcc) return getPaperBrokerProfile(perAcc);
+  }
+  const userDefault = await store.getSetting<string | null>("paper_broker:default", null).catch(() => null);
+  return getPaperBrokerProfile(userDefault);
+}
+
+export async function setActivePaperBroker(
+  store: AppRepo,
+  brokerId: string,
+  accountId?: string | null,
+): Promise<PaperBrokerProfile> {
+  const profile = getPaperBrokerProfile(brokerId);
+  await store.setSetting("paper_broker:default", profile.id);
+  if (accountId) {
+    await store.setSetting(`paper_broker:${accountId}`, profile.id);
+  }
+  return profile;
+}
+
+export async function getPaperRiskMode(store: AppRepo): Promise<"mt5_free" | "strict"> {
+  const raw = await store.getSetting<string>("paper_risk_mode", "mt5_free").catch(() => "mt5_free");
+  return raw === "strict" ? "strict" : "mt5_free";
+}
+
+export async function setPaperRiskMode(
+  store: AppRepo,
+  mode: "mt5_free" | "strict",
+): Promise<"mt5_free" | "strict"> {
+  const normalized = mode === "strict" ? "strict" : "mt5_free";
+  await store.setSetting("paper_risk_mode", normalized);
+  return normalized;
+}
+
 export async function snapshotFromAccount(
   account: NonNullable<Awaited<ReturnType<AppRepo["getAccount"]>>>,
   orders: OrderRow[],
   protectiveOrders: ProtectiveOrder[] = [],
+  brokerProfile?: PaperBrokerProfile,
 ) {
+  const profile = brokerProfile ?? getPaperBrokerProfile();
   const positions = await computePositions(orders);
   const open = [...positions].filter(([, p]) => p.qty !== 0);
   const live = new Map<string, number>();
@@ -256,6 +304,7 @@ export async function snapshotFromAccount(
   let cash = account.startingCash;
   let forexNotional = 0;
   let shortNotional = 0;
+  let longNonFxNotional = 0;
   let openValue = 0;
   const outPositions: Array<{
     symbol: string;
@@ -288,7 +337,8 @@ export async function snapshotFromAccount(
       : pos.qty * price * conv - pos.basis;
     openValue += isMargined ? unrealizedPnl : pos.basis + unrealizedPnl;
     if (isFx) forexNotional += notional;
-    if (isShort) shortNotional += notional;
+    else if (isShort) shortNotional += notional;
+    else longNonFxNotional += notional;
     outPositions.push({
       symbol,
       market: detectMarket(symbol).market,
@@ -304,8 +354,15 @@ export async function snapshotFromAccount(
   }
 
   const nav = cash + openValue;
-  const marginUsed = forexNotional / FOREX_LEVERAGE + shortNotional * 0.5;
-  const marginLevelPct = marginUsed > 0 ? (nav / marginUsed) * 100 : null;
+  const creditBonus = computeBrokerCreditBonus(account.startingCash, profile);
+  const equity = nav + creditBonus;
+  const balance = account.startingCash + realizedTotal - openEntryFeesTotal;
+  const fxLev = profile.fxLeverage > 0 ? profile.fxLeverage : FOREX_LEVERAGE;
+  const marginUsed =
+    profile.cfdLeverage > 1
+      ? forexNotional / fxLev + (shortNotional + longNonFxNotional) / profile.cfdLeverage
+      : forexNotional / fxLev + shortNotional * 0.5;
+  const marginLevelPct = marginUsed > 0 ? (equity / marginUsed) * 100 : null;
   const activeProtective = protectiveOrders.filter((p) => p.status === "active");
 
   return {
@@ -313,6 +370,9 @@ export async function snapshotFromAccount(
     name: account.name,
     baseCurrency: account.baseCurrency,
     cash,
+    balance,
+    creditBonus,
+    equity,
     startingCash: account.startingCash,
     positions: outPositions.sort((a, b) => b.marketValue - a.marketValue),
     protectiveOrders: activeProtective,
@@ -324,37 +384,54 @@ export async function snapshotFromAccount(
     openEntryFeesUsd: openEntryFeesTotal,
     forexNotional,
     marginUsed,
-    freeMargin: Math.max(0, nav - marginUsed),
+    freeMargin: Math.max(0, equity - marginUsed),
     marginLevelPct,
-    leverage: nav > 0 ? (forexNotional + shortNotional) / nav : null,
+    leverage: equity > 0 ? (forexNotional + shortNotional + (profile.cfdLeverage > 1 ? longNonFxNotional : 0)) / equity : null,
+    brokerId: profile.id,
+    brokerProfile: profile,
   };
 }
 
 export async function getAccountSnapshot(store: AppRepo, accountId: string) {
   const account = await store.getAccount(accountId);
   if (!account) return null;
-  const [orders, protective] = await Promise.all([
+  const [orders, protective, brokerProfile] = await Promise.all([
     store.listOrders(accountId),
     store.listProtectiveOrders(accountId, true),
+    getActivePaperBroker(store, accountId),
   ]);
-  return snapshotFromAccount(account, orders, protective);
+  return snapshotFromAccount(account, orders, protective, brokerProfile);
 }
 
-function estimateSpreadAndSlippage(
+export function estimateSpreadAndSlippage(
   market: string,
   side: "buy" | "sell",
   refPrice: number,
   qty: number,
   bid?: number | null,
   ask?: number | null,
+  brokerProfile?: PaperBrokerProfile,
+  symbol?: string,
 ): { executionPrice: number; spreadCostPerUnit: number; slippagePerUnit: number } {
-  let halfSpread = refPrice * ((DEFAULT_SPREAD_BPS[market] ?? 4) / 20_000);
-  if (bid != null && ask != null && ask > bid && bid > 0) {
+  const spreadBps = brokerProfile
+    ? getBrokerSpreadBps(brokerProfile, market, symbol)
+    : (DEFAULT_SPREAD_BPS[market] ?? 4);
+  let halfSpread = refPrice * (spreadBps / 20_000);
+  // When using an explicit non-default broker profile, honor that broker's configured spread model consistently;
+  // for default sim, prefer tighter live bid/ask if provided.
+  if (
+    (!brokerProfile || brokerProfile.id === "vibe_default") &&
+    bid != null &&
+    ask != null &&
+    ask > bid &&
+    bid > 0
+  ) {
     halfSpread = Math.min(refPrice * 0.01, (ask - bid) / 2);
   }
   const notionalApprox = qty * refPrice;
   const sizeImpactBps = notionalApprox > 250_000 ? 4 : notionalApprox > 50_000 ? 2 : 0;
-  const slipFraction = (SLIPPAGE_BPS + sizeImpactBps) / 10_000;
+  const baseSlipBps = brokerProfile ? brokerProfile.slippageBps : SLIPPAGE_BPS;
+  const slipFraction = (baseSlipBps + sizeImpactBps) / 10_000;
   const slippagePerUnit = refPrice * slipFraction;
   const dir = side === "buy" ? 1 : -1;
   const executionPrice = refPrice + dir * (halfSpread + slippagePerUnit);
@@ -378,8 +455,16 @@ async function bookFill(
   } = {},
 ) {
   const conv = (await quoteCurrencyToUsd(order.symbol, price).catch(() => null)) ?? 1;
-  // Always compute and persist commission fees in account base USD (BUG-26)
-  const feeUsd = price * order.qty * conv * (FEE_BPS / 10_000);
+  const brokerProfile = await getActivePaperBroker(store, order.accountId);
+  const notionalUsd = price * order.qty * conv;
+  // Always compute and persist commission fees in account base USD using the active broker profile (BUG-26)
+  const feeUsd = computeBrokerFeeUsd({
+    profile: brokerProfile,
+    symbol: order.symbol,
+    isForex: fxPair(order.symbol) !== null,
+    qty: order.qty,
+    notionalUsd,
+  });
   const others = (await store.listOrders(order.accountId)).filter((o) => o.id !== order.id);
   const pos = (await computePositions(others)).get(order.symbol) ?? emptyPosition();
   const openedAtBeforeClose = pos.openedAt;
@@ -397,9 +482,21 @@ async function bookFill(
     true,
   );
 
+  let stopLossRef = meta.stopLossForJournal ?? null;
+  if (fillInfo.closedQty > 0 && !stopLossRef) {
+    const activeProt = await store.listProtectiveOrders(order.accountId, true).catch(() => []);
+    const slProt = activeProt.find(
+      (p) =>
+        p.symbol === order.symbol &&
+        (p.kind === "sl" || p.kind === "trailing_stop" || p.kind === "breakeven") &&
+        p.triggerPrice > 0,
+    );
+    if (slProt) stopLossRef = slProt.triggerPrice;
+  }
+
   let rMultiple: number | null = null;
-  if (fillInfo.closedQty > 0 && meta.stopLossForJournal) {
-    const riskPerUnit = Math.abs(fillInfo.entryPriceBeforeClose - meta.stopLossForJournal);
+  if (fillInfo.closedQty > 0 && stopLossRef) {
+    const riskPerUnit = Math.abs(fillInfo.entryPriceBeforeClose - stopLossRef);
     if (riskPerUnit > 0) {
       const closedSign = order.side === "sell" ? 1 : -1;
       rMultiple =
@@ -563,10 +660,14 @@ export interface PlacePaperOrderInput {
   takeProfit?: number | null;
   trailingStopPct?: number | null;
   breakevenTriggerPct?: number | null;
+  timeInForce?: "GTC" | "DAY" | "GTD";
+  expiresAt?: number | null;
   note?: string;
   source?: string;
   allowUnprotected?: boolean;
   bypassRiskCheck?: boolean;
+  /** MT5-style relaxed paper execution: optional SL/TP, non-blocking risk advisories, broker leverage & bonus margin */
+  relaxedRisk?: boolean;
 }
 
 export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInput) {
@@ -585,6 +686,8 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
   const symbol = detected.canonical;
   const pair = fxPair(symbol);
   const clk = clockProvider(detected.market);
+  const brokerProfile = await getActivePaperBroker(store, input.accountId);
+  const warnings: string[] = [];
 
   if (input.type === "limit" && !(input.limitPrice && input.limitPrice > 0)) {
     return { ok: false, message: "Limit orders require a positive limit price" };
@@ -599,12 +702,17 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     return { ok: false, message: "Stop-limit orders require both a stop trigger price and a limit price" };
   }
 
-  // Block market orders when market session is closed (BUG-30)
+  // Block market orders when market session is closed in strict mode (BUG-30);
+  // in relaxed MT5 paper mode, allow paper testing with an informational warning.
   if (input.type === "market" && !clk.open && !input.bypassRiskCheck) {
-    return {
-      ok: false,
-      message: `Market closed (${clk.label}): market orders for ${symbol} cannot execute while the session is closed. Place a pending limit or stop order instead.`,
-    };
+    if (input.relaxedRisk) {
+      warnings.push(`Market session is currently ${clk.label}; paper order filled at latest reference price.`);
+    } else {
+      return {
+        ok: false,
+        message: `Market closed (${clk.label}): market orders for ${symbol} cannot execute while the session is closed. Place a pending limit or stop order instead.`,
+      };
+    }
   }
 
   const qp = getRiskQuoteProvider();
@@ -655,7 +763,7 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
 
   const orders = await store.listOrders(input.accountId);
   const protective = await store.listProtectiveOrders(input.accountId, true);
-  const snapshot = await snapshotFromAccount(account, orders, protective);
+  const snapshot = await snapshotFromAccount(account, orders, protective, brokerProfile);
 
   const held = snapshot.positions.find((p) => p.symbol === symbol)?.qty ?? 0;
   const signedQty = input.side === "buy" ? input.qty : -input.qty;
@@ -664,7 +772,8 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     Math.sign(held) !== Math.sign(signedQty) &&
     input.qty <= Math.abs(held) + 1e-9;
 
-  // Mandatory SL & TP validation on opening/increasing orders (BUG-09)
+  // SL & TP geometry validation (always enforced when SL/TP are provided);
+  // mandatory SL/TP only enforced when relaxedRisk is not active (BUG-09 preserved for strict mode)
   const hasSl = input.stopLoss != null && Number.isFinite(input.stopLoss) && input.stopLoss > 0;
   const hasTp =
     input.takeProfit != null && Number.isFinite(input.takeProfit) && input.takeProfit > 0;
@@ -704,7 +813,7 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
         };
       }
     }
-    if (!input.allowUnprotected && (!(hasSl || hasTrail) || !hasTp)) {
+    if (!input.relaxedRisk && !input.allowUnprotected && (!(hasSl || hasTrail) || !hasTp)) {
       return {
         ok: false,
         message:
@@ -713,7 +822,7 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     }
   }
 
-  // Check Risk Limits hard gate unless bypassed by internal protective/stop-out close
+  // Risk Limits: advisory warnings in MT5 relaxed mode; hard gate in strict mode
   if (!input.bypassRiskCheck) {
     const limits = await store.getRiskLimits();
     const todayStart = new Date();
@@ -735,39 +844,72 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
       stopLoss: input.stopLoss,
     });
     if (!riskCheck.allowed) {
-      return {
-        ok: false,
-        message: `Risk limit blocked order: ${riskCheck.reasons[0]}`,
-        riskReasons: riskCheck.reasons,
-      };
+      if (input.relaxedRisk) {
+        warnings.push(...riskCheck.reasons);
+      } else {
+        return {
+          ok: false,
+          message: `Risk limit blocked order: ${riskCheck.reasons[0]}`,
+          riskReasons: riskCheck.reasons,
+        };
+      }
     }
   }
+
+  const effectiveFxLev = brokerProfile.fxLeverage > 0 ? brokerProfile.fxLeverage : FOREX_LEVERAGE;
+  const equityForMargin = Math.max(snapshot.equity, 0);
 
   if (pair) {
     const after = Math.abs(held + signedQty) * refPrice * conv;
     const exposure = snapshot.forexNotional - Math.abs(held) * refPrice * conv + after;
-    const maximum = Math.max(snapshot.nav, 0) * FOREX_LEVERAGE;
+    const maximum = equityForMargin * effectiveFxLev;
     if (exposure > maximum + 1e-6) {
       return {
         ok: false,
-        message: `Forex exposure limit: order would take FX notional to ${usd(exposure)} vs maximum ${usd(maximum)} (${FOREX_LEVERAGE}x equity)`,
+        message: `Insufficient margin (${brokerProfile.name} 1:${effectiveFxLev}): FX notional ${usd(exposure)} exceeds max ${usd(maximum)}`,
       };
+    }
+  } else if (brokerProfile.cfdLeverage > 1) {
+    // MT5 CFD margin check using broker leverage & tradable credit bonus
+    if (!isClosingOnly) {
+      const orderNotional = input.qty * refPrice * conv;
+      const requiredMargin = orderNotional / brokerProfile.cfdLeverage;
+      const estFee = computeBrokerFeeUsd({
+        profile: brokerProfile,
+        symbol,
+        isForex: false,
+        qty: input.qty,
+        notionalUsd: orderNotional,
+      });
+      if (requiredMargin + estFee > snapshot.freeMargin + 1e-6) {
+        return {
+          ok: false,
+          message: `Insufficient Free Margin (${brokerProfile.name} 1:${brokerProfile.cfdLeverage}): need ${usd(requiredMargin + estFee)}, have ${usd(snapshot.freeMargin)}`,
+        };
+      }
     }
   } else if (input.side === "buy") {
     if (held >= 0) {
-      const cost = input.qty * refPrice * (1 + (SLIPPAGE_BPS + FEE_BPS) / 10_000) * conv;
-      if (cost > snapshot.cash + 1e-6) {
+      const estFee = computeBrokerFeeUsd({
+        profile: brokerProfile,
+        symbol,
+        isForex: false,
+        qty: input.qty,
+        notionalUsd: input.qty * refPrice * conv,
+      });
+      const cost = input.qty * refPrice * (1 + brokerProfile.slippageBps / 10_000) * conv + estFee;
+      if (cost > snapshot.cash + snapshot.creditBonus + 1e-6) {
         return {
           ok: false,
-          message: `Insufficient cash: need ${usd(cost)}, have ${usd(snapshot.cash)}`,
+          message: `Insufficient funds: need ${usd(cost)}, have ${usd(snapshot.cash + snapshot.creditBonus)}`,
         };
       }
     }
   } else if (input.side === "sell") {
-    // Allow shorting if margin equity covers 50% initial requirement for non-FX shorts
+    // Allow shorting if margin equity covers initial requirement for non-FX shorts
     if (held <= 0) {
       const shortNotional = input.qty * refPrice * conv;
-      const maxShortNotional = Math.max(snapshot.nav, 0) * 4;
+      const maxShortNotional = equityForMargin * 4;
       if (shortNotional > maxShortNotional) {
         return {
           ok: false,
@@ -777,10 +919,15 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     }
   }
 
-  const orderNote =
-    !isClosingOnly && input.allowUnprotected && (!(hasSl || hasTrail) || !hasTp)
+  const baseNote =
+    !isClosingOnly && !input.relaxedRisk && input.allowUnprotected && (!(hasSl || hasTrail) || !hasTp)
       ? `${input.note ? `${input.note} | ` : ""}[UNPROTECTED OVERRIDE]`
       : input.note ?? null;
+  const tifTag =
+    input.type !== "market" && (input.timeInForce === "DAY" || input.timeInForce === "GTD" || input.expiresAt)
+      ? `[TIF:${input.timeInForce || "GTD"}${input.expiresAt && Number.isFinite(input.expiresAt) ? `|EXP:${Math.round(input.expiresAt)}` : ""}]`
+      : null;
+  const orderNote = tifTag ? (baseNote ? `${baseNote} | ${tifTag}` : tifTag) : baseNote;
 
   const order = await store.createOrder({
     accountId: input.accountId,
@@ -872,6 +1019,8 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
       input.qty,
       quote.bid,
       quote.ask,
+      brokerProfile,
+      symbol,
     );
     const fillPrice =
       input.side === "buy"
@@ -898,9 +1047,10 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     }).catch(() => null);
     return {
       ok: true,
-      message: `Limit ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} filled @ ${fmtPrice(fillPrice, pair)} — fee ${usd(booked.fee)}`,
+      message: `Limit ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} filled @ ${fmtPrice(fillPrice, pair)} — fee ${usd(booked.fee)} (${brokerProfile.brand})`,
       orderId: order.id,
       protectiveOrders: attached,
+      warnings,
       fill: { price: fillPrice, qty: input.qty, fee: booked.fee },
     };
   }
@@ -912,6 +1062,8 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     input.qty,
     quote.bid,
     quote.ask,
+    brokerProfile,
+    symbol,
   );
   const booked = await bookFill(store, order, est.executionPrice, {
     spreadCostUsd: est.spreadCostPerUnit * input.qty * conv,
@@ -935,9 +1087,10 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
 
   return {
     ok: true,
-    message: `${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} filled @ ${fmtPrice(est.executionPrice, pair)} — fee ${usd(booked.fee)}`,
+    message: `${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} filled @ ${fmtPrice(est.executionPrice, pair)} — fee ${usd(booked.fee)} (${brokerProfile.brand})`,
     orderId: order.id,
     protectiveOrders: attached,
+    warnings,
     fill: { price: est.executionPrice, qty: input.qty, fee: booked.fee },
   };
 }
@@ -949,9 +1102,25 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
   if (!account) return 0;
 
   const qp = getRiskQuoteProvider();
+  const brokerProfile = await getActivePaperBroker(store, accountId);
   let filled = 0;
 
+  const nowMs = Date.now();
   for (const order of await store.listPendingLimitOrders(accountId)) {
+    // Expire pending orders whose time-in-force / expiry timestamp has elapsed
+    if (order.expiresAt != null && Number.isFinite(order.expiresAt) && order.expiresAt <= nowMs) {
+      const expired = await store.expireOrder(order.id).catch(() => false);
+      if (expired) {
+        await dispatchNotification(store, {
+          category: "paper_fill",
+          title: `Pending order expired: ${order.side.toUpperCase()} ${order.symbol}`,
+          body: `${order.type.replace("_", " ")} order (${order.timeInForce ?? "GTD"}) expired unfilled.`,
+          refId: order.id,
+        }).catch(() => null);
+      }
+      continue;
+    }
+
     // Skip orders for closed markets (BUG-30)
     const clk = clockProvider(order.market as MarketKind);
     if (!clk.open) continue;
@@ -974,7 +1143,22 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
       const limit = order.limitPrice ?? 0;
       if (!(limit > 0)) continue;
       if (!(order.side === "buy" ? price <= limit : price >= limit)) continue;
-      fillPrice = limit;
+      const est = estimateSpreadAndSlippage(
+        order.market,
+        order.side,
+        price,
+        order.qty,
+        quote.bid,
+        quote.ask,
+        brokerProfile,
+        order.symbol,
+      );
+      fillPrice =
+        order.side === "buy"
+          ? Math.min(est.executionPrice, limit)
+          : Math.max(est.executionPrice, limit);
+      spreadCostUsd = est.spreadCostPerUnit * order.qty * convEst;
+      slippageCostUsd = est.slippagePerUnit * order.qty * convEst;
     } else if (order.type === "stop_market") {
       const sp = order.stopPrice ?? 0;
       if (!(sp > 0)) continue;
@@ -987,6 +1171,8 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
         order.qty,
         quote.bid,
         quote.ask,
+        brokerProfile,
+        order.symbol,
       );
       fillPrice = est.executionPrice;
       spreadCostUsd = est.spreadCostPerUnit * order.qty * convEst;
@@ -1017,6 +1203,8 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
         order.qty,
         quote.bid,
         quote.ask,
+        brokerProfile,
+        order.symbol,
       );
       fillPrice =
         order.side === "buy"
@@ -1032,9 +1220,25 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
 
     const conv = (await quoteCurrencyToUsd(order.symbol, fillPrice).catch(() => null)) ?? 1;
     if (!fxPair(order.symbol) && order.side === "buy") {
-      const snap = await snapshotFromAccount(account, await store.listOrders(accountId));
-      const cost = fillPrice * order.qty * (1 + FEE_BPS / 10_000) * conv;
-      if (cost > snap.cash) continue;
+      const snap = await snapshotFromAccount(
+        account,
+        await store.listOrders(accountId),
+        [],
+        brokerProfile,
+      );
+      const notional = fillPrice * order.qty * conv;
+      const estFee = computeBrokerFeeUsd({
+        profile: brokerProfile,
+        symbol: order.symbol,
+        isForex: false,
+        qty: order.qty,
+        notionalUsd: notional,
+      });
+      if (brokerProfile.cfdLeverage > 1) {
+        if (notional / brokerProfile.cfdLeverage + estFee > snap.freeMargin) continue;
+      } else if (notional + estFee > snap.cash + snap.creditBonus) {
+        continue;
+      }
     }
     const booked = await bookFill(store, order, fillPrice, { spreadCostUsd, slippageCostUsd });
     if (booked.filled) {
@@ -1213,15 +1417,17 @@ export async function evaluateProtectiveOrders(
     }
   }
 
-  // Margin Call & Stop-Out check on leveraged positions
+  // Margin Call & Stop-Out check on leveraged positions using active broker profile thresholds
   let stopOuts = 0;
   const freshSnap = await getAccountSnapshot(store, accountId);
   if (freshSnap && freshSnap.marginLevelPct != null) {
-    if (freshSnap.marginLevelPct <= 50 && freshSnap.positions.length > 0) {
-      const fxPositions = freshSnap.positions
-        .filter((p) => fxPair(p.symbol) !== null)
+    const stopOutPct = freshSnap.brokerProfile?.stopOutPct ?? 50;
+    const marginCallPct = freshSnap.brokerProfile?.marginCallPct ?? 100;
+    if (freshSnap.marginLevelPct <= stopOutPct && freshSnap.positions.length > 0) {
+      const leveragedPositions = freshSnap.positions
+        .filter((p) => (freshSnap.brokerProfile?.cfdLeverage ?? 1) > 1 || fxPair(p.symbol) !== null)
         .sort((a, b) => a.unrealizedPnl - b.unrealizedPnl);
-      const victim = fxPositions[0];
+      const victim = leveragedPositions[0];
       if (victim) {
         const closeSide: "buy" | "sell" = victim.qty > 0 ? "sell" : "buy";
         const closeRes = await placePaperOrder(store, {
@@ -1230,7 +1436,7 @@ export async function evaluateProtectiveOrders(
           side: closeSide,
           type: "market",
           qty: Math.abs(victim.qty),
-          note: `Margin Stop-Out liquidation (margin level ${freshSnap.marginLevelPct.toFixed(1)}%)`,
+          note: `Margin Stop-Out liquidation (margin level ${freshSnap.marginLevelPct.toFixed(1)}% <= ${stopOutPct}%)`,
           source: "stop_out",
           bypassRiskCheck: true,
         });
@@ -1241,17 +1447,17 @@ export async function evaluateProtectiveOrders(
             category: "margin",
             force: true,
             title: `MARGIN STOP-OUT: ${victim.symbol} liquidated`,
-            body: `Margin level dropped to ${freshSnap.marginLevelPct.toFixed(1)}% (<50%). Closed ${victim.symbol}.`,
+            body: `Margin level dropped to ${freshSnap.marginLevelPct.toFixed(1)}% (<=${stopOutPct}% on ${freshSnap.brokerProfile?.name ?? "broker"}). Closed ${victim.symbol}.`,
             refId: `${accountId}:${victim.symbol}`,
           }).catch(() => null);
         }
       }
-    } else if (freshSnap.marginLevelPct <= 100) {
+    } else if (freshSnap.marginLevelPct <= marginCallPct) {
       await dispatchNotification(store, {
         category: "margin",
         force: true,
         title: `Margin Call Warning (${freshSnap.marginLevelPct.toFixed(1)}%)`,
-        body: `Account ${freshSnap.name} margin level is below 100%. Reduce exposure or add funds.`,
+        body: `Account ${freshSnap.name} margin level is below ${marginCallPct}%. Reduce exposure or add funds.`,
         refId: `margin_call:${accountId}`,
       }).catch(() => null);
     }

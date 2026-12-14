@@ -327,3 +327,367 @@ export const DEFAULT_MANDATE = {
   maxExposureNotional: 0,
   dailyOrderLimit: 0,
 };
+
+export interface PaperBrokerProfile {
+  id: string;
+  name: string;
+  brand: string;
+  accountType: string;
+  platform: string;
+  /** Spread in basis points (1 bp = 0.01% = ~1 pip on EURUSD) by market class */
+  spreadBps: {
+    forex: number;
+    metals: number;
+    crypto: number;
+    us: number;
+    hk: number;
+    a_share: number;
+    global: number;
+  };
+  /** Per-side commission in USD per 1.00 standard FX/CFD lot (100,000 units). 0 for spread-only Standard accounts. */
+  commissionPerLotPerSideUsd: number;
+  /** Per-side fee in basis points for non-FX instruments (stocks, crypto, indices). */
+  feeBps: number;
+  /** Execution slippage in basis points */
+  slippageBps: number;
+  /** FX / Metals leverage (e.g. 500 = 1:500) */
+  fxLeverage: number;
+  /** Non-FX CFD leverage (e.g. 20 = 1:20, 1 = 1:1 cash) */
+  cfdLeverage: number;
+  /** Tradable MT5 Deposit Credit Bonus % of starting balance (added to Equity & Free Margin) */
+  depositBonusPct: number;
+  /** Margin Call warning threshold % */
+  marginCallPct: number;
+  /** Automatic Margin Stop-Out liquidation threshold % */
+  stopOutPct: number;
+  /** Daily overnight swap cost estimate in bps */
+  swapBpsPerDay: number;
+  notes: string;
+}
+
+export const DEFAULT_PAPER_BROKER_ID = "vibe_default";
+
+export const PAPER_BROKER_PROFILES: PaperBrokerProfile[] = [
+  {
+    id: "onys_kapital_std",
+    name: "Onys Kapital — Standard",
+    brand: "Onys Kapital",
+    accountType: "Standard (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 1.4,
+      metals: 2.5,
+      crypto: 8.0,
+      us: 2.5,
+      hk: 4.0,
+      a_share: 4.5,
+      global: 3.5,
+    },
+    commissionPerLotPerSideUsd: 0,
+    feeBps: 0,
+    slippageBps: 0.6,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 20,
+    marginCallPct: 80,
+    stopOutPct: 20,
+    swapBpsPerDay: 0.5,
+    notes: "Zero commission, all-in MT5 spread, 1:500 leverage, 20% tradable credit bonus, 20% stop-out.",
+  },
+  {
+    id: "onys_kapital_raw",
+    name: "Onys Kapital — Raw ECN",
+    brand: "Onys Kapital",
+    accountType: "Raw ECN (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 0.2,
+      metals: 0.8,
+      crypto: 4.5,
+      us: 1.2,
+      hk: 2.5,
+      a_share: 3.0,
+      global: 2.0,
+    },
+    commissionPerLotPerSideUsd: 3.5,
+    feeBps: 3.5,
+    slippageBps: 0.4,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 0,
+    marginCallPct: 80,
+    stopOutPct: 20,
+    swapBpsPerDay: 0.45,
+    notes: "Raw ECN spreads from 0.2 pips, $7/lot round-turn ($3.50/side), 1:500 leverage, 20% stop-out.",
+  },
+  {
+    id: "onys_kapital_bonus50",
+    name: "Onys Kapital — 50% Bonus",
+    brand: "Onys Kapital",
+    accountType: "Bonus 50% (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 1.8,
+      metals: 3.2,
+      crypto: 10.0,
+      us: 3.5,
+      hk: 5.0,
+      a_share: 5.5,
+      global: 4.5,
+    },
+    commissionPerLotPerSideUsd: 0,
+    feeBps: 0,
+    slippageBps: 0.8,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 50,
+    marginCallPct: 100,
+    stopOutPct: 30,
+    swapBpsPerDay: 0.6,
+    notes: "Zero commission with 50% tradable deposit credit bonus added to Equity & Free Margin, 1:500 leverage.",
+  },
+  {
+    id: "exness_std",
+    name: "Exness — Standard",
+    brand: "Exness",
+    accountType: "Standard (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 1.0,
+      metals: 2.0,
+      crypto: 6.0,
+      us: 2.0,
+      hk: 3.5,
+      a_share: 4.0,
+      global: 3.0,
+    },
+    commissionPerLotPerSideUsd: 0,
+    feeBps: 0,
+    slippageBps: 0.5,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 0,
+    marginCallPct: 60,
+    stopOutPct: 0,
+    swapBpsPerDay: 0,
+    notes: "Zero commission, tight standard spreads, swap-free simulation, 0% stop-out level.",
+  },
+  {
+    id: "exness_raw",
+    name: "Exness — Raw Spread",
+    brand: "Exness",
+    accountType: "Raw Spread (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 0.1,
+      metals: 0.6,
+      crypto: 4.0,
+      us: 1.0,
+      hk: 2.2,
+      a_share: 2.8,
+      global: 1.8,
+    },
+    commissionPerLotPerSideUsd: 3.5,
+    feeBps: 3.5,
+    slippageBps: 0.4,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 0,
+    marginCallPct: 60,
+    stopOutPct: 0,
+    swapBpsPerDay: 0,
+    notes: "Ultra-raw spreads from 0.1 pips, $3.50/lot per side commission, 0% stop-out.",
+  },
+  {
+    id: "icmarkets_raw",
+    name: "IC Markets — Raw Spread",
+    brand: "IC Markets",
+    accountType: "Raw Spread (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 0.15,
+      metals: 0.7,
+      crypto: 5.0,
+      us: 1.5,
+      hk: 2.5,
+      a_share: 3.0,
+      global: 2.0,
+    },
+    commissionPerLotPerSideUsd: 3.5,
+    feeBps: 3.5,
+    slippageBps: 0.35,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 0,
+    marginCallPct: 100,
+    stopOutPct: 50,
+    swapBpsPerDay: 0.4,
+    notes: "True ECN raw spreads, $7/lot round-turn ($3.50/side), 1:500 leverage, 50% stop-out.",
+  },
+  {
+    id: "pepperstone_razor",
+    name: "Pepperstone — Razor",
+    brand: "Pepperstone",
+    accountType: "Razor (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 0.2,
+      metals: 0.9,
+      crypto: 5.0,
+      us: 1.5,
+      hk: 2.5,
+      a_share: 3.0,
+      global: 2.0,
+    },
+    commissionPerLotPerSideUsd: 3.5,
+    feeBps: 3.5,
+    slippageBps: 0.4,
+    fxLeverage: 200,
+    cfdLeverage: 20,
+    depositBonusPct: 0,
+    marginCallPct: 90,
+    stopOutPct: 50,
+    swapBpsPerDay: 0.4,
+    notes: "Razor institutional spreads, $7/lot round-turn, 1:200 leverage, 50% stop-out.",
+  },
+  {
+    id: "xm_ultralow",
+    name: "XM — Ultra Low + Bonus",
+    brand: "XM",
+    accountType: "Ultra Low (MT5)",
+    platform: "MT5",
+    spreadBps: {
+      forex: 0.8,
+      metals: 1.8,
+      crypto: 7.0,
+      us: 2.5,
+      hk: 3.8,
+      a_share: 4.2,
+      global: 3.2,
+    },
+    commissionPerLotPerSideUsd: 0,
+    feeBps: 0,
+    slippageBps: 0.6,
+    fxLeverage: 500,
+    cfdLeverage: 20,
+    depositBonusPct: 20,
+    marginCallPct: 50,
+    stopOutPct: 20,
+    swapBpsPerDay: 0.3,
+    notes: "Zero commission, tight 0.8-pip FX spread, 20% credit bonus, 1:500 leverage, 20% stop-out.",
+  },
+  {
+    id: "binance_spot",
+    name: "Binance — Crypto Pro",
+    brand: "Binance",
+    accountType: "Spot / Perp",
+    platform: "Exchange",
+    spreadBps: {
+      forex: 1.5,
+      metals: 2.0,
+      crypto: 1.0,
+      us: 2.0,
+      hk: 3.0,
+      a_share: 3.5,
+      global: 2.5,
+    },
+    commissionPerLotPerSideUsd: 0,
+    feeBps: 10,
+    slippageBps: 0.5,
+    fxLeverage: 20,
+    cfdLeverage: 20,
+    depositBonusPct: 0,
+    marginCallPct: 80,
+    stopOutPct: 25,
+    swapBpsPerDay: 0.3,
+    notes: "Crypto-focused 0.10% taker fee, ultra-tight 1 bp crypto spread, 1:20 leverage.",
+  },
+  {
+    id: "vibe_default",
+    name: "Vibe Standard (Default)",
+    brand: "Vibe Sim",
+    accountType: "Standard Sim",
+    platform: "MT5",
+    spreadBps: {
+      forex: 1.2,
+      metals: 2.0,
+      crypto: 4.5,
+      us: 1.5,
+      hk: 3.5,
+      a_share: 4.0,
+      global: 3.0,
+    },
+    commissionPerLotPerSideUsd: 0,
+    feeBps: 2,
+    slippageBps: 1.0,
+    fxLeverage: 20,
+    cfdLeverage: 1,
+    depositBonusPct: 0,
+    marginCallPct: 100,
+    stopOutPct: 50,
+    swapBpsPerDay: 0,
+    notes: "Default balanced simulator: 2 bps commission, 1:20 FX leverage, 0% bonus, 50% stop-out.",
+  },
+];
+
+export function getPaperBrokerProfile(id?: string | null): PaperBrokerProfile {
+  if (id) {
+    const found = PAPER_BROKER_PROFILES.find((b) => b.id === id);
+    if (found) return found;
+  }
+  return (
+    PAPER_BROKER_PROFILES.find((b) => b.id === DEFAULT_PAPER_BROKER_ID) ??
+    PAPER_BROKER_PROFILES[0]
+  );
+}
+
+export function isMetalSymbol(symbol: string): boolean {
+  const s = symbol.toUpperCase();
+  return (
+    s.startsWith("XAU") ||
+    s.startsWith("XAG") ||
+    s.startsWith("GC=") ||
+    s.startsWith("SI=") ||
+    s === "GOLD" ||
+    s === "SILVER"
+  );
+}
+
+export function getBrokerSpreadBps(
+  profile: PaperBrokerProfile,
+  market: string,
+  symbol?: string,
+): number {
+  if (symbol && isMetalSymbol(symbol)) return profile.spreadBps.metals;
+  const key = market as keyof PaperBrokerProfile["spreadBps"];
+  if (key in profile.spreadBps) return profile.spreadBps[key];
+  return profile.spreadBps.global;
+}
+
+export function computeBrokerCreditBonus(
+  startingCash: number,
+  profile: PaperBrokerProfile,
+): number {
+  if (!(startingCash > 0) || !(profile.depositBonusPct > 0)) return 0;
+  return Number(((startingCash * profile.depositBonusPct) / 100).toFixed(2));
+}
+
+export function computeBrokerFeeUsd(params: {
+  profile: PaperBrokerProfile;
+  symbol: string;
+  isForex: boolean;
+  qty: number;
+  notionalUsd: number;
+}): number {
+  const { profile, isForex, qty, notionalUsd } = params;
+  if (isForex) {
+    if (profile.commissionPerLotPerSideUsd > 0) {
+      const lots = Math.abs(qty) / 100_000;
+      return Number((lots * profile.commissionPerLotPerSideUsd).toFixed(4));
+    }
+    // Spread-only standard FX accounts have feeBps === 0 -> $0 commission; vibe_default has feeBps === 2
+    return Number(((notionalUsd * profile.feeBps) / 10_000).toFixed(4));
+  }
+  return Number(((notionalUsd * profile.feeBps) / 10_000).toFixed(4));
+}
+

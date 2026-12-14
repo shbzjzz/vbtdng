@@ -30,6 +30,7 @@ import type {
   SentimentData,
   SessionInfo,
   SignalCandidate,
+  SignalCardData,
   SignalStats,
   ToolTraceItem,
   VaultStatus,
@@ -195,19 +196,95 @@ export function fmtQty(val: number | null | undefined, symbol = ''): string {
   return sign + rounded.toLocaleString('en-US', { maximumFractionDigits: maxFrac });
 }
 
-export function fmtTimestamp(ts?: string | number | null): string {
+export const DEFAULT_DISPLAY_TZ = 'Asia/Dubai';
+
+export function getDisplayTimeZone(): string {
+  try {
+    const saved = window.localStorage.getItem('vibe_timezone');
+    if (saved && saved.trim()) return saved.trim();
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_DISPLAY_TZ;
+}
+
+export function getTimeZoneShortLabel(tz = getDisplayTimeZone()): string {
+  if (tz === 'Asia/Dubai') return 'GMT+4';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      timeZoneName: 'short',
+    }).formatToParts(new Date());
+    return parts.find((p) => p.type === 'timeZoneName')?.value || tz;
+  } catch {
+    return tz;
+  }
+}
+
+export function fmtTimestamp(ts?: string | number | null, tz = getDisplayTimeZone()): string {
   if (ts == null) return '—';
   const epoch = typeof ts === 'number' ? ts : Date.parse(String(ts));
   if (!Number.isFinite(epoch)) return '—';
-  return new Date(epoch).toLocaleString('en-US', {
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-    timeZoneName: 'short',
-  });
+  try {
+    const formatted = new Date(epoch).toLocaleString('en-US', {
+      timeZone: tz,
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    return `${formatted} ${getTimeZoneShortLabel(tz)}`;
+  } catch {
+    return new Date(epoch).toLocaleString('en-US', {
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+    });
+  }
+}
+
+export function fmtChartTime(
+  tsOrDate: number | string | null | undefined,
+  timeframe = '1h',
+  tz = getDisplayTimeZone(),
+): string {
+  if (tsOrDate == null) return '—';
+  const raw = typeof tsOrDate === 'number'
+    ? tsOrDate
+    : Date.parse(
+        String(tsOrDate).includes('T') || String(tsOrDate).includes('Z')
+          ? String(tsOrDate)
+          : `${String(tsOrDate).replace(' ', 'T')}Z`,
+      );
+  if (!Number.isFinite(raw)) return String(tsOrDate);
+  const d = new Date(raw);
+  const intraday = ['1m', '5m', '15m', '30m', '1h', '4h'].includes(timeframe);
+  try {
+    const formatted = intraday
+      ? d.toLocaleString('en-US', {
+          timeZone: tz,
+          month: 'short',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        })
+      : d.toLocaleDateString('en-US', {
+          timeZone: tz,
+          year: 'numeric',
+          month: 'short',
+          day: '2-digit',
+        });
+    return intraday ? `${formatted} ${getTimeZoneShortLabel(tz)}` : formatted;
+  } catch {
+    return String(tsOrDate);
+  }
 }
 
 export function csvCell(value: unknown): string {
@@ -519,11 +596,43 @@ export const api = {
       personalPause: { paused: boolean; pausedAt: string | null };
       recentJournal: JournalEntry[];
     }>('/api/portfolio'),
+  listPaperBrokers: (accountId?: string) =>
+    request<{
+      profiles: import('./types').PaperBrokerProfile[];
+      activeBroker: import('./types').PaperBrokerProfile;
+      riskMode: 'mt5_free' | 'strict';
+    }>(`/api/paper/brokers${accountId ? `?accountId=${encodeURIComponent(accountId)}` : ''}`),
+  setPaperBroker: (brokerId: string, accountId?: string) =>
+    request<{
+      ok: boolean;
+      activeBroker: import('./types').PaperBrokerProfile;
+      account: PaperAccount | null;
+    }>('/api/paper/broker', {
+      method: 'POST',
+      body: JSON.stringify({ brokerId, ...(accountId ? { accountId } : {}) }),
+    }),
+  setPaperRiskMode: (mode: 'mt5_free' | 'strict') =>
+    request<{ ok: boolean; riskMode: 'mt5_free' | 'strict' }>('/api/paper/risk-mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+  upsertPositionProtection: (
+    accountId: string,
+    symbol: string,
+    payload: { stopLoss?: number | null; takeProfit?: number | null },
+  ) =>
+    request<{ ok: boolean; account: PaperAccount }>(
+      `/api/paper/accounts/${encodeURIComponent(accountId)}/positions/${encodeURIComponent(symbol)}/protection`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
   listPaperAccounts: () => request<{ accounts: PaperAccount[] }>('/api/paper/accounts'),
-  createPaperAccount: (name: string, startingCash: number) =>
+  createPaperAccount: (name: string, startingCash: number, brokerId?: string) =>
     request<{ account: PaperAccount }>('/api/paper/accounts', {
       method: 'POST',
-      body: JSON.stringify({ name, startingCash }),
+      body: JSON.stringify({ name, startingCash, ...(brokerId ? { brokerId } : {}) }),
     }),
   getPaperAccount: async (id: string) => {
     const [snap, ord] = await Promise.all([
@@ -575,15 +684,22 @@ export const api = {
     takeProfit?: number | null;
     trailingStopPct?: number | null;
     allowUnprotected?: boolean;
+    relaxedRisk?: boolean;
+    timeInForce?: 'GTC' | 'DAY' | 'GTD';
+    expiresAt?: number | null;
     note?: string;
   }) =>
-    request<{ ok: boolean; orderId?: string; message?: string; error?: string; account?: PaperAccount }>(
-      '/api/paper/order',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-    ),
+    request<{
+      ok: boolean;
+      orderId?: string;
+      message?: string;
+      error?: string;
+      warnings?: string[];
+      account?: PaperAccount;
+    }>('/api/paper/order', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   updatePendingOrder: (
     orderId: string,
     patch: {
@@ -759,6 +875,11 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ pinned }),
     }),
+  updateMemory: (id: string, patch: { content?: string; kind?: string; pinned?: boolean }) =>
+    request<{ ok: boolean; memory?: AgentMemory }>(`/api/agent/memory/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
   deleteMemory: (id: string) =>
     request<{ ok: boolean }>(`/api/agent/memory/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -836,16 +957,18 @@ export const api = {
 
 export interface StreamCallbacks {
   onStart?: (sessionId: string) => void;
+  onDelta?: (text: string) => void;
   onToolStart?: (ev: { name: string; args?: Record<string, unknown> }) => void;
   onToolResult?: (ev: ToolTraceItem) => void;
   onDone?: (ev: {
     messageId: string;
     content: string;
     toolTrace: ToolTraceItem[];
-    meta?: { signalCards?: unknown[]; sources?: unknown[] } | null;
+    meta?: { signalCards?: SignalCardData[]; sources?: unknown[]; toolTrace?: ToolTraceItem[] } | null;
     sessionId: string;
   }) => void;
   onError?: (message: string) => void;
+  onStreamDropped?: () => void;
 }
 
 export async function streamAgentChat(
@@ -859,7 +982,7 @@ export async function streamAgentChat(
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
 ): Promise<void> {
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const tz = getDisplayTimeZone();
   const res = await fetch('/api/agent/chat', {
     method: 'POST',
     credentials: 'include',
@@ -893,6 +1016,7 @@ export async function streamAgentChat(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedTerminal = false;
   const recordedTools: ToolTraceItem[] = [];
 
   const dispatchBlock = (block: string) => {
@@ -913,6 +1037,10 @@ export async function streamAgentChat(
       const parsed = JSON.parse(raw);
       if (ev === 'start') {
         callbacks.onStart?.(parsed.sessionId || payload.sessionId);
+      } else if (ev === 'delta') {
+        if (typeof parsed.text === 'string' && parsed.text) {
+          callbacks.onDelta?.(parsed.text);
+        }
       } else if (ev === 'tool_start') {
         callbacks.onToolStart?.(parsed);
       } else if (ev === 'tool_end' || ev === 'tool_result') {
@@ -924,14 +1052,16 @@ export async function streamAgentChat(
         recordedTools.push(item);
         callbacks.onToolResult?.(item);
       } else if (ev === 'done') {
+        receivedTerminal = true;
         callbacks.onDone?.({
           messageId: parsed.messageId || `msg_${Date.now()}`,
           content: parsed.content || '',
           meta: parsed.meta ?? null,
-          toolTrace: parsed.toolTrace || recordedTools,
+          toolTrace: parsed.toolTrace || parsed.meta?.toolTrace || recordedTools,
           sessionId: parsed.sessionId || payload.sessionId,
         });
       } else if (ev === 'error') {
+        receivedTerminal = true;
         callbacks.onError?.(parsed.error || parsed.message || 'Agent error');
       }
     } catch {
@@ -951,4 +1081,7 @@ export async function streamAgentChat(
     }
   }
   if (buffer.trim()) dispatchBlock(buffer);
+  if (!receivedTerminal && !signal?.aborted) {
+    callbacks.onStreamDropped?.();
+  }
 }

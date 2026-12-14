@@ -35,6 +35,8 @@ export interface TradePrefill {
 }
 
 interface AgentViewProps {
+  activeSessionId: string | null;
+  onActiveSessionIdChange: (id: string | null) => void;
   onOpenTrade: (prefill: TradePrefill) => void;
   onOpenDeepSymbol: (symbol: string) => void;
 }
@@ -349,7 +351,12 @@ function parseMetaParts(toolMeta: ChatMessage['toolMeta']): {
       }
     }
   } else if (parsed && typeof parsed === 'object') {
-    const obj = parsed as { signalCards?: SignalCardData[] };
+    const obj = parsed as { signalCards?: SignalCardData[]; toolTrace?: ToolTraceItem[] };
+    if (Array.isArray(obj.toolTrace)) {
+      for (const item of obj.toolTrace) {
+        if (item?.name) tools.push(item);
+      }
+    }
     if (Array.isArray(obj.signalCards)) {
       obj.signalCards.forEach(addCard);
     }
@@ -358,15 +365,21 @@ function parseMetaParts(toolMeta: ChatMessage['toolMeta']): {
   return { tools, cards };
 }
 
-export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
+export function AgentView({
+  activeSessionId,
+  onActiveSessionIdChange,
+  onOpenTrade,
+  onOpenDeepSymbol,
+}: AgentViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const setActiveSessionId = onActiveSessionIdChange;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [streamingText, setStreamingText] = useState('');
   const [elapsedSec, setElapsedSec] = useState(0);
   const [liveTools, setLiveTools] = useState<Array<{ name: string; summary?: string; done: boolean }>>([]);
   const [errorMsg, setErrorMsg] = useState('');
@@ -404,9 +417,8 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
       if (selectId) {
         userClearedNewChatRef.current = false;
         setActiveSessionId(selectId);
-      } else if (!activeSessionIdRef.current && !userClearedNewChatRef.current && list.length > 0) {
-        setActiveSessionId(list[0].id);
       }
+      // Never auto-open an older chat when starting a fresh session; keep activeSessionId null (New Chat).
     } catch {
       // ignore
     } finally {
@@ -525,13 +537,14 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, liveTools.length]);
+  }, [messages.length, liveTools.length, streamingText.length]);
 
   const handleNewChat = () => {
     userClearedNewChatRef.current = true;
     setActiveSessionId(null);
     activeSessionIdRef.current = null;
     setMessages([]);
+    setStreamingText('');
     setPendingAttachments([]);
     setErrorMsg('');
     setShowSessionsDrawer(false);
@@ -546,6 +559,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     setErrorMsg('');
     if (!promptOverride) setInput('');
     setSending(true);
+    setStreamingText('');
     setLiveTools([]);
     const clientId = `cid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -606,6 +620,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    let streamDropped = false;
     try {
       await streamAgentChat(
         {
@@ -616,7 +631,11 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           context: { view: 'agent' },
         },
         {
+          onDelta: (chunk) => {
+            setStreamingText((prev) => prev + chunk);
+          },
           onToolStart: (ev) => {
+            setStreamingText('');
             setLiveTools((prev) => [...prev, { name: ev.name, done: false }]);
           },
           onToolResult: (ev) => {
@@ -630,6 +649,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           },
           onDone: (ev) => {
             setLiveTools([]);
+            setStreamingText('');
             const assistantMsg: ChatMessage = {
               id: ev.messageId || `tmp_a_${Date.now()}`,
               sessionId: effectiveSessionId,
@@ -638,9 +658,8 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
               status: 'done',
               createdAt: Date.now(),
               toolMeta:
-                ev.toolTrace?.length > 0
-                  ? ev.toolTrace
-                  : ((ev.meta as { signalCards?: SignalCardData[] } | null) ?? null),
+                ev.meta ??
+                (ev.toolTrace?.length > 0 ? ev.toolTrace : null),
             };
             setMessages((prev) => [...prev, assistantMsg]);
             void refreshSessions(effectiveSessionId);
@@ -651,20 +670,48 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
             }
           },
           onError: (msg) => {
+            setStreamingText('');
             setErrorMsg(msg);
+          },
+          onStreamDropped: () => {
+            streamDropped = true;
           },
         },
         controller.signal,
       );
       const refreshed = await api.listMessages(effectiveSessionId).catch(() => null);
-      if (refreshed?.messages) setMessages(refreshed.messages);
+      if (refreshed?.messages) {
+        setMessages(refreshed.messages);
+        if (streamDropped) {
+          const hasReplyOrPending = refreshed.messages.some(
+            (m) =>
+              m.role === 'assistant' &&
+              (m.status === 'pending' || (m.status === 'done' && m.content.trim().length > 0)),
+          );
+          if (!hasReplyOrPending) {
+            setErrorMsg('Connection interrupted before the agent responded. Please retry.');
+          }
+        }
+      } else if (streamDropped) {
+        setErrorMsg('Connection interrupted before the agent responded. Please retry.');
+      }
     } catch (err) {
       if ((err as { name?: string })?.name !== 'AbortError') {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to reach agent');
+        const refreshed = await api.listMessages(effectiveSessionId).catch(() => null);
+        if (refreshed?.messages) {
+          setMessages(refreshed.messages);
+        }
+        const stillPending = refreshed?.messages?.some(
+          (m) => m.role === 'assistant' && m.status === 'pending',
+        );
+        if (!stillPending) {
+          setErrorMsg(err instanceof Error ? err.message : 'Unable to reach agent');
+        }
       }
     } finally {
       sendingRef.current = false;
       setSending(false);
+      setStreamingText('');
       setLiveTools([]);
       abortRef.current = null;
     }
@@ -761,11 +808,25 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     void refreshSessions();
   };
 
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editMemKind, setEditMemKind] = useState('preference');
+  const [editMemText, setEditMemText] = useState('');
+
   const handleAddMemory = async (e: FormEvent) => {
     e.preventDefault();
     if (!memText.trim()) return;
     await api.addMemory(memKind, memText.trim()).catch(() => {});
     setMemText('');
+    void loadMemories();
+  };
+
+  const handleSaveMemoryEdit = async (e: FormEvent, id: string) => {
+    e.preventDefault();
+    if (!editMemText.trim()) return;
+    await api
+      .updateMemory(id, { kind: editMemKind, content: editMemText.trim() })
+      .catch(() => {});
+    setEditingMemoryId(null);
     void loadMemories();
   };
 
@@ -1180,24 +1241,35 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
               })}
 
               {sending && (
-                <div className="rounded-2xl bg-[#11161D] border border-white/8 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-emerald-400">
-                    <span>
-                      {liveTools.length > 0 ? 'Checking requested data...' : 'Thinking...'}
-                    </span>
-                    <span className="font-mono-num text-[11px] text-slate-400">
-                      {Math.floor(elapsedSec / 60)}:{String(elapsedSec % 60).padStart(2, '0')}
-                    </span>
-                  </div>
-                  {liveTools.map((t, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-center justify-between gap-3 text-xs text-slate-400"
-                    >
-                      <span className="font-mono-num text-slate-200">{t.name}</span>
-                      <span className="truncate">{t.summary || 'running...'}</span>
+                <div className="space-y-2.5">
+                  <div className="rounded-2xl bg-[#11161D] border border-white/8 p-4 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs font-medium text-emerald-400">
+                      <span>
+                        {streamingText.trim()
+                          ? 'Streaming response...'
+                          : liveTools.length > 0
+                            ? 'Checking live market data...'
+                            : 'Analyzing...'}
+                      </span>
+                      <span className="font-mono-num text-[11px] text-slate-400">
+                        {Math.floor(elapsedSec / 60)}:{String(elapsedSec % 60).padStart(2, '0')}
+                      </span>
                     </div>
-                  ))}
+                    {liveTools.map((t, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between gap-3 text-xs text-slate-400"
+                      >
+                        <span className="font-mono-num text-slate-200">{t.name}</span>
+                        <span className="truncate">{t.summary || 'running...'}</span>
+                      </div>
+                    ))}
+                    {streamingText.trim() && (
+                      <div className="pt-2 border-t border-white/8">
+                        <FormattedMessage content={streamingText} />
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
               <div ref={bottomRef} />
@@ -1382,36 +1454,90 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                   key={m.id}
                   className="rounded-xl bg-[#11161D] border border-white/8 p-2.5 text-xs space-y-1.5"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-400">
-                      {m.kind}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api.pinMemory(m.id, !m.pinned).then(() => void loadMemories())
-                        }
-                        title={m.pinned ? 'Unpin' : 'Pin'}
-                        className={`p-1 rounded hover:bg-white/10 cursor-pointer ${
-                          m.pinned ? 'text-amber-400' : 'text-slate-500'
-                        }`}
+                  {editingMemoryId === m.id ? (
+                    <form
+                      onSubmit={(e) => void handleSaveMemoryEdit(e, m.id)}
+                      className="space-y-1.5"
+                    >
+                      <select
+                        value={editMemKind}
+                        onChange={(e) => setEditMemKind(e.target.value)}
+                        className="w-full h-8 px-2 rounded-lg bg-[#0A0D12] border border-white/10 text-[11px] text-slate-200"
                       >
-                        <Pin className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api.deleteMemory(m.id).then(() => void loadMemories())
-                        }
-                        title="Delete"
-                        className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-rose-400 cursor-pointer"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                  <p className="text-slate-200 leading-snug">{m.content}</p>
+                        <option value="preference">Preference / Risk Rule</option>
+                        <option value="position">External Position</option>
+                        <option value="watchlist">Watchlist</option>
+                        <option value="insight">Trading Note</option>
+                      </select>
+                      <textarea
+                        rows={2}
+                        value={editMemText}
+                        onChange={(e) => setEditMemText(e.target.value)}
+                        className="w-full px-2 py-1.5 rounded-lg bg-[#0A0D12] border border-emerald-500/40 text-xs text-slate-100 resize-none"
+                      />
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditingMemoryId(null)}
+                          className="px-2 py-1 rounded text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="px-2.5 py-1 rounded bg-emerald-500 text-slate-950 font-semibold text-[11px] cursor-pointer"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-400">
+                          {m.kind}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMemoryId(m.id);
+                              setEditMemKind(m.kind || 'preference');
+                              setEditMemText(m.content || '');
+                            }}
+                            title="Edit"
+                            aria-label="Edit memory"
+                            className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-slate-200 cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api.pinMemory(m.id, !m.pinned).then(() => void loadMemories())
+                            }
+                            title={m.pinned ? 'Unpin' : 'Pin'}
+                            className={`p-1 rounded hover:bg-white/10 cursor-pointer ${
+                              m.pinned ? 'text-amber-400' : 'text-slate-500'
+                            }`}
+                          >
+                            <Pin className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api.deleteMemory(m.id).then(() => void loadMemories())
+                            }
+                            title="Delete"
+                            className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-slate-200 leading-snug">{m.content}</p>
+                    </>
+                  )}
                 </div>
               ))
             )}

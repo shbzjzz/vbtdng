@@ -63,6 +63,7 @@ export interface SessionInfo {
   userId: string;
   ip: string | null;
   userAgent: string | null;
+  device?: string;
   createdAt: number;
   lastSeenAt: number | null;
   expiresAt: number;

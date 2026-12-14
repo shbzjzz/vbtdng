@@ -73,6 +73,8 @@ interface CacheEntry<T> {
 }
 
 const cache = new Map<string, CacheEntry<unknown>>();
+const inflightHistory = new Map<string, Promise<HistoryResult>>();
+const inflightQuote = new Map<string, Promise<MarketQuote>>();
 const failedAt = new Map<string, number>();
 const BREAKER_MS = 60_000;
 const DEEP_BUDGET = 6;
@@ -175,6 +177,11 @@ export async function getHistory(
     }
   }
 
+  const inflightKey = options?.fresh ? `${key}:fresh` : key;
+  const existing = inflightHistory.get(inflightKey);
+  if (existing) return existing;
+
+  const work = (async (): Promise<HistoryResult> => {
   if (deep) deepFetches.push(Date.now());
   const attempts: HistoryAttempt[] = [];
 
@@ -195,11 +202,12 @@ export async function getHistory(
         days,
         { interval, bars: barsWanted },
       );
-      const trimmed = intraday
+      const rawTrimmed = intraday
         ? bars.length > barsWanted
           ? [...bars].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0)).slice(-barsWanted)
           : bars
         : trimToDays(bars, days, options?.end);
+      const trimmed = stripTrailingFlatBars(rawTrimmed);
       if (!trimmed.length) throw new Error("no bars in range");
       const last = trimmed[trimmed.length - 1];
       const lastBarCloseTs = (last.ts ?? Date.now()) + intervalMs(interval);
@@ -247,6 +255,12 @@ export async function getHistory(
     new Error(`All ${detected.market} data sources failed for ${detected.canonical} (${summary})`),
     { attempts, market: detected.market },
   );
+  })().finally(() => {
+    inflightHistory.delete(inflightKey);
+  });
+
+  inflightHistory.set(inflightKey, work);
+  return work;
 }
 
 export async function getQuote(
@@ -269,6 +283,11 @@ export async function getQuote(
     }
   }
 
+  const inflightKey = options?.fresh ? `${key}:fresh` : key;
+  const existing = inflightQuote.get(inflightKey);
+  if (existing) return existing;
+
+  const work = (async (): Promise<MarketQuote> => {
   let lastError = "no sources";
   for (const sourceId of getChain(detected.market)) {
     const source = SOURCES[sourceId];
@@ -326,6 +345,12 @@ export async function getQuote(
   } catch {
     throw new Error(`Quote unavailable for ${detected.canonical}: ${lastError}`);
   }
+  })().finally(() => {
+    inflightQuote.delete(inflightKey);
+  });
+
+  inflightQuote.set(inflightKey, work);
+  return work;
 }
 
 export async function getQuotesBatch(
@@ -341,6 +366,24 @@ export async function getQuotesBatch(
       }
     }),
   );
+}
+
+export function stripTrailingFlatBars(bars: CandleBar[]): CandleBar[] {
+  if (bars.length <= 1) return bars;
+  let end = bars.length;
+  while (end > 1) {
+    const cur = bars[end - 1];
+    const prev = bars[end - 2];
+    const isFlatZeroVol =
+      cur.open === cur.high &&
+      cur.high === cur.low &&
+      cur.low === cur.close &&
+      (cur.volume ?? 0) === 0 &&
+      Math.abs(cur.close - prev.close) <= Math.max(1e-9, Math.abs(prev.close) * 1e-7);
+    if (!isFlatZeroVol) break;
+    end--;
+  }
+  return end === bars.length ? bars : bars.slice(0, end);
 }
 
 export function isHistoryStale(result: { interval?: string; lagSec: number }): boolean {

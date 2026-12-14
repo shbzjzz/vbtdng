@@ -40,6 +40,7 @@ export interface SessionInfo {
   userId: string;
   ip: string | null;
   userAgent: string | null;
+  device?: string;
   createdAt: number;
   lastSeenAt: number | null;
   expiresAt: number;
@@ -298,6 +299,7 @@ export interface SignalCardData {
 
 export interface SignalStats {
   n?: number;
+  totalSignals?: number;
   resolved?: number;
   open?: number;
   wins?: number;
@@ -307,6 +309,7 @@ export interface SignalStats {
   wilsonLower?: number | null;
   avgR?: number | null;
   netR?: number | null;
+  totalNetR?: number | null;
   profitFactor?: number | null;
 }
 
@@ -341,11 +344,41 @@ export interface PaperPosition {
   openedAt?: number;
 }
 
+export interface PaperBrokerProfile {
+  id: string;
+  name: string;
+  brand: string;
+  accountType: string;
+  platform: string;
+  spreadBps: {
+    forex: number;
+    metals: number;
+    crypto: number;
+    us: number;
+    hk: number;
+    a_share: number;
+    global: number;
+  };
+  commissionPerLotPerSideUsd: number;
+  feeBps: number;
+  slippageBps: number;
+  fxLeverage: number;
+  cfdLeverage: number;
+  depositBonusPct: number;
+  marginCallPct: number;
+  stopOutPct: number;
+  swapBpsPerDay: number;
+  notes: string;
+}
+
 export interface PaperAccount {
   id: string;
   name: string;
   baseCurrency: string;
   cash: number;
+  balance?: number;
+  creditBonus?: number;
+  equity?: number;
   startingCash: number;
   positions: PaperPosition[];
   protectiveOrders?: ProtectiveOrder[];
@@ -360,6 +393,8 @@ export interface PaperAccount {
   freeMargin?: number;
   marginLevelPct?: number | null;
   leverage: number | null;
+  brokerId?: string;
+  brokerProfile?: PaperBrokerProfile;
 }
 
 export interface PaperOrder {
@@ -389,6 +424,8 @@ export interface PaperOrder {
   status: string;
   note?: string | null;
   source?: string | null;
+  timeInForce?: 'GTC' | 'DAY' | 'GTD' | string | null;
+  expiresAt?: string | number | null;
   createdAt?: string | number;
   filledAt?: string | number | null;
 }
@@ -555,7 +592,11 @@ export interface ChatMessage {
   clientId?: string | null;
   status?: 'done' | 'pending' | 'error' | null;
   toolName?: string | null;
-  toolMeta?: string | ToolTraceItem[] | { signalCards?: SignalCardData[]; sources?: unknown[] } | null;
+  toolMeta?:
+    | string
+    | ToolTraceItem[]
+    | { signalCards?: SignalCardData[]; sources?: unknown[]; toolTrace?: ToolTraceItem[] }
+    | null;
   attachments?: ChatAttachment[];
 }
 
@@ -751,6 +792,7 @@ export interface JournalAnalytics {
   grossLossUsd: number;
   profitFactor: number | null;
   avgR: number | null;
+  avgRSampleCount?: number;
   expectancyUsd: number;
   bySymbol: Record<string, JournalBucket>;
   byStrategy: Record<string, JournalBucket>;

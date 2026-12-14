@@ -39,6 +39,108 @@ const scryptAsync = (
 export const MIN_PASSWORD_LENGTH = 12;
 export const PBKDF2_ITERATIONS = 150_000;
 export const SESSION_DAYS = 30;
+export const SESSION_IDLE_DAYS = 7;
+export const SESSION_IDLE_MS = SESSION_IDLE_DAYS * 86_400_000;
+
+export function parseDeviceLabel(userAgent: string | null | undefined): string {
+  const ua = (userAgent || "").trim();
+  if (!ua) return "Unknown device";
+  if (/curl|httpie|node|undici|postman|insomnia/i.test(ua)) return "API / CLI Client";
+  const browser = /Edg\//i.test(ua)
+    ? "Edge"
+    : /OPR\//i.test(ua)
+      ? "Opera"
+      : /Chrome\//i.test(ua) && !/Chromium/i.test(ua)
+        ? "Chrome"
+        : /Firefox\//i.test(ua)
+          ? "Firefox"
+          : /Safari\//i.test(ua) && !/Chrome/i.test(ua)
+            ? "Safari"
+            : "Browser";
+  const os = /iPhone|iPad|iPod/i.test(ua)
+    ? "iOS"
+    : /Android/i.test(ua)
+      ? "Android"
+      : /Windows/i.test(ua)
+        ? "Windows"
+        : /Mac OS X|Macintosh/i.test(ua)
+          ? "macOS"
+          : /Linux/i.test(ua)
+            ? "Linux"
+            : "";
+  return os ? `${browser} on ${os}` : browser;
+}
+
+export async function pruneStaleSessions(
+  db: D1LikeDatabase,
+  userId?: string,
+  idleMs = SESSION_IDLE_MS,
+  keepTokenHash?: string | null,
+): Promise<number> {
+  const now = Date.now();
+  const idleCutoff = now - idleMs;
+  try {
+    let removed = 0;
+    if (userId) {
+      const res = await db
+        .prepare(
+          "DELETE FROM sessions WHERE user_id = ? AND (revoked_at IS NOT NULL OR expires_at <= ? OR COALESCE(last_seen_at, created_at) <= ?)",
+        )
+        .bind(userId, now, idleCutoff)
+        .run();
+      removed += Number(res.meta.changes ?? 0);
+
+      // Collapse historical duplicate sessions from the exact same IP + User-Agent,
+      // keeping the current session (if any) and otherwise the most recently seen session.
+      const rows = (
+        await db
+          .prepare(
+            "SELECT token_hash, ip, user_agent FROM sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY COALESCE(last_seen_at, created_at) DESC",
+          )
+          .bind(userId)
+          .all<{ token_hash: string; ip: string | null; user_agent: string | null }>()
+      ).results;
+
+      const seen = new Set<string>();
+      const dupHashes: string[] = [];
+      // Reserve current session's key first so it is never pruned
+      if (keepTokenHash) {
+        const cur = rows.find((r) => String(r.token_hash) === keepTokenHash);
+        if (cur && cur.ip && cur.user_agent) {
+          seen.add(`${cur.ip}|${cur.user_agent}`);
+        }
+      }
+      for (const r of rows) {
+        const h = String(r.token_hash);
+        if (keepTokenHash && h === keepTokenHash) continue;
+        if (!r.ip || !r.user_agent) continue;
+        const key = `${r.ip}|${r.user_agent}`;
+        if (seen.has(key)) {
+          dupHashes.push(h);
+        } else {
+          seen.add(key);
+        }
+      }
+      for (const h of dupHashes) {
+        const del = await db
+          .prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash = ?")
+          .bind(userId, h)
+          .run();
+        removed += Number(del.meta.changes ?? 0);
+      }
+      return removed;
+    }
+    const res = await db
+      .prepare(
+        "DELETE FROM sessions WHERE revoked_at IS NOT NULL OR expires_at <= ? OR COALESCE(last_seen_at, created_at) <= ?",
+      )
+      .bind(now, idleCutoff)
+      .run();
+    return Number(res.meta.changes ?? 0);
+  } catch {
+    return 0;
+  }
+}
 
 // Progressive rate limiting store (per IP and per IP+username)
 interface AttemptRecord {
@@ -360,10 +462,39 @@ export function newToken(): string {
 export async function createSession(
   db: D1LikeDatabase,
   userId: string,
-  meta?: { ip?: string | null; userAgent?: string | null },
+  meta?: { ip?: string | null; userAgent?: string | null; replaceTokens?: string[] },
 ): Promise<string> {
   const token = newToken();
   const now = Date.now();
+  const cleanIp = meta?.ip ? meta.ip.slice(0, 64) : null;
+  const cleanUa = meta?.userAgent ? meta.userAgent.slice(0, 200) : null;
+
+  // Prune revoked, expired, or idle sessions before creating a new one
+  await pruneStaleSessions(db, userId);
+
+  // Revoke/delete any prior session tokens from the same client cookie/header
+  if (meta?.replaceTokens && meta.replaceTokens.length > 0) {
+    for (const prevTok of meta.replaceTokens) {
+      if (!prevTok) continue;
+      await db
+        .prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash = ?")
+        .bind(userId, sha256Hex(prevTok))
+        .run()
+        .catch(() => {});
+    }
+  }
+
+  // Prevent session leaks from repeated logins on the exact same IP + User-Agent
+  if (cleanIp && cleanUa) {
+    await db
+      .prepare(
+        "DELETE FROM sessions WHERE user_id = ? AND ip = ? AND user_agent = ? AND revoked_at IS NULL",
+      )
+      .bind(userId, cleanIp, cleanUa)
+      .run()
+      .catch(() => {});
+  }
+
   await db
     .prepare(
       "INSERT INTO sessions (token_hash, user_id, ip, user_agent, last_seen_at, revoked_at, created_at, expires_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -371,8 +502,8 @@ export async function createSession(
     .bind(
       sha256Hex(token),
       userId,
-      meta?.ip ? meta.ip.slice(0, 64) : null,
-      meta?.userAgent ? meta.userAgent.slice(0, 200) : null,
+      cleanIp,
+      cleanUa,
       now,
       now,
       now + SESSION_DAYS * 86_400_000,
@@ -390,7 +521,7 @@ export async function getSessionUser(
   const row = await db
     .prepare(
       `SELECT u.id, u.username, u.password_hash, u.is_owner, u.mfa_enabled, u.password_updated_at,
-              s.expires_at, s.revoked_at, s.last_seen_at
+              s.expires_at, s.revoked_at, s.last_seen_at, s.created_at AS session_created_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`,
@@ -406,15 +537,21 @@ export async function getSessionUser(
       expires_at: number;
       revoked_at?: number | null;
       last_seen_at?: number | null;
+      session_created_at?: number | null;
     }>();
 
   if (!row) return null;
-  if (row.revoked_at != null || Number(row.expires_at) < Date.now()) {
+  const now = Date.now();
+  const lastActivity = Number(row.last_seen_at ?? row.session_created_at ?? now);
+  if (
+    row.revoked_at != null ||
+    Number(row.expires_at) < now ||
+    now - lastActivity > SESSION_IDLE_MS
+  ) {
     await db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(hash).run().catch(() => {});
     return null;
   }
 
-  const now = Date.now();
   if (!row.last_seen_at || now - Number(row.last_seen_at) > 5 * 60_000) {
     await db
       .prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?")
@@ -462,13 +599,15 @@ export async function listUserSessions(
   currentToken: string | null,
 ): Promise<SessionInfo[]> {
   const currentHash = currentToken ? sha256Hex(currentToken) : "";
+  await pruneStaleSessions(db, userId, SESSION_IDLE_MS, currentHash || null);
   const now = Date.now();
+  const idleCutoff = now - SESSION_IDLE_MS;
   const rows = (
     await db
       .prepare(
-        "SELECT token_hash, user_id, ip, user_agent, last_seen_at, revoked_at, created_at, expires_at FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC",
+        "SELECT token_hash, user_id, ip, user_agent, last_seen_at, revoked_at, created_at, expires_at FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? AND COALESCE(last_seen_at, created_at) > ? ORDER BY COALESCE(last_seen_at, created_at) DESC",
       )
-      .bind(userId, now)
+      .bind(userId, now, idleCutoff)
       .all<{
         token_hash: string;
         user_id: string;
@@ -487,6 +626,7 @@ export async function listUserSessions(
     userId: String(r.user_id),
     ip: r.ip ? String(r.ip) : null,
     userAgent: r.user_agent ? String(r.user_agent) : null,
+    device: parseDeviceLabel(r.user_agent),
     createdAt: Number(r.created_at),
     lastSeenAt: r.last_seen_at != null ? Number(r.last_seen_at) : null,
     expiresAt: Number(r.expires_at),

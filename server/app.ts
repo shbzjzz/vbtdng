@@ -72,12 +72,21 @@ import {
   computeClosedOrderPnlMap,
   evaluateProtectiveOrders,
   getAccountSnapshot,
+  getActivePaperBroker,
+  getPaperRiskMode,
   navHistory,
   placePaperOrder,
   refreshLimitOrders,
+  setActivePaperBroker,
   setPaperProviders,
+  setPaperRiskMode,
 } from "./trading/paper.ts";
-import { BROKERS, DEFAULT_MANDATE, getBroker } from "./trading/brokers.ts";
+import {
+  BROKERS,
+  DEFAULT_MANDATE,
+  getBroker,
+  PAPER_BROKER_PROFILES,
+} from "./trading/brokers.ts";
 import { executeLiveOrder, testBrokerConnection } from "./trading/live.ts";
 import { dispatchNotification } from "./alerts/service.ts";
 import {
@@ -130,12 +139,11 @@ import {
   selectToolsForIntent,
 } from "./agent/agent.ts";
 import { appContextLine } from "./agent/context-line.ts";
-import { rememberTurn, summariseSession } from "./agent/memory.ts";
+import { summariseSession } from "./agent/memory.ts";
 import {
   analyzeAttachment,
   formatImageForAgent,
   imageFromDataUrl,
-  positionFacts,
 } from "./agent/vision.ts";
 
 let marketProvidersWired = false;
@@ -487,6 +495,7 @@ export function createServerApp(env: ServerEnv) {
       const token = await createSession(env.DB, userId, {
         ip,
         userAgent: req.get("user-agent") ?? null,
+        replaceTokens: extractSessionTokens(req.headers.cookie, req.get("authorization")),
       });
       res.setHeader("Set-Cookie", sessionCookie(token, crossOrigin, undefined, secureContext));
       return res.json({
@@ -616,6 +625,11 @@ export function createServerApp(env: ServerEnv) {
 
   app.post("/api/auth/mfa/setup", async (_req, res) => {
     const { user } = authOf(res);
+    if (user.mfaEnabled) {
+      return res.status(409).json({
+        error: "Two-factor authentication is already enabled. Disable it first to enroll a new authenticator.",
+      });
+    }
     const secret = generateTotpSecret();
     const recovery = generateRecoveryCodes(6);
     await env.DB
@@ -826,7 +840,17 @@ export function createServerApp(env: ServerEnv) {
     }
     try {
       const result = await repairVaultKeyIfEmpty(env.DB, env.DATA_DIR);
-      res.json({ ok: result.repaired, ...result });
+      const state = getVaultState();
+      res.json({
+        ok: result.repaired,
+        message: result.message,
+        suggestedKey: result.suggestedKey,
+        status: {
+          ...state,
+          envManaged: Boolean(process.env.VAULT_KEY?.trim()),
+          canRotate: user.isOwner,
+        },
+      });
     } catch (err) {
       const code = err instanceof VaultError ? err.code : "VAULT_REPAIR_FAILED";
       res.status(409).json({
@@ -1356,6 +1380,51 @@ export function createServerApp(env: ServerEnv) {
     res.json(sizing);
   });
 
+  // --- Paper Broker Profiles (MT5 Fee / Spread / Leverage / Bonus Simulation) & Risk Mode ---
+  app.get("/api/paper/brokers", async (req, res) => {
+    const { repo } = authOf(res);
+    const accountId =
+      typeof req.query.accountId === "string" && req.query.accountId.trim()
+        ? req.query.accountId.trim()
+        : undefined;
+    const [activeBroker, riskMode] = await Promise.all([
+      getActivePaperBroker(repo, accountId),
+      getPaperRiskMode(repo),
+    ]);
+    res.json({
+      profiles: PAPER_BROKER_PROFILES,
+      activeBroker,
+      riskMode,
+    });
+  });
+
+  app.post("/api/paper/broker", async (req, res) => {
+    const { repo } = authOf(res);
+    const brokerId = String(req.body?.brokerId ?? "").trim();
+    if (!PAPER_BROKER_PROFILES.some((b) => b.id === brokerId)) {
+      return res.status(400).json({ error: "Unknown paper broker profile" });
+    }
+    const accountId =
+      typeof req.body?.accountId === "string" && req.body.accountId.trim()
+        ? req.body.accountId.trim()
+        : undefined;
+    const activeBroker = await setActivePaperBroker(repo, brokerId, accountId);
+    // Also apply across all existing user accounts if no specific accountId was supplied
+    if (!accountId) {
+      const accounts = await repo.listAccounts();
+      await Promise.all(accounts.map((a) => setActivePaperBroker(repo, brokerId, a.id)));
+    }
+    const account = accountId ? await getAccountSnapshot(repo, accountId) : null;
+    res.json({ ok: true, activeBroker, account });
+  });
+
+  app.post("/api/paper/risk-mode", async (req, res) => {
+    const { repo } = authOf(res);
+    const mode = req.body?.mode === "strict" ? "strict" : "mt5_free";
+    const saved = await setPaperRiskMode(repo, mode);
+    res.json({ ok: true, riskMode: saved });
+  });
+
   // --- Paper Trading & Protective Orders ---
   app.get("/api/paper/accounts", async (_req, res) => {
     const { repo } = authOf(res);
@@ -1372,6 +1441,9 @@ export function createServerApp(env: ServerEnv) {
     const baseCurrency = String(req.body?.baseCurrency ?? "USD").toUpperCase().slice(0, 6);
     const startingCash = Math.max(100, Number(req.body?.startingCash ?? 100_000));
     const acc = await repo.createAccount({ name, baseCurrency, startingCash });
+    if (typeof req.body?.brokerId === "string" && req.body.brokerId.trim()) {
+      await setActivePaperBroker(repo, req.body.brokerId.trim(), acc.id);
+    }
     const snap = await getAccountSnapshot(repo, acc.id);
     res.status(201).json({ account: snap });
   });
@@ -1522,6 +1594,110 @@ export function createServerApp(env: ServerEnv) {
     res.json({ ok: true });
   });
 
+  // Inline upsert of SL and/or TP for an open position (directly from Portfolio position card)
+  app.put("/api/paper/accounts/:id/positions/:symbol/protection", async (req, res) => {
+    const { repo } = authOf(res);
+    const blocked = await repo.isTradingBlocked();
+    if (blocked.blocked) return res.status(403).json({ error: blocked.reason });
+    const accountId = req.params.id;
+    const symbol = detectMarket(decodeURIComponent(req.params.symbol)).canonical;
+    const snap = await getAccountSnapshot(repo, accountId);
+    if (!snap) return res.status(404).json({ error: "Account not found" });
+    const pos = snap.positions.find((p) => p.symbol === symbol);
+    if (!pos || Math.abs(pos.qty) < 1e-9) {
+      return res.status(404).json({ error: `No open position found for ${symbol}` });
+    }
+
+    const rawSl = req.body?.stopLoss;
+    const rawTp = req.body?.takeProfit;
+    const slProvided = rawSl !== undefined;
+    const tpProvided = rawTp !== undefined;
+    const nextSl = rawSl === null || rawSl === "" ? null : Number(rawSl);
+    const nextTp = rawTp === null || rawTp === "" ? null : Number(rawTp);
+
+    if (slProvided && nextSl !== null && (!Number.isFinite(nextSl) || nextSl <= 0)) {
+      return res.status(400).json({ error: "Stop-loss must be a positive number or blank to remove." });
+    }
+    if (tpProvided && nextTp !== null && (!Number.isFinite(nextTp) || nextTp <= 0)) {
+      return res.status(400).json({ error: "Take-profit must be a positive number or blank to remove." });
+    }
+
+    const isLong = pos.qty > 0;
+    const refPrice = pos.lastPrice > 0 ? pos.lastPrice : pos.avgCost;
+    if (nextSl !== null && refPrice > 0) {
+      if (isLong && nextSl >= refPrice) {
+        return res.status(400).json({
+          error: `Stop-loss for a LONG position must be below current price (${refPrice}).`,
+        });
+      }
+      if (!isLong && nextSl <= refPrice) {
+        return res.status(400).json({
+          error: `Stop-loss for a SHORT position must be above current price (${refPrice}).`,
+        });
+      }
+    }
+    if (nextTp !== null && refPrice > 0) {
+      if (isLong && nextTp <= refPrice) {
+        return res.status(400).json({
+          error: `Take-profit for a LONG position must be above current price (${refPrice}).`,
+        });
+      }
+      if (!isLong && nextTp >= refPrice) {
+        return res.status(400).json({
+          error: `Take-profit for a SHORT position must be below current price (${refPrice}).`,
+        });
+      }
+    }
+
+    const exitSide: "buy" | "sell" = isLong ? "sell" : "buy";
+    const activeForSym = (await repo.listProtectiveOrders(accountId, true)).filter(
+      (o) => o.symbol === symbol,
+    );
+    const existingSl = activeForSym.find(
+      (o) => o.kind === "sl" || o.kind === "trailing_stop" || o.kind === "breakeven",
+    );
+    const existingTp = activeForSym.find((o) => o.kind === "tp");
+
+    if (slProvided) {
+      if (nextSl === null) {
+        if (existingSl) await repo.updateProtectiveOrder(existingSl.id, { status: "canceled" });
+      } else if (existingSl) {
+        await repo.updateProtectiveOrder(existingSl.id, { triggerPrice: nextSl });
+      } else {
+        await repo.createProtectiveOrder({
+          accountId,
+          symbol,
+          side: exitSide,
+          kind: "sl",
+          qty: Math.abs(pos.qty),
+          triggerPrice: nextSl,
+          note: "Set from position card",
+        });
+      }
+    }
+
+    if (tpProvided) {
+      if (nextTp === null) {
+        if (existingTp) await repo.updateProtectiveOrder(existingTp.id, { status: "canceled" });
+      } else if (existingTp) {
+        await repo.updateProtectiveOrder(existingTp.id, { triggerPrice: nextTp });
+      } else {
+        await repo.createProtectiveOrder({
+          accountId,
+          symbol,
+          side: exitSide,
+          kind: "tp",
+          qty: Math.abs(pos.qty),
+          triggerPrice: nextTp,
+          note: "Set from position card",
+        });
+      }
+    }
+
+    const updatedSnap = await getAccountSnapshot(repo, accountId);
+    res.json({ ok: true, account: updatedSnap });
+  });
+
   app.post("/api/paper/order", async (req, res) => {
     const { repo } = authOf(res);
     const blocked = await repo.isTradingBlocked();
@@ -1533,6 +1709,11 @@ export function createServerApp(env: ServerEnv) {
       rawType === "limit" || rawType === "stop_market" || rawType === "stop_limit"
         ? rawType
         : "market";
+    const riskMode = await getPaperRiskMode(repo);
+    const relaxedRisk =
+      typeof req.body?.relaxedRisk === "boolean"
+        ? req.body.relaxedRisk
+        : riskMode !== "strict";
     const result = await placePaperOrder(repo, {
       accountId: String(req.body?.accountId ?? ""),
       symbol: String(req.body?.symbol ?? ""),
@@ -1553,7 +1734,16 @@ export function createServerApp(env: ServerEnv) {
         req.body?.trailingStopPct != null && req.body.trailingStopPct !== ""
           ? Number(req.body.trailingStopPct)
           : null,
-      allowUnprotected: req.body?.allowUnprotected === true,
+      timeInForce:
+        req.body?.timeInForce === "DAY" || req.body?.timeInForce === "GTD"
+          ? req.body.timeInForce
+          : "GTC",
+      expiresAt:
+        req.body?.expiresAt != null && Number.isFinite(Number(req.body.expiresAt))
+          ? Number(req.body.expiresAt)
+          : null,
+      allowUnprotected: req.body?.allowUnprotected === true || relaxedRisk,
+      relaxedRisk,
       note: typeof req.body?.note === "string" ? req.body.note : undefined,
       source: typeof req.body?.source === "string" ? req.body.source : "manual",
     });
@@ -2267,8 +2457,21 @@ export function createServerApp(env: ServerEnv) {
 
   app.patch("/api/agent/memory/:id", async (req, res) => {
     const { repo } = authOf(res);
-    await repo.setMemoryPinned(req.params.id, req.body?.pinned === true);
-    res.json({ ok: true });
+    const patch: { content?: string; kind?: string; pinned?: boolean } = {};
+    if (typeof req.body?.content === "string") {
+      const trimmed = req.body.content.trim();
+      if (!trimmed) return res.status(400).json({ error: "Memory content cannot be empty" });
+      patch.content = trimmed;
+    }
+    if (typeof req.body?.kind === "string" && req.body.kind.trim()) {
+      patch.kind = req.body.kind.trim();
+    }
+    if (typeof req.body?.pinned === "boolean") {
+      patch.pinned = req.body.pinned;
+    }
+    const updated = await repo.updateMemory(req.params.id, patch);
+    if (!updated) return res.status(404).json({ error: "Memory not found" });
+    res.json({ ok: true, memory: updated });
   });
 
   app.delete("/api/agent/memory/:id", async (req, res) => {
@@ -2278,7 +2481,7 @@ export function createServerApp(env: ServerEnv) {
   });
 
   app.post("/api/agent/chat", async (req, res) => {
-    const { repo } = authOf(res);
+    const { user, repo } = authOf(res);
     const sessionId = String(req.body?.sessionId ?? "").trim();
     const userText = String(req.body?.message ?? "").trim();
     const clientId =
@@ -2308,13 +2511,51 @@ export function createServerApp(env: ServerEnv) {
     });
 
     let closed = false;
+    const heartbeat = setInterval(() => {
+      if (closed || res.writableEnded) {
+        clearInterval(heartbeat);
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        closed = true;
+        clearInterval(heartbeat);
+      }
+    }, 4_000);
+
     req.on("close", () => {
       closed = true;
+      clearInterval(heartbeat);
     });
 
     const emit = (event: string, data: unknown) => {
       if (closed || res.writableEnded) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const runToolWithTimeout = async (
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<{ summary: string; data: unknown; meta?: Record<string, any> }> => {
+      const limitMs =
+        name === "scan_signals" || name === "deep_analysis" || name === "run_backtest"
+          ? 38_000
+          : 18_000;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          executeTool(name, args, { repo, tz }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Tool ${name} timed out after ${Math.round(limitMs / 1000)}s`)),
+              limitMs,
+            );
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     };
 
     let pendingAssistantId: string | null = null;
@@ -2399,7 +2640,8 @@ export function createServerApp(env: ServerEnv) {
       if (screenLine) systemParts.push(screenLine);
 
       const rt = await buildRealtimeContext(repo, {
-        tz,
+        tz: tz || "Asia/Dubai",
+        username: user.username,
         query: userText,
         minimal: intent.isCasualOrConcept,
         includeOpenSignals: intent.wantsSignalStatus || intent.wantsMarketScan,
@@ -2453,16 +2695,6 @@ export function createServerApp(env: ServerEnv) {
                   includeSignalEngine: intent.wantsSignalsAny,
                 }),
               );
-              // Persist position facts spotted in screenshot
-              for (const pf of positionFacts(
-                meta.analysis,
-                new Date(m.createdAt).toISOString().slice(0, 10),
-              )) {
-                const existingMem = await repo.listMemories();
-                if (!existingMem.some((em) => em.content === pf.content)) {
-                  await repo.insertMemory({ ...pf, source: "vision" }).catch(() => {});
-                }
-              }
             }
           }
           if (attNotes.length) {
@@ -2477,23 +2709,48 @@ export function createServerApp(env: ServerEnv) {
         });
       }
 
+      // Adaptive reasoning depth: deep analytical tasks get MEDIUM thinking; quick greetings/simple lookups get LOW for snappiness.
+      const needsDeepReasoning =
+        !intent.isCasualOrConcept &&
+        (intent.wantsSignalsAny ||
+          intent.wantsPortfolio ||
+          intent.wantsBacktest ||
+          intent.wantsRisk ||
+          intent.wantsJournal ||
+          intent.wantsOrder ||
+          attachmentIds.length > 0 ||
+          userText.length > 90);
+      const thinkingLevel: "low" | "medium" = needsDeepReasoning ? "medium" : "low";
+
       let finalAnswer = "";
+      let streamedFinalText = "";
       const collectedSignalCards: any[] = [];
       const collectedSources: any[] = [];
+      const toolTrace: Array<{ name: string; summary: string }> = [];
       let paperChanged = false;
       let memoryChanged = false;
 
       // Never abort mid-generation if the user navigates away; finish in background and persist to DB.
-      for (let step = 0; step < 8; step++) {
-        const completion = await geminiChatCompletion(llmMessages, tools);
+      for (let step = 0; step < 6; step++) {
+        let stepStreamed = "";
+        const completion = await geminiChatCompletion(llmMessages, tools, {
+          thinkingLevel: step === 0 ? thinkingLevel : "medium",
+          timeoutMs: 32_000,
+          onDelta: (chunk) => {
+            stepStreamed += chunk;
+            emit("delta", { text: chunk });
+          },
+        });
         const choice = completion.choices?.[0]?.message;
         if (!choice) break;
 
         if (!choice.tool_calls?.length) {
-          finalAnswer = choice.content ?? "";
+          finalAnswer = (choice.content ?? stepStreamed).trim();
+          streamedFinalText = stepStreamed;
           break;
         }
 
+        // If the model emitted commentary before calling tools, keep final buffer clean for the actual answer.
         llmMessages.push({
           role: "assistant",
           content: choice.content,
@@ -2511,7 +2768,7 @@ export function createServerApp(env: ServerEnv) {
             emit("tool_start", { name: call.function.name, args: parsedArgs });
             let out: any;
             try {
-              out = await executeTool(call.function.name, parsedArgs, { repo, tz });
+              out = await runToolWithTimeout(call.function.name, parsedArgs);
             } catch (err) {
               out = {
                 summary: `Tool failed: ${err instanceof Error ? err.message : "error"}`,
@@ -2524,6 +2781,10 @@ export function createServerApp(env: ServerEnv) {
         );
 
         for (const { call, out } of toolResults) {
+          toolTrace.push({
+            name: call.function.name,
+            summary: String(out.summary ?? ""),
+          });
           if (out.meta?.signalCards) collectedSignalCards.push(...out.meta.signalCards);
           else if (out.meta?.signalCard) collectedSignalCards.push(out.meta.signalCard);
           if (out.meta?.sources) collectedSources.push(...out.meta.sources);
@@ -2539,15 +2800,51 @@ export function createServerApp(env: ServerEnv) {
         }
       }
 
+      // Guaranteed tool-free synthesis pass if tool loop exhausted steps or returned empty text
       if (!finalAnswer.trim()) {
-        finalAnswer = "Done.";
+        try {
+          let synthStreamed = "";
+          const synthMessages: ChatMessage[] = [
+            ...llmMessages,
+            {
+              role: "user",
+              content:
+                "Synthesize a clear, direct, quantitative final answer to my request using the tool results already collected above. Do not call any more tools.",
+            },
+          ];
+          const synth = await geminiChatCompletion(synthMessages, [], {
+            thinkingLevel: "medium",
+            timeoutMs: 28_000,
+            onDelta: (chunk) => {
+              synthStreamed += chunk;
+              emit("delta", { text: chunk });
+            },
+          });
+          finalAnswer = (synth.choices?.[0]?.message?.content ?? synthStreamed).trim();
+          streamedFinalText = synthStreamed;
+        } catch {
+          // Fall through to deterministic tool-summary fallback below
+        }
+      }
+
+      if (!finalAnswer.trim()) {
+        if (toolTrace.length) {
+          finalAnswer = [
+            "Here is what I gathered from live market tools (the model hit a synthesis timeout before writing full commentary):",
+            ...toolTrace.map((t) => `- **${t.name}**: ${t.summary}`),
+          ].join("\n");
+        } else {
+          finalAnswer =
+            "I could not generate a complete answer on the first pass due to an upstream model timeout. Please retry your question.";
+        }
       }
 
       const metaObj =
-        collectedSignalCards.length || collectedSources.length
+        collectedSignalCards.length || collectedSources.length || toolTrace.length
           ? {
               ...(collectedSignalCards.length ? { signalCards: collectedSignalCards.slice(0, 12) } : {}),
               ...(collectedSources.length ? { sources: collectedSources.slice(0, 10) } : {}),
+              ...(toolTrace.length ? { toolTrace: toolTrace.slice(0, 12) } : {}),
             }
           : null;
 
@@ -2568,8 +2865,10 @@ export function createServerApp(env: ServerEnv) {
         }).catch(() => {});
       }
 
-      // Emit tokens cleanly + done event (guarded internally by emit if client disconnected)
-      emit("delta", { text: finalAnswer });
+      // Only emit full finalAnswer as a delta if we didn't already stream it chunk-by-chunk
+      if (!streamedFinalText.trim()) {
+        emit("delta", { text: finalAnswer });
+      }
       emit("done", {
         messageId: pendingAssistant.id,
         content: finalAnswer,
@@ -2578,9 +2877,7 @@ export function createServerApp(env: ServerEnv) {
         memoryChanged,
       });
 
-      // Background memory extraction & session summarization
-      const transcript = `(user): ${userText}\n(assistant): ${finalAnswer}`;
-      rememberTurn(repo, transcript).catch(() => {});
+      // Session summarization only (silent auto-memory extraction disabled so agent_memory stays user-controlled)
       summariseSession(
         repo,
         sessionId,
@@ -2590,7 +2887,7 @@ export function createServerApp(env: ServerEnv) {
         })),
       ).catch(() => {});
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : "Agent request failed";
+      const errMsg = formatFriendlyAgentError(err);
       if (pendingAssistantId) {
         await repo
           .updateMessage(pendingAssistantId, {
@@ -2604,9 +2901,28 @@ export function createServerApp(env: ServerEnv) {
         messageId: pendingAssistantId,
       });
     } finally {
+      clearInterval(heartbeat);
       if (!res.writableEnded) res.end();
     }
   });
 
   return app;
+}
+
+export function formatFriendlyAgentError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (
+    /503|UNAVAILABLE|high demand|overloaded|RESOURCE_EXHAUSTED|429|rate limit|timeout|timed out|ETIMEDOUT|ECONNRESET/i.test(
+      raw,
+    )
+  ) {
+    return "The AI research model is temporarily busy — please retry in a few seconds.";
+  }
+  if (/API key|401|403|PERMISSION_DENIED|UNAUTHENTICATED/i.test(raw)) {
+    return "AI model service configuration is temporarily unavailable — please try again shortly.";
+  }
+  if (raw.trim().startsWith("{") || raw.includes('"error"') || raw.length > 220) {
+    return "The AI research assistant hit a temporary upstream error — please retry.";
+  }
+  return raw.trim() || "The AI research assistant could not complete this request — please retry.";
 }

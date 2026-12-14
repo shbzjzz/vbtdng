@@ -13,6 +13,7 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unread, setUnread] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   const load = async () => {
@@ -25,6 +26,7 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
       // ignore transient network failures
     } finally {
       setLoading(false);
+      setLoaded(true);
     }
   };
 
@@ -142,7 +144,7 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto scroll-touch divide-y divide-white/6">
-            {loading && items.length === 0 ? (
+            {(!loaded || loading) && items.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400">Loading alerts...</div>
             ) : items.length === 0 ? (
               <div className="p-8 text-center">

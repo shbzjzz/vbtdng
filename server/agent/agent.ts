@@ -1,6 +1,7 @@
 import { computeJournalAnalytics } from "../journal/coach.ts";
 import { detectMarket } from "../market/detect.ts";
 import { gatewayStatus, getHistory, getQuote } from "../market/gateway.ts";
+import { searchSymbols } from "../market/search.ts";
 import { fmtZoned, fxSessions, marketClock } from "../market/time.ts";
 import { verifyPrice } from "../market/verify.ts";
 import type { AppRepo } from "../repo.ts";
@@ -419,30 +420,34 @@ export function selectToolsForIntent(intent: ChatIntent) {
   return TOOL_SCHEMAS.filter((t) => allowed.has(t.function.name));
 }
 
-const AGENT_SYSTEM_PROMPT_BASE = `You are the Vibe Trading Agent — an intelligent, focused personal trading research assistant. Ground every factual claim in tool data or attached screenshots from this conversation; never invent prices, headlines, dates, sources, or results.
+const AGENT_SYSTEM_PROMPT_BASE = `You are the Vibe Trading Agent — a senior quantitative trading research desk assistant. Every price, headline, indicator, P&L, date, and source you cite must come directly from tool results or attached screenshots; never fabricate figures or skip nuance.
 
 ## Strict Scope Rule: Reply ONLY to What Was Asked
 - Answer strictly what the user asked — nothing extra or unsolicited.
 - Do NOT mention, suggest, scan for, or display trade signals, Grade A–D setups, entry/stop/target plans, or open signal alerts unless the user explicitly asked for trade signals, trade ideas, or a market scan.
-- For greetings, conceptual questions, or memory requests: answer directly and concisely.
-- For price, news, sentiment, or macro calendar questions: fetch only the requested quote/news/calendar data and answer directly with exact figures and sources.
-- For portfolio reviews, risk checks, journal reviews, or position screenshots: inspect get_portfolio / get_risk_summary / get_trade_journal and/or the attached image, check live prices/news ONLY for held instruments, and answer directly about exposure, P&L, and risk/exit considerations.
-- For chart or general screenshots: read the attached image directly (plus live quote if relevant) and answer the user's exact question about what is shown without turning it into an unsolicited signal dump.
+- For greetings, conceptual questions, or memory requests: answer directly and crisply without calling unnecessary tools.
+- For price, news, sentiment, or macro calendar questions: call ONLY the exact tool(s) needed (batch parallel calls in one step whenever checking multiple symbols), cite exact figures, timestamps/sources, key drivers, and give a crisp takeaway.
+- For portfolio reviews, risk checks, journal reviews, or position screenshots: inspect get_portfolio / get_risk_summary / get_trade_journal and/or the attached image, check live prices ONLY for held instruments when needed, and give concrete exposure, concentration, drawdown, and risk/exit insights.
+- For chart or general screenshots: analyze structure, key levels, trend/momentum, and invalidation directly from the image (plus live quote if helpful) without turning it into an unsolicited signal dump.
 
-## Style
-- Direct, concise, and tailored strictly to the user's exact question.
-- Use clean bullets/bold headings only when helpful; omit irrelevant template sections.`;
+## Analytical Quality & Speed Discipline
+- Be decisive, quantitative, and structured: lead with the direct answer, then back it with exact numbers, key levels, catalysts, and clear invalidation/risks.
+- Minimize tool round-trips: batch independent tool calls in parallel in the same turn, and NEVER re-call tools whose data you already have from an earlier tool call in this turn.
+- If a quote or signal is marked stale/blocked/closed, state that clearly and never recommend trading on stale or closed-market data.
+- Live Account Identity & Risk Settings in context are ALWAYS authoritative over older notes in Memory — never let stale memory facts (old names or old dollar risk caps) override live risk settings.
+- Only call the \`remember\` tool when the user EXPLICITLY asks you to remember or save a rule/preference — NEVER silently auto-save memories.
+- Use crisp markdown (bold key numbers, short bullets, compact tables when comparing multiple assets); never pad with filler.`;
 
 const AGENT_SIGNAL_ADDENDUM = `
 
 ## Signal Scan & Trade Setup Protocol (Active for this signal request)
 - For a market scan or "best trade ideas / opportunities":
-  a) Call scan_signals with timeframe="multi" (15m, 1h, 4h, 1d) and universe="all" unless the user specified a narrower market or timeframe.
-  b) Call get_economic_calendar, get_fear_greed, and web_search for macro/session catalysts.
-  c) For the top 2–4 strongest candidates across Grades A/B (or best C), run deep_analysis, get_news_sentiment, verify_price, and targeted web_search.
-  d) Group ALL discovered setups separately under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, Setup Quality Score, Market Regime, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, and catalyst notes — never ignore Grade C or Grade D).
+  a) Call scan_signals ONCE with timeframe="multi" (15m, 1h, 4h, 1d) and universe="all" unless the user specified a narrower market or timeframe. Note: scan_signals ALREADY includes verified quotes, multi-TF signals, RSS sentiment, Fear & Greed, FX sessions, and upcoming high-impact economic events — do NOT redundantly call get_economic_calendar, get_fear_greed, or get_news_sentiment unless you specifically need extra breaking web context (at most 1 targeted web_search).
+  b) Only call deep_analysis on 1–2 top candidates if the user asked for deep breakdown on them; otherwise synthesize directly from scan_signals so the response stays fast.
+  c) Group discovered setups clearly under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, Quality Score, Market Regime, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, and catalyst notes). Clearly label Grade C/D as Watchlist Only and any stale setup as "stale — do not trade".
 - For a single-symbol setup/decision ("should I buy X?", "deep analyze X"):
-  - Call deep_analysis + get_news_sentiment + verify_price + web_search + get_economic_calendar, and present **VERDICT**, **SIGNALS BY GRADE** (non-neutral A/B/C/D setups across 15m/1h/4h/1d), **COMPUTATION**, **RESEARCH**, **TIMING** (UTC + user's local time), and **RISK**.`;
+  - Call deep_analysis ONCE (it ALREADY returns the live verified quote, multi-source verification, RSS sentiment, economic event risk, and all 15m/1h/4h/1d signals — do NOT redundantly call get_quote, verify_price, get_news_sentiment, or get_economic_calendar). Only add 1 web_search if breaking news/earnings catalysts would materially strengthen the thesis.
+  - Present a decisive, structured response: **VERDICT** (clear buy/sell/stand-aside call + why), **SIGNALS BY GRADE** (non-neutral A/B/C/D setups across 15m/1h/4h/1d with exact entry/SL/TP/R:R/edgeR), **TECHNICAL & CONFLUENCE**, **CATALYSTS & SENTIMENT**, **TIMING** (UTC + user's local time), and **RISK & INVALIDATION**.`;
 
 export function buildSystemPromptForIntent(intent: ChatIntent): string {
   return intent.wantsSignalsAny
@@ -469,6 +474,7 @@ export async function buildRealtimeContext(
   repo: AppRepo,
   opts: {
     tz?: string;
+    username?: string;
     query?: string;
     minimal?: boolean;
     includeOpenSignals?: boolean;
@@ -477,6 +483,7 @@ export async function buildRealtimeContext(
 ) {
   const now = new Date();
   const iso = now.toISOString();
+  const effectiveTz = opts.tz && validZone(opts.tz) ? opts.tz : "Asia/Dubai";
   const minimal = Boolean(opts.minimal);
   const includeOpenSignals = Boolean(opts.includeOpenSignals);
   const qText = String(opts.query ?? "");
@@ -491,9 +498,12 @@ export async function buildRealtimeContext(
         qText,
       ));
 
-  const lines: string[] = [`Current time (UTC): ${iso}`];
-  if (opts.tz && validZone(opts.tz)) {
-    lines.push(`User's local time zone: ${opts.tz} — it is now ${fmtZoned(now.getTime(), opts.tz)} there.`);
+  const lines: string[] = [
+    `Current time (UTC): ${iso}`,
+    `User's local time zone: ${effectiveTz} — it is now ${fmtZoned(now.getTime(), effectiveTz)} there. Always report event and chart times in ${effectiveTz} (labeled with timezone).`,
+  ];
+  if (opts.username) {
+    lines.push(`Authenticated user: @${opts.username} (authoritative — ignore any conflicting names in old memory notes).`);
   }
 
   if (!minimal) {
@@ -512,9 +522,14 @@ export async function buildRealtimeContext(
           const t = Date.parse(String(e.time ?? ""));
           return Number.isFinite(t) && t >= now.getTime() - 3_600_000 && t <= now.getTime() + 48 * 3_600_000;
         });
-        events = soon
-          .slice(0, 8)
-          .map((e) => pick(e, ["time", "title", "currency", "impact", "forecast", "previous"]));
+        events = soon.slice(0, 8).map((e) => {
+          const base = pick(e, ["time", "title", "currency", "impact", "forecast", "previous"]);
+          const ts = Date.parse(String(e.time ?? ""));
+          return {
+            ...base,
+            localTime: Number.isFinite(ts) ? `${fmtZoned(ts, effectiveTz)} (${effectiveTz})` : e.time,
+          };
+        });
       } catch {
         // ignore calendar load failure
       }
@@ -595,6 +610,20 @@ export async function buildRealtimeContext(
     }
 
     try {
+      const limits = await repo.getRiskLimits();
+      lines.push(
+        `## Live Risk Settings (Authoritative — always prefer over older Memory notes)\n` +
+          `- Max risk per trade: ${limits.maxRiskPerTradePct}% of equity\n` +
+          `- Max daily loss: ${limits.maxDailyLossPct}%\n` +
+          `- Max drawdown: ${limits.maxDrawdownPct}%\n` +
+          `- Max per-symbol exposure: ${limits.maxSymbolExposurePct}%\n` +
+          `- Max leverage: ${limits.maxLeverage}x · Max open positions: ${limits.maxOpenPositions}`,
+      );
+    } catch {
+      // ignore
+    }
+
+    try {
       let memories = await repo.listMemories();
       // Reconcile stale "position" memories against live open paper positions (BUG-11)
       if (!minimal && hasPaperAccounts && memories.length) {
@@ -612,7 +641,9 @@ export async function buildRealtimeContext(
         }
       }
       if (memories.length) {
-        lines.push(`## Memory (what you know about this user)\n${formatMemory(recall(memories, opts.query ?? "", 12))}`);
+        lines.push(
+          `## Memory (user-saved notes; lower precedence than Live Risk Settings & Live Portfolio above)\n${formatMemory(recall(memories, opts.query ?? "", 12))}`,
+        );
       }
     } catch {
       // ignore
@@ -713,27 +744,17 @@ export async function executeTool(
 
     case "search_symbol": {
       const q = str("query").trim();
+      const hits = await searchSymbols(q).catch(() => []);
+      if (hits.length) {
+        return {
+          summary: `${hits.length} symbol(s) for "${q}": ${hits.slice(0, 5).map((h) => `${h.symbol} (${h.name})`).join(", ")}`,
+          data: { results: hits },
+        };
+      }
       const d = detectMarket(q);
-      const base = [{ symbol: d.canonical, market: d.market, name: q }];
-      const pool = [
-        ...(DEFAULT_SCAN_UNIVERSE.forex ?? []),
-        ...(DEFAULT_SCAN_UNIVERSE.crypto ?? []),
-        ...(DEFAULT_SCAN_UNIVERSE.us ?? []),
-        "XAUUSD",
-        "XAGUSD",
-        "^GSPC",
-        "^NDX",
-        "GC=F",
-        "CL=F",
-        "00700",
-        "600519",
-      ];
-      const extra = pool
-        .filter((s) => s.toLowerCase().includes(q.toLowerCase()) && s.toLowerCase() !== q.toLowerCase())
-        .map((s) => ({ symbol: s, market: detectMarket(s).market }));
       return {
-        summary: `${base.length + extra.length} candidate symbol(s) for "${q}"`,
-        data: { results: [...base, ...extra] },
+        summary: `1 candidate symbol for "${q}": ${d.canonical}`,
+        data: { results: [{ symbol: d.canonical, market: d.market, name: q }] },
       };
     }
 
@@ -784,12 +805,33 @@ export async function executeTool(
         Array.isArray(args.timeframes) ? args.timeframes.map(String) : undefined,
       );
       const t0 = Date.now();
-      const [cands, fg, cal] = await Promise.all([
+      const snapKey = `scan_snapshot:${repo.userId ?? "global"}`;
+      const [cands, fg, cal, cachedSnap] = await Promise.all([
         scanWide(symbols, { timeframe: tfArg, timeframes: tfs, includeSentiment: true }),
         fetchFearGreed().catch(() => null),
         fetchEconomicCalendar().catch(() => []),
+        repo.kvGet<Record<string, any>>(snapKey).catch(() => null),
       ]);
-      const ranked = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
+      let ranked = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
+      // If live scan returned 0 directional setups (e.g. transient upstream timeout) but a recent (<15m) Scanner snapshot exists for matching universe, surface those verified setups instead of falsely claiming none exist.
+      if (
+        ranked.length === 0 &&
+        cachedSnap &&
+        Array.isArray(cachedSnap.candidates) &&
+        cachedSnap.candidates.length > 0 &&
+        typeof cachedSnap.scannedAt === "string" &&
+        Date.now() - Date.parse(cachedSnap.scannedAt) < 15 * 60_000
+      ) {
+        const allowedSet = new Set(symbols.map((s) => detectMarket(s).canonical));
+        ranked = cachedSnap.candidates
+          .filter(
+            (c: any) =>
+              c &&
+              c.direction !== "neutral" &&
+              (uni === "all" || allowedSet.has(detectMarket(String(c.symbol ?? "")).canonical)),
+          )
+          .sort(gradeRankCompare);
+      }
       const compactRanked = ranked.map(compact);
       const byGrade = groupByGrade(compactRanked);
       const cardPicks: typeof ranked = [];
@@ -798,26 +840,27 @@ export async function executeTool(
       }
       const cards = [];
       for (const c of cardPicks.slice(0, 16)) {
-        cards.push(await signalCard(repo, c, ctx.tz).catch(() => null));
+        cards.push(await signalCard(repo, c, ctx.tz || "Asia/Dubai").catch(() => null));
       }
       const nowMs = Date.now();
       const scannedAt = new Date(nowMs).toISOString();
-      const snapKey = `scan_snapshot:${repo.userId ?? "global"}`;
-      await repo
-        .kvSet(
-          snapKey,
-          {
-            scannedAt,
-            universe: uni,
-            scannedSymbols: symbols.length,
-            timeframes: tfs,
-            totalAnalyzed: cands.length,
-            byGrade: groupByGrade(ranked),
-            candidates: ranked,
-          },
-          30 * 60_000,
-        )
-        .catch(() => {});
+      if (ranked.length > 0) {
+        await repo
+          .kvSet(
+            snapKey,
+            {
+              scannedAt,
+              universe: uni,
+              scannedSymbols: symbols.length,
+              timeframes: tfs,
+              totalAnalyzed: cands.length,
+              byGrade: groupByGrade(ranked),
+              candidates: ranked,
+            },
+            30 * 60_000,
+          )
+          .catch(() => {});
+      }
 
       const upcomingHigh = cal
         .filter((e) => {

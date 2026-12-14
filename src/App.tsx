@@ -58,6 +58,7 @@ export default function App() {
   });
   const [tradePrefill, setTradePrefill] = useState<TradePrefill | null>(null);
   const [deepSymbol, setDeepSymbol] = useState<string | null>(null);
+  const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null);
   const [killSwitchEngaged, setKillSwitchEngaged] = useState(false);
   const [exitToast, setExitToast] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -106,6 +107,7 @@ export default function App() {
     }
     return subscribeUnauthorized(() => {
       historyReadyRef.current = false;
+      setActiveAgentSessionId(null);
       setAuth({ authenticated: false, user: null });
     });
   }, [checkSession]);
@@ -216,6 +218,7 @@ export default function App() {
   const handleLogout = async () => {
     await api.authLogout().catch(() => {});
     historyReadyRef.current = false;
+    setActiveAgentSessionId(null);
     setAuth({ authenticated: false, user: null });
   };
 
@@ -247,7 +250,10 @@ export default function App() {
     return (
       <AuthScreen
         initialRegister={!!auth.firstRun}
-        onAuthenticated={() => checkSession()}
+        onAuthenticated={() => {
+          setActiveAgentSessionId(null);
+          return checkSession();
+        }}
       />
     );
   }
@@ -353,6 +359,8 @@ export default function App() {
           )}
           {view === 'agent' && (
             <AgentView
+              activeSessionId={activeAgentSessionId}
+              onActiveSessionIdChange={setActiveAgentSessionId}
               onOpenTrade={handleOpenTrade}
               onOpenDeepSymbol={handleOpenDeep}
             />

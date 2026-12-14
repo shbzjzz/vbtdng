@@ -396,13 +396,15 @@ test("session revocation, expiration, password change, rate limiting, and TOTP M
       body: { mode: "register", username: "mfauser", password: "InitialPassword123!" },
     });
 
-    // Two concurrent logins -> two sessions
+    // Two concurrent logins from two devices -> two sessions
     const s1 = await callApi(baseUrl, "/api/auth/login", {
       method: "POST",
+      headers: { "User-Agent": "Desktop-Chrome/126.0" },
       body: { mode: "login", username: "mfauser", password: "InitialPassword123!" },
     });
     const s2 = await callApi(baseUrl, "/api/auth/login", {
       method: "POST",
+      headers: { "User-Agent": "Mobile-Safari/18.0" },
       body: { mode: "login", username: "mfauser", password: "InitialPassword123!" },
     });
     const c1 = extractSessionCookie(s1.cookies);
@@ -1021,4 +1023,75 @@ test("Bug 16: CSV export cell formatter neutralizes formula injection while pres
   assert.equal(csvCell('hello, "world"'), '"hello, ""world"""');
 });
 
+test("P0-2: same-device re-login deduplicates sessions, idle sessions expire, sessions report device/IP, and vault saves/reloads masked API keys", async () => {
+  const { baseUrl, db, cleanup } = await setupIsolatedServer();
+  try {
+    const reg = await callApi(baseUrl, "/api/auth/login", {
+      method: "POST",
+      headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0" },
+      body: { mode: "register", username: "sessowner", password: "StrongPassword123!" },
+    });
+    assert.equal(reg.status, 201);
 
+    // Repeated logins from the exact same browser/IP must NOT leak multiple sessions
+    let lastCookie = extractSessionCookie(reg.cookies);
+    for (let i = 0; i < 4; i++) {
+      const login = await callApi(baseUrl, "/api/auth/login", {
+        method: "POST",
+        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X) Chrome/126.0" },
+        body: { mode: "login", username: "sessowner", password: "StrongPassword123!" },
+      });
+      assert.equal(login.status, 200);
+      lastCookie = extractSessionCookie(login.cookies);
+    }
+
+    // Login from a second distinct device adds a second session
+    const phoneLogin = await callApi(baseUrl, "/api/auth/login", {
+      method: "POST",
+      headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1" },
+      body: { mode: "login", username: "sessowner", password: "StrongPassword123!" },
+    });
+    assert.equal(phoneLogin.status, 200);
+    const phoneCookie = extractSessionCookie(phoneLogin.cookies);
+
+    const listRes = await callApi(baseUrl, "/api/auth/sessions", { cookie: lastCookie });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.body.sessions.length, 2, `expected 2 sessions (desktop + phone), got ${listRes.body.sessions.length}`);
+    assert.ok(listRes.body.sessions.some((s: { device?: string }) => /Chrome/i.test(s.device ?? "")));
+    assert.ok(listRes.body.sessions.some((s: { device?: string }) => /iPhone|Safari/i.test(s.device ?? "")));
+
+    // Mark phone session idle beyond 7 days -> rejected with 401 and pruned
+    const phoneToken = phoneCookie.replace("vt_session=", "");
+    await db
+      .prepare("UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?")
+      .bind(Date.now() - 8 * 86_400_000, sha256Hex(phoneToken))
+      .run();
+    const idleCheck = await callApi(baseUrl, "/api/signals", { cookie: phoneCookie });
+    assert.equal(idleCheck.status, 401);
+
+    // Vault status is ready, paper API key saves & reloads masked
+    const vStatus = await callApi(baseUrl, "/api/vault/status", { cookie: lastCookie });
+    assert.equal(vStatus.status, 200);
+    assert.equal(vStatus.body.ready, true);
+
+    const saveConn = await callApi(baseUrl, "/api/connections", {
+      method: "POST",
+      cookie: lastCookie,
+      body: {
+        brokerId: "alpaca",
+        name: "Dummy Paper Vault Test",
+        environment: "paper",
+        credentials: { apiKey: "PK_DUMMY_12345678", apiSecret: "SK_DUMMY_SECRET_9999" },
+      },
+    });
+    assert.equal(saveConn.status, 201);
+
+    const reloadConns = await callApi(baseUrl, "/api/connections", { cookie: lastCookie });
+    assert.equal(reloadConns.status, 200);
+    const found = reloadConns.body.connections.find((c: { name: string }) => c.name === "Dummy Paper Vault Test");
+    assert.ok(found, "saved connection should persist on reload");
+    assert.doesNotMatch(JSON.stringify(found), /SK_DUMMY_SECRET_9999/);
+  } finally {
+    await cleanup();
+  }
+});

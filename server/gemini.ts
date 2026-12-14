@@ -33,6 +33,12 @@ export interface ChatCompletionResult {
   }>;
 }
 
+export interface ChatCompletionOptions {
+  thinkingLevel?: "low" | "medium";
+  timeoutMs?: number;
+  onDelta?: (text: string) => void;
+}
+
 export interface WebSearchHit {
   title: string;
   url: string;
@@ -41,18 +47,16 @@ export interface WebSearchHit {
   published?: string;
 }
 
+// Active, non-deprecated Gemini models supported without paid-key prompt
 const DEFAULT_MODEL_POOL = [
   "gemini-4-hydrogen",
-  "gemini-3.5-flash",
-  "gemini-3-flash-preview",
-  "gemini-3.1-flash-lite",
-  "gemini-3.6-flash",
   "gemini-3.5-flash-lite",
 ];
 
 const modelCooldownUntil = new Map<string, number>();
 let lastHealthyModel: string | null = null;
 let searchGroundingCooldownUntil = 0;
+const inflightWebSearch = new Map<string, Promise<WebSearchHit[]>>();
 
 interface PreservedTurn {
   model: string;
@@ -92,27 +96,63 @@ function getCandidateModels(preferredModel?: string | null): string[] {
 
   const now = Date.now();
   const ready = ordered.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
-  return ready.length > 0 ? ready : ordered;
+  // Keep temporarily cooled-down models at the tail as last-resort fallbacks instead of dropping them,
+  // excluding only long-cooled 404/NOT_FOUND models (>10 min remaining).
+  const cooledFallback = ordered
+    .filter((m) => {
+      const until = modelCooldownUntil.get(m) ?? 0;
+      return until > now && until - now <= 10 * 60_000;
+    })
+    .sort((a, b) => (modelCooldownUntil.get(a) ?? 0) - (modelCooldownUntil.get(b) ?? 0));
+
+  const combined = [...ready, ...cooledFallback];
+  return combined.length > 0 ? combined : ordered;
+}
+
+export function isHighDemandError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    status === 503 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('"code":503') ||
+    msg.includes('"code":500') ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("DEADLINE_EXCEEDED") ||
+    /high demand|overloaded|temporarily unavailable|service unavailable|try again later|internal error/i.test(
+      msg,
+    )
+  );
 }
 
 function classifyAndCooldownModel(model: string, err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   const msg = err instanceof Error ? err.message : String(err);
 
-  if (status === 503 || msg.includes('"code":503') || msg.includes("UNAVAILABLE")) {
-    modelCooldownUntil.set(model, Date.now() + 3 * 60_000);
+  if (isHighDemandError(err)) {
+    // Short 45s cooldown so healthy alternate model is preferred first,
+    // while still keeping this model eligible as fallback if needed.
+    modelCooldownUntil.set(model, Date.now() + 45_000);
     return true;
   }
   if (status === 429 || msg.includes('"code":429') || msg.includes("RESOURCE_EXHAUSTED")) {
     const isDaily = msg.includes("PerDay") || msg.includes("free_tier") || msg.includes("limit: 0");
-    modelCooldownUntil.set(model, Date.now() + (isDaily ? 30 * 60_000 : 30_000));
+    modelCooldownUntil.set(model, Date.now() + (isDaily ? 30 * 60_000 : 20_000));
     return true;
   }
   if (status === 404 || msg.includes('"code":404') || msg.includes("NOT_FOUND")) {
     modelCooldownUntil.set(model, Date.now() + 60 * 60_000);
     return true;
   }
-  if (msg.includes("fetch failed") || msg.includes("ECONNRESET") || msg.includes("ETIMEDOUT")) {
+  if (
+    msg.includes("fetch failed") ||
+    msg.includes("ECONNRESET") ||
+    msg.includes("ETIMEDOUT") ||
+    msg.includes("timed out") ||
+    msg.includes("AbortError")
+  ) {
     return true;
   }
   return false;
@@ -121,50 +161,104 @@ function classifyAndCooldownModel(model: string, err: unknown): boolean {
 function isRateLimitError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   const msg = err instanceof Error ? err.message : String(err);
-  return status === 429 || msg.includes('"code":429') || msg.includes("RESOURCE_EXHAUSTED") || /429|Too Many Requests/i.test(msg);
+  return (
+    status === 429 ||
+    msg.includes('"code":429') ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    /429|Too Many Requests/i.test(msg)
+  );
 }
 
-async function runWithModelFailover<T>(
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+    }, ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+export async function runWithModelFailover<T>(
   preferredModel: string | null,
   invoke: (model: string) => Promise<T>,
+  opts?: { candidates?: string[]; baseDelayMs?: number },
 ): Promise<{ model: string; result: T }> {
-  const candidates = getCandidateModels(preferredModel);
+  const candidates = opts?.candidates ?? getCandidateModels(preferredModel);
+  const baseDelayMs = opts?.baseDelayMs ?? 500;
   let lastErr: unknown;
 
-  for (const model of candidates) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const result = await invoke(model);
-        lastHealthyModel = model;
-        modelCooldownUntil.delete(model);
-        return { model, result };
-      } catch (err) {
-        lastErr = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const isTransient429 =
-          attempt === 0 &&
-          isRateLimitError(err) &&
-          !msg.includes("PerDay") &&
-          !msg.includes("limit: 0");
-        if (isTransient429) {
-          const jitterMs = 450 + Math.floor(Math.random() * 400);
-          await new Promise((r) => setTimeout(r, jitterMs));
-          continue;
+  // Pass 1: try each candidate model (with 1 fast retry on transient spikes);
+  // if all models hit high-demand/503, wait briefly and do Pass 2 across all candidates.
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass > 0) {
+      const passDelay = baseDelayMs * 2 + Math.floor(Math.random() * Math.max(50, baseDelayMs));
+      await new Promise((r) => setTimeout(r, passDelay));
+    }
+    let sawRetryable = false;
+
+    for (const model of candidates) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const result = await invoke(model);
+          lastHealthyModel = model;
+          modelCooldownUntil.delete(model);
+          return { model, result };
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isDailyQuota = msg.includes("PerDay") || msg.includes("limit: 0");
+          const isTransientNetwork =
+            msg.includes("fetch failed") ||
+            msg.includes("ECONNRESET") ||
+            msg.includes("ETIMEDOUT");
+          const isTransientSpike =
+            (isRateLimitError(err) && !isDailyQuota) ||
+            isHighDemandError(err) ||
+            isTransientNetwork;
+
+          if (isTransientSpike) {
+            sawRetryable = true;
+          }
+
+          // Retry once on the same model for transient spikes before failing over to next model
+          if (attempt === 0 && isTransientSpike && pass === 0) {
+            const jitterMs =
+              baseDelayMs + Math.floor(Math.random() * Math.max(50, Math.round(baseDelayMs * 0.7)));
+            await new Promise((r) => setTimeout(r, jitterMs));
+            continue;
+          }
+
+          const shouldFailover = classifyAndCooldownModel(model, err);
+          if (!shouldFailover) {
+            throw err;
+          }
+          const status = (err as { status?: number })?.status ?? "unavailable";
+          console.warn(`[gemini] model ${model} returned ${status} (pass ${pass + 1}) — failing over`);
+          break;
         }
-        const shouldFailover = classifyAndCooldownModel(model, err);
-        if (!shouldFailover) {
-          throw err;
-        }
-        const status = (err as { status?: number })?.status ?? "unavailable";
-        console.warn(`[gemini] model ${model} returned ${status} — failing over`);
-        break;
       }
     }
+
+    if (!sawRetryable) break;
   }
 
   if (isRateLimitError(lastErr)) {
     throw new Error(
       "AI assistant is temporarily busy due to upstream rate limits. Please wait a few seconds and retry.",
+    );
+  }
+  if (isHighDemandError(lastErr)) {
+    throw new Error(
+      "AI model servers are experiencing brief high demand right now. Please tap retry in a few seconds — all your market data and charts remain live.",
     );
   }
   throw lastErr instanceof Error ? lastErr : new Error("All Gemini models failed");
@@ -271,6 +365,24 @@ function findPreferredModelForMessages(messages: ChatMessage[]): string | null {
     }
   }
   return null;
+}
+
+function resolveThinkingConfig(model: string, level: "low" | "medium") {
+  if (model.startsWith("gemini-4")) {
+    return {
+      thinkingConfig: {
+        thinkingLevel: level === "medium" ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      },
+    };
+  }
+  if (model.startsWith("gemini-3")) {
+    return {
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.LOW,
+      },
+    };
+  }
+  return {};
 }
 
 function buildContents(
@@ -383,25 +495,106 @@ function buildContents(
 export async function geminiChatCompletion(
   messages: ChatMessage[],
   tools: RawToolSchema[] = [],
+  options: ChatCompletionOptions = {},
 ): Promise<ChatCompletionResult> {
   const ai = getClient();
   const functionDeclarations = convertTools(tools);
   const preferredModel = findPreferredModelForMessages(messages);
+  const thinkingLevel = options.thinkingLevel ?? "low";
+  const timeoutMs = options.timeoutMs ?? 32_000;
+
+  // Use streaming when caller supplies onDelta so final answers appear incrementally in real time.
+  if (options.onDelta) {
+    const { model: usedModel, result } = await runWithModelFailover(preferredModel, async (model) => {
+      const { systemInstruction, contents } = buildContents(messages);
+      const stream = await withTimeout(
+        ai.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            ...(systemInstruction ? { systemInstruction } : {}),
+            ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+            ...resolveThinkingConfig(model, thinkingLevel),
+          },
+        }),
+        timeoutMs,
+        `Gemini stream (${model})`,
+      );
+
+      let textAcc = "";
+      const allParts: Part[] = [];
+      const collectedCalls: ToolCallResult[] = [];
+      let callIdx = 0;
+
+      const consume = (async () => {
+        for await (const chunk of stream) {
+          const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
+          for (const p of chunkParts) {
+            allParts.push(p);
+            if (typeof p.text === "string" && !(p as { thought?: boolean }).thought) {
+              if (p.text.length > 0) {
+                textAcc += p.text;
+                // Only stream text to the UI if this turn has not turned into a function-call turn
+                if (collectedCalls.length === 0) {
+                  options.onDelta?.(p.text);
+                }
+              }
+            }
+          }
+          const rawCalls = chunk.functionCalls ?? [];
+          for (const fc of rawCalls) {
+            collectedCalls.push({
+              id: fc.id || `call_${callIdx++}_${Date.now()}`,
+              type: "function",
+              function: {
+                name: String(fc.name ?? ""),
+                arguments: JSON.stringify(fc.args ?? {}),
+              },
+            });
+          }
+        }
+        return { textAcc, allParts, collectedCalls };
+      })();
+
+      return withTimeout(consume, timeoutMs, `Gemini response (${model})`);
+    });
+
+    if (result.collectedCalls.length > 0 && result.allParts.length > 0) {
+      rawContentByToolCalls.set(result.collectedCalls, {
+        model: usedModel,
+        content: { role: "model", parts: result.allParts },
+      });
+    }
+
+    return {
+      choices: [
+        {
+          message: {
+            content: result.textAcc.trim() ? result.textAcc : null,
+            tool_calls: result.collectedCalls,
+          },
+        },
+      ],
+    };
+  }
 
   const { model: usedModel, result: response } = await runWithModelFailover(
     preferredModel,
     (model) => {
       const { systemInstruction, contents } = buildContents(messages);
-      const supportsThinkingLevel = model.startsWith("gemini-4") || model.startsWith("gemini-3");
-      return ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          ...(systemInstruction ? { systemInstruction } : {}),
-          ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
-          ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
-        },
-      });
+      return withTimeout(
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            ...(systemInstruction ? { systemInstruction } : {}),
+            ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+            ...resolveThinkingConfig(model, thinkingLevel),
+          },
+        }),
+        timeoutMs,
+        `Gemini completion (${model})`,
+      );
     },
   );
 
@@ -502,13 +695,13 @@ async function fallbackLiveWebSearch(query: string, limit: number): Promise<WebS
   const [bingRes, gnewsRes] = await Promise.allSettled([
     fetch(`https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss`, {
       headers: { "User-Agent": ua },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(5_000),
     }).then((r) => (r.ok ? r.text() : "")),
     fetch(
       `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`,
       {
         headers: { "User-Agent": ua },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(5_000),
       },
     ).then((r) => (r.ok ? r.text() : "")),
   ]);
@@ -536,83 +729,98 @@ async function fallbackLiveWebSearch(query: string, limit: number): Promise<WebS
 
 export async function geminiWebSearch(query: string, num = 8): Promise<WebSearchHit[]> {
   const limit = Math.max(1, Math.min(num, 10));
+  const key = `${query.trim().toLowerCase()}|${limit}`;
+  const existing = inflightWebSearch.get(key);
+  if (existing) return existing;
 
-  if (Date.now() > searchGroundingCooldownUntil && process.env.GEMINI_API_KEY?.trim()) {
-    try {
-      const ai = getClient();
-      const searchModel = process.env.GEMINI_MODEL?.trim() || lastHealthyModel || "gemini-3.5-flash";
-      const response = await ai.models.generateContent({
-        model: searchModel,
-        contents: `Search the web for current news, data, and analysis on: ${query}. Provide concise factual findings with dates and sources.`,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      });
+  const work = (async () => {
+    if (Date.now() > searchGroundingCooldownUntil && process.env.GEMINI_API_KEY?.trim()) {
+      try {
+        const ai = getClient();
+        const searchModel = process.env.GEMINI_MODEL?.trim() || lastHealthyModel || "gemini-4-hydrogen";
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: searchModel,
+            contents: `Search the web for current news, data, and analysis on: ${query}. Provide concise factual findings with dates and sources.`,
+            config: {
+              tools: [{ googleSearch: {} }],
+              ...resolveThinkingConfig(searchModel, "low"),
+            },
+          }),
+          7_000,
+          "Gemini web search",
+        );
 
-      const meta = response.candidates?.[0]?.groundingMetadata;
-      const chunks = Array.isArray(meta?.groundingChunks) ? meta.groundingChunks : [];
-      const supports = Array.isArray(meta?.groundingSupports) ? meta.groundingSupports : [];
+        const meta = response.candidates?.[0]?.groundingMetadata;
+        const chunks = Array.isArray(meta?.groundingChunks) ? meta.groundingChunks : [];
+        const supports = Array.isArray(meta?.groundingSupports) ? meta.groundingSupports : [];
 
-      const snippetsByChunk = new Map<number, string[]>();
-      for (const sup of supports) {
-        const segText = sup?.segment?.text;
-        const indices = sup?.groundingChunkIndices;
-        if (!segText || !Array.isArray(indices)) continue;
-        for (const idx of indices) {
-          const list = snippetsByChunk.get(idx) ?? [];
-          list.push(segText);
-          snippetsByChunk.set(idx, list);
-        }
-      }
-
-      const seen = new Set<string>();
-      const hits: WebSearchHit[] = [];
-
-      for (let i = 0; i < chunks.length; i++) {
-        const web = chunks[i]?.web;
-        const url = web?.uri ? String(web.uri).trim() : "";
-        const title = web?.title ? String(web.title).trim() : "";
-        if (!url || !title || seen.has(url)) continue;
-        seen.add(url);
-
-        let source: string | undefined;
-        try {
-          const host = new URL(url).hostname.replace(/^www\./, "");
-          if (host && !host.includes("vertexaisearch")) {
-            source = host;
+        const snippetsByChunk = new Map<number, string[]>();
+        for (const sup of supports) {
+          const segText = sup?.segment?.text;
+          const indices = sup?.groundingChunkIndices;
+          if (!segText || !Array.isArray(indices)) continue;
+          for (const idx of indices) {
+            const list = snippetsByChunk.get(idx) ?? [];
+            list.push(segText);
+            snippetsByChunk.set(idx, list);
           }
-        } catch {
-          // ignore invalid URL
         }
 
-        const matchedSnippets = snippetsByChunk.get(i);
-        const snippet = matchedSnippets?.length
-          ? matchedSnippets.join(" ").slice(0, 600)
-          : (response.text ?? title).slice(0, 400);
+        const seen = new Set<string>();
+        const hits: WebSearchHit[] = [];
 
-        hits.push({
-          title,
-          url,
-          snippet,
-          ...(source ? { source } : {}),
-        });
+        for (let i = 0; i < chunks.length; i++) {
+          const web = chunks[i]?.web;
+          const url = web?.uri ? String(web.uri).trim() : "";
+          const title = web?.title ? String(web.title).trim() : "";
+          if (!url || !title || seen.has(url)) continue;
+          seen.add(url);
 
-        if (hits.length >= limit) break;
-      }
+          let source: string | undefined;
+          try {
+            const host = new URL(url).hostname.replace(/^www\./, "");
+            if (host && !host.includes("vertexaisearch")) {
+              source = host;
+            }
+          } catch {
+            // ignore invalid URL
+          }
 
-      if (hits.length > 0) {
-        return hits;
+          const matchedSnippets = snippetsByChunk.get(i);
+          const snippet = matchedSnippets?.length
+            ? matchedSnippets.join(" ").slice(0, 600)
+            : (response.text ?? title).slice(0, 400);
+
+          hits.push({
+            title,
+            url,
+            snippet,
+            ...(source ? { source } : {}),
+          });
+
+          if (hits.length >= limit) break;
+        }
+
+        if (hits.length > 0) {
+          return hits;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
+          searchGroundingCooldownUntil = Date.now() + 30 * 60_000;
+        }
+        console.warn("[search] Gemini search grounding unavailable, using live news search");
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
-        searchGroundingCooldownUntil = Date.now() + 30 * 60_000;
-      }
-      console.warn("[search] Gemini search grounding unavailable, using live news search");
     }
-  }
 
-  return fallbackLiveWebSearch(query, limit);
+    return fallbackLiveWebSearch(query, limit);
+  })().finally(() => {
+    inflightWebSearch.delete(key);
+  });
+
+  inflightWebSearch.set(key, work);
+  return work;
 }
 
 export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promise<string> {
@@ -627,26 +835,29 @@ export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promi
   const data = match[2].replace(/\s+/g, "");
   const ai = getClient();
 
-  const { result: response } = await runWithModelFailover(null, (model) => {
-    const supportsThinkingLevel = model.startsWith("gemini-4") || model.startsWith("gemini-3");
-    return ai.models.generateContent({
-      model,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data,
+  const { result: response } = await runWithModelFailover(null, (model) =>
+    withTimeout(
+      ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data,
+              },
             },
-          },
-          { text: prompt },
-        ],
-      },
-      ...(supportsThinkingLevel
-        ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
-        : {}),
-    });
-  });
+            { text: prompt },
+          ],
+        },
+        config: {
+          ...resolveThinkingConfig(model, "medium"),
+        },
+      }),
+      30_000,
+      `Gemini vision (${model})`,
+    ),
+  );
 
   const content = response.text?.trim();
   if (!content) {

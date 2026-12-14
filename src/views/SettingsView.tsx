@@ -14,7 +14,8 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { PWAInstallButton } from '../components/PWAInstallButton';
-import { api, fmtRelativeTime } from '../lib/api';
+import { api, fmtRelativeTime, fmtTimestamp } from '../lib/api';
+import { emitPortfolioChanged } from '../lib/events';
 import type {
   AuthUser,
   BrokerConnection,
@@ -23,6 +24,7 @@ import type {
   Grade,
   KillSwitchAuditEntry,
   NotificationPreferences,
+  PaperBrokerProfile,
   PasswordResetAuditEntry,
   RegistrationInvite,
   RiskLimits,
@@ -55,8 +57,12 @@ export function SettingsView({
   const [ksAudit, setKsAudit] = useState<KillSwitchAuditEntry[]>([]);
   const [canControlGlobal, setCanControlGlobal] = useState(false);
 
-  // Risk Limits
+  // Risk Limits & Paper Mode
   const [riskLimits, setRiskLimits] = useState<RiskLimits | null>(null);
+  const [paperRiskMode, setPaperRiskMode] = useState<'mt5_free' | 'strict'>('mt5_free');
+  const [paperBrokerProfiles, setPaperBrokerProfiles] = useState<PaperBrokerProfile[]>([]);
+  const [activePaperBroker, setActivePaperBroker] = useState<PaperBrokerProfile | null>(null);
+  const [savingPaperBroker, setSavingPaperBroker] = useState(false);
 
   // Security, Password, Sessions & MFA
   const [currentPassword, setCurrentPassword] = useState('');
@@ -82,6 +88,7 @@ export function SettingsView({
   const [resetReasonInput, setResetReasonInput] = useState('');
   const [resetSubmitting, setResetSubmitting] = useState(false);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [vaultLoaded, setVaultLoaded] = useState(false);
   const [rotatedKeyOut, setRotatedKeyOut] = useState('');
 
   // Notification Preferences
@@ -103,7 +110,7 @@ export function SettingsView({
   };
 
   const loadAll = async () => {
-    const [ksRes, riskRes, sessRes, vaultRes, notifRes, brokerRes, connRes, inviteRes, usersRes] =
+    const [ksRes, riskRes, sessRes, vaultRes, notifRes, brokerRes, connRes, inviteRes, usersRes, paperBrokerRes] =
       await Promise.allSettled([
         api.getKillSwitch(),
         api.getRiskLimits(),
@@ -116,6 +123,7 @@ export function SettingsView({
         user.isOwner
           ? api.listWorkspaceUsers()
           : Promise.resolve({ users: [], resetAudit: [] }),
+        api.listPaperBrokers(),
       ]);
 
     if (ksRes.status === 'fulfilled') {
@@ -128,7 +136,13 @@ export function SettingsView({
     if (riskRes.status === 'fulfilled') setRiskLimits(riskRes.value.limits);
     if (sessRes.status === 'fulfilled') setSessions(sessRes.value.sessions || []);
     if (vaultRes.status === 'fulfilled') setVaultStatus(vaultRes.value);
+    setVaultLoaded(true);
     if (notifRes.status === 'fulfilled') setNotifPrefs(notifRes.value.preferences);
+    if (paperBrokerRes.status === 'fulfilled') {
+      setPaperBrokerProfiles(paperBrokerRes.value.profiles || []);
+      setActivePaperBroker(paperBrokerRes.value.activeBroker || null);
+      setPaperRiskMode(paperBrokerRes.value.riskMode || 'mt5_free');
+    }
     if (brokerRes.status === 'fulfilled') {
       const bList = brokerRes.value.brokers || [];
       setBrokers(bList);
@@ -458,14 +472,136 @@ export function SettingsView({
         )}
       </section>
 
+      {/* Paper Broker Simulation Profiles (Fees, Spreads, Leverage, Bonus) */}
+      {paperBrokerProfiles.length > 0 && (
+        <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Paper Trading Broker Profile (MT5 Fees, Spreads &amp; Bonus)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Select a broker to simulate its exact spreads, commissions, leverage, stop-out level, and deposit credit bonus in paper trading — no real broker API keys needed.
+              </p>
+            </div>
+            {activePaperBroker && (
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-xs font-semibold text-emerald-300">
+                Active: {activePaperBroker.name}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {paperBrokerProfiles.map((b) => {
+              const isSelected = activePaperBroker?.id === b.id;
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  disabled={savingPaperBroker}
+                  onClick={async () => {
+                    setSavingPaperBroker(true);
+                    try {
+                      const res = await api.setPaperBroker(b.id);
+                      setActivePaperBroker(res.activeBroker);
+                      emitPortfolioChanged();
+                      flash(`Applied ${res.activeBroker.name} fees, spreads, leverage & bonus to paper trading.`, true);
+                    } catch (err) {
+                      flash(err instanceof Error ? err.message : 'Failed to set broker profile', false);
+                    } finally {
+                      setSavingPaperBroker(false);
+                    }
+                  }}
+                  className={`text-left rounded-xl p-3 border transition-colors cursor-pointer space-y-1.5 ${
+                    isSelected
+                      ? 'bg-emerald-500/10 border-emerald-500/45'
+                      : 'bg-[#0A0D12] border-white/8 hover:border-white/20'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-100">{b.name}</span>
+                    {b.depositBonusPct > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-mono-num text-sky-300 shrink-0">
+                        +{b.depositBonusPct}% Bonus
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px] font-mono-num text-slate-400">
+                    <span>FX Spd: <strong className="text-slate-200">{b.spreadBps.forex}bp</strong></span>
+                    <span>
+                      Comm:{' '}
+                      <strong className="text-slate-200">
+                        {b.commissionPerLotPerSideUsd > 0
+                          ? `$${(b.commissionPerLotPerSideUsd * 2).toFixed(0)}/lot`
+                          : b.feeBps > 0
+                            ? `${b.feeBps}bp`
+                            : '$0'}
+                      </strong>
+                    </span>
+                    <span>Leverage: <strong className="text-slate-200">1:{b.fxLeverage}</strong></span>
+                    <span>Stop-Out: <strong className="text-slate-200">{b.stopOutPct}%</strong></span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 line-clamp-2">{b.notes}</p>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Risk Management Limits */}
       {riskLimits && (
         <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-100">Pre-Trade Risk Limits</h3>
-            <p className="text-xs text-slate-400">
-              All thresholds below are server-enforced before every opening or increasing paper order (uniform across FX and spot, plus mandatory SL/TP).
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">Paper Execution Risk Mode &amp; Limits</h3>
+              <p className="text-xs text-slate-400">
+                {paperRiskMode === 'mt5_free'
+                  ? 'MT5 Free Mode active: trade freely with optional SL/TP (only Free Margin & Kill Switch block orders; limits below act as advisory warnings).'
+                  : 'Strict Mode active: limits below and mandatory SL/TP are hard-enforced before opening any paper order.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1 rounded-lg bg-[#0A0D12] border border-white/10 p-1 text-xs">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await api.setPaperRiskMode('mt5_free');
+                    setPaperRiskMode(res.riskMode);
+                    emitPortfolioChanged();
+                    flash('Switched to MT5 Free Mode (optional SL/TP, non-blocking risk advisories).', true);
+                  } catch (err) {
+                    flash(err instanceof Error ? err.message : 'Could not update risk mode', false);
+                  }
+                }}
+                className={`h-7 px-2.5 rounded-md font-medium cursor-pointer ${
+                  paperRiskMode === 'mt5_free'
+                    ? 'bg-emerald-500 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                MT5 Free Mode
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await api.setPaperRiskMode('strict');
+                    setPaperRiskMode(res.riskMode);
+                    emitPortfolioChanged();
+                    flash('Switched to Strict Risk Mode (server hard-blocks breaches).', true);
+                  } catch (err) {
+                    flash(err instanceof Error ? err.message : 'Could not update risk mode', false);
+                  }
+                }}
+                className={`h-7 px-2.5 rounded-md font-medium cursor-pointer ${
+                  paperRiskMode === 'strict'
+                    ? 'bg-amber-500 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Strict Blocks
+              </button>
+            </div>
           </div>
           <form onSubmit={(e) => void handleSaveRiskLimits(e)} className="space-y-3">
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -699,7 +835,28 @@ export function SettingsView({
         {/* Active Sessions */}
         {sessions.length > 0 && (
           <div className="pt-3 border-t border-white/8 space-y-2">
-            <div className="text-xs font-semibold text-slate-200">Active Sessions</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-200">
+                Active Sessions ({sessions.length})
+              </div>
+              {sessions.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void api.logoutAllDevices(false).then((res) => {
+                      flash(
+                        `Revoked ${res.revoked ?? sessions.length - 1} other active session(s).`,
+                        true,
+                      );
+                      void loadAll();
+                    })
+                  }
+                  className="h-7 px-2.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] font-medium text-rose-300 hover:bg-rose-500/25 cursor-pointer"
+                >
+                  Revoke All Other Sessions
+                </button>
+              )}
+            </div>
             <div className="divide-y divide-white/6">
               {sessions.map((s) => (
                 <div
@@ -707,20 +864,31 @@ export function SettingsView({
                   className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div>
-                    <span className="font-mono-num text-slate-200">{s.tokenPrefix}…</span>{' '}
+                    <span className="font-medium text-slate-100">
+                      {s.device || 'Unknown device'}
+                    </span>{' '}
+                    <span className="font-mono-num text-[11px] text-slate-400">
+                      ({s.tokenPrefix}…)
+                    </span>{' '}
                     {s.isCurrent && (
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
                         Current
                       </span>
                     )}
-                    <div className="text-[11px] text-slate-500">
-                      {s.ip || 'unknown IP'} · last seen {fmtRelativeTime(s.lastSeenAt ?? s.createdAt)}
+                    <div className="text-[11px] text-slate-500 font-mono-num">
+                      {s.ip || 'unknown IP'} · last seen {fmtTimestamp(s.lastSeenAt ?? s.createdAt)} (
+                      {fmtRelativeTime(s.lastSeenAt ?? s.createdAt)})
                     </div>
                   </div>
                   {!s.isCurrent && (
                     <button
                       type="button"
-                      onClick={() => void api.revokeSession(s.tokenPrefix).then(loadAll)}
+                      onClick={() =>
+                        void api.revokeSession(s.tokenPrefix).then(() => {
+                          flash('Session revoked.', true);
+                          void loadAll();
+                        })
+                      }
                       className="h-7 px-2.5 rounded bg-[#171E27] text-slate-300 hover:text-rose-300 cursor-pointer"
                     >
                       Revoke
@@ -741,15 +909,19 @@ export function SettingsView({
               <KeyRound className="h-4 w-4 text-emerald-400" />
               <span>Encryption Vault &amp; Access</span>
             </h3>
-            {vaultStatus && (
-              <p className="text-xs text-slate-400 mt-0.5">
-                Vault Status:{' '}
-                <span className={vaultStatus.ready ? 'text-emerald-400' : 'text-rose-400'}>
-                  {vaultStatus.status}
+            <p className="text-xs text-slate-400 mt-0.5">
+              Vault Status:{' '}
+              {!vaultLoaded ? (
+                <span className="text-slate-400">Checking vault status...</span>
+              ) : vaultStatus?.ready ? (
+                <span className="text-emerald-400 font-semibold">Ready (AES-256-GCM)</span>
+              ) : (
+                <span className="text-rose-400 font-semibold">
+                  {vaultStatus?.status ?? 'unavailable'}
+                  {vaultStatus?.error ? ` — ${vaultStatus.error}` : ''}
                 </span>
-                {vaultStatus.error ? ` — ${vaultStatus.error}` : ''}
-              </p>
-            )}
+              )}
+            </p>
           </div>
           <div className="flex items-center gap-2">
             {user.isOwner && vaultStatus && !vaultStatus.ready && (
@@ -1107,7 +1279,7 @@ export function SettingsView({
           )}
         </div>
 
-        {(!vaultStatus?.ready || !mfaEnabled) && (
+        {vaultLoaded && (!vaultStatus?.ready || !mfaEnabled) && (
           <div className="rounded-lg bg-rose-500/12 border border-rose-500/35 px-3.5 py-2.5 text-xs text-rose-200 space-y-1">
             <div className="font-semibold text-rose-300">
               Live Broker Credentials Blocked
@@ -1115,7 +1287,12 @@ export function SettingsView({
             {!vaultStatus?.ready && (
               <div>
                 • Credential vault status is <strong>{vaultStatus?.status ?? 'unavailable'}</strong>
-                {vaultStatus?.error ? ` (${vaultStatus.error})` : ''}. Vault must be healthy before saving any broker credentials.
+                {vaultStatus?.error ? ` (${vaultStatus.error})` : ''}. Vault must be healthy before saving broker credentials.
+              </div>
+            )}
+            {vaultStatus?.ready && (
+              <div className="text-emerald-300">
+                • Credential vault status: <strong>Ready (AES-256-GCM)</strong> — Paper/Sandbox credentials can be saved encrypted.
               </div>
             )}
             {!mfaEnabled && (

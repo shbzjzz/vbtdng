@@ -32,13 +32,28 @@ import {
 import { pooledKey, type SetupStats, validateSetup } from "./validate.ts";
 
 export const QUOTE_STALE_SEC: Record<string, number> = {
-  forex: 180,
-  us: 180,
-  a_share: 180,
-  hk: 180,
-  global: 300,
-  crypto: 120,
+  forex: 600,
+  us: 240,
+  a_share: 240,
+  hk: 240,
+  global: 360,
+  crypto: 150,
 };
+
+export function formatDubaiAsOf(isoOrTs?: string | number | null): string {
+  if (isoOrTs == null) return "unavailable";
+  const d = typeof isoOrTs === "number" ? new Date(isoOrTs) : new Date(isoOrTs);
+  if (Number.isNaN(d.getTime())) return String(isoOrTs);
+  const formatted = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Dubai",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(d);
+  return `${formatted} GMT+4`;
+}
 
 const HTF_LABEL: Record<number, string> = {
   30: "30m",
@@ -443,7 +458,13 @@ export async function analyzeSymbol(
     now?: Date;
     history?: { symbol: string; market: MarketKind; bars: CandleBar[]; currency?: string; source: string; lagSec?: number };
     quote?: MarketQuote | null;
-    verify?: { status: string; freshSources: number; spreadPct: number | null; consensus?: number | null } | null;
+    verify?: {
+      status: string;
+      freshSources: number;
+      spreadPct: number | null;
+      consensus?: number | null;
+      disagreementDetail?: string | null;
+    } | null;
     sentiment?: SentimentResult | null;
     pooled?: Map<string, any> | null;
     includeSentiment?: boolean;
@@ -649,6 +670,15 @@ export async function analyzeSymbol(
   if (confirmed.length < Math.max(120, params.warmup + 30)) {
     return neutral(`not enough confirmed history (${confirmed.length} bars)`, true);
   }
+  if (!clock.open) {
+    const closedMsg = `Market closed — price as of ${formatDubaiAsOf(quoteAsOf ?? barsAsOf)}`;
+    dataQuality.stale = true;
+    dataQuality.marketOpen = false;
+    dataQuality.staleReason = closedMsg;
+    dataQuality.blockedBy = closedMsg;
+    dataQuality.note = closedMsg;
+    return neutral(closedMsg, true);
+  }
   if (isStale) {
     dataQuality.stale = true;
     dataQuality.staleReason = staleReason;
@@ -659,14 +689,17 @@ export async function analyzeSymbol(
     dataQuality.staleReason = `bars are stale (last bar ${primary.lagSec ?? 0}s old)`;
     return neutral(`stale — do not trade (${dataQuality.staleReason})`, true);
   }
-  if (clock.open && quote?.lagSec != null && quote.lagSec > (QUOTE_STALE_SEC[market] ?? 180)) {
+  if (clock.open && quote?.lagSec != null && quote.lagSec > (QUOTE_STALE_SEC[market] ?? 240)) {
     dataQuality.stale = true;
     dataQuality.staleReason = `quote is ${quote.lagSec}s old (${quote.source})`;
     return neutral(`stale — do not trade (${dataQuality.staleReason})`, true);
   }
   if (verify?.status === "divergent" || (verify?.spreadPct ?? 0) > 2.0) {
     dataQuality.stale = true;
-    dataQuality.staleReason = `sources disagree by ${(verify?.spreadPct ?? 0).toFixed(2)}%`;
+    dataQuality.staleReason =
+      verify?.disagreementDetail
+        ? `sources disagree: ${verify.disagreementDetail}`
+        : `sources disagree by ${(verify?.spreadPct ?? 0).toFixed(2)}%`;
     return neutral(`stale — do not trade (${dataQuality.staleReason})`, true);
   }
   if (consensusDiffPct != null && consensusDiffPct > 1.5) {
@@ -674,7 +707,13 @@ export async function analyzeSymbol(
     dataQuality.staleReason = `live quote deviates ${consensusDiffPct.toFixed(2)}% from multi-source consensus`;
     return neutral(`stale — do not trade (${dataQuality.staleReason})`, true);
   }
-  if (verify?.status === "no_data" && clock.open) {
+  const primaryQuoteFresh = Boolean(
+    quote &&
+      !quote.stale &&
+      quote.price > 0 &&
+      (quote.lagSec == null || quote.lagSec <= (QUOTE_STALE_SEC[market] ?? 240)),
+  );
+  if (verify?.status === "no_data" && clock.open && !primaryQuoteFresh) {
     dataQuality.stale = true;
     dataQuality.staleReason = "no fresh price from any source";
     return neutral("stale — do not trade (no fresh price from any source)", true);
@@ -835,6 +874,7 @@ export async function analyzeSymbol(
     watchOnly: best.watchOnly,
     blocked: Boolean(highImpactBlock),
     stale: isStale,
+    marketClosed: !clock.open,
   });
   const grade: Grade = derived.grade;
   const qualityScore = derived.qualityScore;
@@ -996,22 +1036,27 @@ export function deriveGradeAndQuality(input: {
   watchOnly?: boolean;
   blocked?: boolean;
   stale?: boolean;
+  marketClosed?: boolean;
 }): { grade: Grade; qualityScore: number } {
   const maxCostR = input.maxCostR ?? MAX_COST_R;
   const raw = Math.max(0, Math.min(100, Math.round(Number(input.rawQualityScore) || 0)));
   const edge = input.edgeR;
   const costR = input.costR ?? 0;
 
+  if (input.marketClosed) {
+    return { grade: "D", qualityScore: 0 };
+  }
   if (input.blocked || input.stale || costR > maxCostR * 1.45) {
     return { grade: "D", qualityScore: Math.min(raw, 39) };
   }
-  if (edge == null || !Number.isFinite(edge) || edge <= 0 || input.watchOnly) {
+  const roundedEdge = edge != null && Number.isFinite(edge) ? Math.round(edge * 100) / 100 : null;
+  if (roundedEdge == null || roundedEdge <= 0 || input.watchOnly) {
     if (raw >= 40) {
       return { grade: "C", qualityScore: Math.min(raw, 59) };
     }
     return { grade: "D", qualityScore: Math.min(raw, 39) };
   }
-  if (raw >= 75 && edge >= 0.03 && costR <= maxCostR) {
+  if (raw >= 75 && roundedEdge >= 0.03 && costR <= maxCostR) {
     return { grade: "A", qualityScore: Math.max(75, Math.min(100, raw)) };
   }
   if (raw >= 60 && costR <= maxCostR * 1.15) {
@@ -1043,11 +1088,51 @@ export function applyLiveQuoteGuard<
   driftPct?: number | null;
   dataQuality?: SignalCandidate["dataQuality"];
 } {
-  if (!liveQuote) return sig;
+  const detected = detectMarket(sig.symbol);
+  const clock = marketClock(detected.market);
+  const marketClosed = liveQuote?.marketOpen === false || !clock.open;
   const driftPct =
-    sig.entry > 0 && liveQuote.price > 0
+    liveQuote && sig.entry > 0 && liveQuote.price > 0
       ? Math.round((Math.abs(liveQuote.price - sig.entry) / liveQuote.price) * 10_000) / 100
       : null;
+
+  if (marketClosed) {
+    const asOf = liveQuote?.asOf ?? sig.quoteAsOf ?? null;
+    const closedMsg = `Market closed — price as of ${formatDubaiAsOf(asOf)}`;
+    return {
+      ...sig,
+      livePrice: liveQuote?.price ?? sig.entry,
+      driftPct,
+      grade: "D",
+      qualityScore: 0,
+      quoteAsOf: asOf,
+      dataSource: liveQuote?.source || sig.dataSource,
+      dataQuality: {
+        ...(sig.dataQuality ?? {
+          status: "stale" as const,
+          freshSources: 0,
+          spreadPct: null,
+          quoteLagSec: liveQuote?.lagSec ?? null,
+          quoteSource: liveQuote?.source ?? sig.dataSource ?? "unknown",
+          barsLagSec: null,
+          historySource: "cached",
+          bars: 0,
+          marketOpen: false,
+          phase: clock.phase,
+          sessionLabel: clock.label,
+        }),
+        marketOpen: false,
+        phase: clock.phase,
+        sessionLabel: clock.label,
+        stale: true,
+        staleReason: closedMsg,
+        blockedBy: closedMsg,
+        note: closedMsg,
+      },
+    };
+  }
+
+  if (!liveQuote) return sig;
   const isStale = Boolean(liveQuote.stale) || (driftPct != null && driftPct > SIGNAL_DRIFT_MAX_PCT);
   if (!isStale) {
     return {
@@ -1080,7 +1165,14 @@ export function applyLiveQuoteGuard<
         status: "unverified" as const,
         freshSources: 0,
         spreadPct: null,
-        lagSec: liveQuote.lagSec ?? null,
+        quoteLagSec: liveQuote.lagSec ?? null,
+        quoteSource: liveQuote.source ?? sig.dataSource ?? "unknown",
+        barsLagSec: null,
+        historySource: "cached",
+        bars: 0,
+        marketOpen: clock.open,
+        phase: clock.phase,
+        sessionLabel: clock.label,
       }),
       stale: true,
       staleReason: reason,
@@ -1093,9 +1185,22 @@ export function applyLiveQuoteGuard<
 export const actionable = (c: SignalCandidate) =>
   c.direction !== "neutral" &&
   (c.grade === "A" || c.grade === "B") &&
-  (c.edgeR ?? 0) > 0 &&
+  (c.edgeR ?? 0) >= 0.01 &&
+  c.marketOpen !== false &&
   !c.dataQuality?.stale &&
   !c.dataQuality?.blockedBy;
+
+function withCap<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 export async function analyzeDeepMtf(
   rawSymbol: string,
@@ -1114,25 +1219,29 @@ export async function analyzeDeepMtf(
   const tfs = resolveScanTimeframes(undefined, options?.timeframes ?? ["15m", "1h", "4h", "1d"]);
   const now = options?.now ?? new Date();
 
-  // Single quote + verification + sentiment fetch shared across every timeframe so all prices match.
+  // Single quote + verification + fast RSS/calendar/F&G sentiment fetch shared across every timeframe so all prices match.
   const [quote, verify, sentiment] = await Promise.all([
-    getQuote(detected.canonical, { fresh: true }).catch(() => null),
-    verifyPrice(detected.canonical).catch(() => null),
+    withCap(getQuote(detected.canonical, { fresh: true }), 6_000, null),
+    withCap(verifyPrice(detected.canonical), 4_500, null),
     options?.includeSentiment === false
       ? Promise.resolve(null)
-      : getSentiment(detected.canonical).catch(() => null),
+      : withCap(getSentiment(detected.canonical, { includeWeb: false }), 4_500, null),
   ]);
 
   const results = await Promise.all(
     tfs.map((tf) =>
-      analyzeSymbol(detected.canonical, {
-        timeframe: tf,
-        now,
-        quote,
-        verify,
-        sentiment,
-        includeSentiment: options?.includeSentiment,
-      }).catch(() => null),
+      withCap(
+        analyzeSymbol(detected.canonical, {
+          timeframe: tf,
+          now,
+          quote,
+          verify,
+          sentiment,
+          includeSentiment: options?.includeSentiment,
+        }),
+        10_000,
+        null,
+      ),
     ),
   );
   const candidates = results.filter((c): c is SignalCandidate => Boolean(c));
@@ -1167,12 +1276,9 @@ export async function scanWide(
   for (const m of [...new Set(uniqueSymbols.map((s) => detectMarket(s).market))]) {
     for (const tf of tfs) {
       poolTasks.push(
-        getPooledStats(m, tf)
+        withCap(getPooledStats(m, tf), 5_500, new Map())
           .then((v) => {
             pooledByKey.set(`${m}|${tf}`, v);
-          })
-          .catch(() => {
-            pooledByKey.set(`${m}|${tf}`, new Map());
           }),
       );
     }
@@ -1192,11 +1298,11 @@ export async function scanWide(
       const sym = preloadQueue.shift()!;
       const canonical = detectMarket(sym).canonical;
       const [quote, verify, sentiment] = await Promise.all([
-        getQuote(sym, { fresh: true }).catch(() => null),
-        verifyPrice(sym).catch(() => null),
+        withCap(getQuote(sym, { fresh: true }), 5_500, null),
+        withCap(verifyPrice(sym), 4_000, null),
         options?.includeSentiment === false
           ? Promise.resolve(null)
-          : getSentiment(canonical).catch(() => null),
+          : withCap(getSentiment(canonical, { includeWeb: false }), 4_000, null),
       ]);
       sharedBySym.set(sym, { quote, verify, sentiment });
     }
@@ -1204,7 +1310,7 @@ export async function scanWide(
 
   await Promise.all([
     Promise.all(poolTasks),
-    ...Array.from({ length: Math.min(8, uniqueSymbols.length) }, preloadWorker),
+    ...Array.from({ length: Math.min(12, uniqueSymbols.length) }, preloadWorker),
   ]);
 
   const tasks: Array<{ sym: string; tf: string }> = [];
@@ -1220,15 +1326,19 @@ export async function scanWide(
         const market = detectMarket(sym).market;
         const pooled = pooledByKey.get(`${market}|${tf}`) ?? null;
         const shared = sharedBySym.get(sym);
-        const c = await analyzeSymbol(sym, {
-          ...options,
-          timeframe: tf,
-          now,
-          pooled,
-          quote: shared?.quote,
-          verify: shared?.verify,
-          sentiment: shared?.sentiment,
-        });
+        const c = await withCap(
+          analyzeSymbol(sym, {
+            ...options,
+            timeframe: tf,
+            now,
+            pooled,
+            quote: shared?.quote,
+            verify: shared?.verify,
+            sentiment: shared?.sentiment,
+          }),
+          9_000,
+          null,
+        );
         if (c) out.push(c);
       } catch {
         // skip symbol failure
@@ -1236,7 +1346,7 @@ export async function scanWide(
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(8, tasks.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(12, tasks.length) }, worker));
   out.sort(gradeRankCompare);
   return out;
 }

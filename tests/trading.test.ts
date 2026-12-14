@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { runBacktest } from "../server/backtest/engine.ts";
 import { D1DatabaseShim } from "../server/db/sqlite.ts";
 import { computeJournalAnalytics } from "../server/journal/coach.ts";
+import { buildSystemPromptForIntent, classifyChatIntent } from "../server/agent/agent.ts";
 import { detectMarket } from "../server/market/detect.ts";
+import { searchSymbols } from "../server/market/search.ts";
 import { marketClock } from "../server/market/time.ts";
 import { createRepo } from "../server/repo.ts";
 import {
@@ -23,10 +25,24 @@ import { computeSignalStats, evaluatePath } from "../server/signals/outcomes.ts"
 import {
   evaluateProtectiveOrders,
   getAccountSnapshot,
+  getActivePaperBroker,
   placePaperOrder,
   refreshLimitOrders,
+  setActivePaperBroker,
   setPaperProviders,
 } from "../server/trading/paper.ts";
+import { runWithModelFailover } from "../server/gemini.ts";
+import { stripTrailingFlatBars } from "../server/market/gateway.ts";
+import { formatFriendlyAgentError } from "../server/app.ts";
+import { resolveUniverseSymbols } from "../server/signals/universe.ts";
+import {
+  computeDefaultOrderSize,
+  computeOrderCostBreakdown,
+  evaluateOrderReadiness,
+  fmtInputPrice,
+  fmtInputQty,
+  validateRiskPct,
+} from "../src/lib/ticket.ts";
 import type { CandleBar, MarketKind, RiskLimits } from "../server/types.ts";
 
 const OPEN_CLOCK = (market: MarketKind) => ({
@@ -1045,5 +1061,509 @@ test("Bug 11, 15 & 18: stop_market & stop_limit orders trigger cleanly, support 
     db.close();
   }
 });
+
+test("Symbol search resolves gold futures, crypto, and FX quickly and accurately", async () => {
+  const goldHits = await searchSymbols("gold");
+  assert.ok(goldHits.length >= 1, "expected gold search results");
+  assert.equal(goldHits[0].symbol, "GC=F", `expected GC=F first for 'gold', got ${goldHits[0].symbol}`);
+
+  const btcHits = await searchSymbols("btc");
+  assert.ok(btcHits.some((h) => h.symbol === "BTC-USDT"), "expected BTC-USDT in btc results");
+
+  const fxHits = await searchSymbols("eurusd");
+  assert.ok(fxHits.some((h) => h.symbol === "EURUSD=X"), "expected EURUSD=X in eurusd results");
+});
+
+test("Agent prompt enforces scope and avoids redundant multi-tool storms on signal requests", () => {
+  const quoteIntent = classifyChatIntent("What is the current price of BTC?");
+  assert.equal(quoteIntent.wantsSignalsAny, false);
+  const basePrompt = buildSystemPromptForIntent(quoteIntent);
+  assert.match(basePrompt, /Reply ONLY to What Was Asked/i);
+  assert.doesNotMatch(basePrompt, /Signal Scan & Trade Setup Protocol/i);
+
+  const scanIntent = classifyChatIntent("Scan the markets for the best Grade A signals");
+  assert.equal(scanIntent.wantsMarketScan, true);
+  assert.equal(scanIntent.wantsSignalsAny, true);
+  const scanPrompt = buildSystemPromptForIntent(scanIntent);
+  assert.match(scanPrompt, /Call scan_signals ONCE/i);
+  assert.match(scanPrompt, /do NOT redundantly call/i);
+});
+
+test("MT5 broker profiles (Onys Kapital Standard & Raw ECN) apply exact fees, leverage, stop-out, and bonus credit", async () => {
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_onys");
+
+  setPaperProviders({
+    clock: OPEN_CLOCK,
+    quote: async (symbol) => {
+      if (symbol.includes("EURUSD")) {
+        return { symbol, market: "forex", price: 1.1, currency: "USD", source: "mock" };
+      }
+      return { symbol, market: "crypto", price: 50_000, currency: "USD", source: "mock" };
+    },
+  });
+
+  try {
+    const acc = await repo.createAccount({ name: "OnysTest", baseCurrency: "USD", startingCash: 10_000 });
+
+    // Switch to Onys Kapital Standard: $0 commission, 1:500 FX leverage, +20% tradable credit bonus, 20% stop-out
+    const stdBroker = await setActivePaperBroker(repo, "onys_kapital_std", acc.id);
+    assert.equal(stdBroker.id, "onys_kapital_std");
+    const active = await getActivePaperBroker(repo, acc.id);
+    assert.equal(active.id, "onys_kapital_std");
+
+    const snapBefore = await getAccountSnapshot(repo, acc.id);
+    assert.ok(snapBefore);
+    assert.equal(snapBefore.creditBonus, 2000);
+    assert.equal(snapBefore.equity, 12_000);
+    assert.equal(snapBefore.brokerProfile?.fxLeverage, 500);
+    assert.equal(snapBefore.brokerProfile?.stopOutPct, 20);
+
+    // Open 1.00 lot EURUSD (100,000 units = $110,000 notional -> $220 margin @ 1:500, $0 commission)
+    const stdOrder = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "EURUSD=X",
+      side: "buy",
+      type: "market",
+      qty: 100_000,
+      relaxedRisk: true,
+    });
+    assert.equal(stdOrder.ok, true);
+    const stdOrders = await repo.listOrders(acc.id);
+    const stdRow = stdOrders.find((o) => o.id === stdOrder.orderId);
+    assert.ok(stdRow);
+    assert.equal(stdRow.fee, 0, "Onys Kapital Standard should charge $0 commission");
+
+    const snapStd = await getAccountSnapshot(repo, acc.id);
+    assert.ok(snapStd);
+    // Margin used on $110k notional @ 1:500 should be ~$220
+    assert.ok(snapStd.marginUsed > 210 && snapStd.marginUsed < 230, `expected ~$220 margin, got ${snapStd.marginUsed}`);
+
+    // Switch to Onys Kapital Raw ECN: $3.50/lot/side commission, 0% deposit bonus
+    await setActivePaperBroker(repo, "onys_kapital_raw", acc.id);
+    const rawOrder = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "EURUSD=X",
+      side: "sell",
+      type: "market",
+      qty: 100_000, // closes the 1.00 lot long
+      relaxedRisk: true,
+    });
+    assert.equal(rawOrder.ok, true);
+    const rawOrders = await repo.listOrders(acc.id);
+    const rawRow = rawOrders.find((o) => o.id === rawOrder.orderId);
+    assert.ok(rawRow);
+    assert.equal(rawRow.fee, 3.5, "Onys Kapital Raw ECN should charge $3.50 per side for 1.00 lot");
+
+    const snapRaw = await getAccountSnapshot(repo, acc.id);
+    assert.ok(snapRaw);
+    assert.equal(snapRaw.creditBonus, 0);
+  } finally {
+    setPaperProviders({ clock: marketClock });
+    db.close();
+  }
+});
+
+test("MT5 relaxed risk mode allows opening trades without SL/TP or tight limit blocks while still rejecting inverted SL", async () => {
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_relaxed");
+
+  // Configure strict risk limits (2% max risk, 10% max symbol exposure)
+  await repo.setRiskLimits({
+    maxRiskPerTradePct: 2,
+    maxDailyLossPct: 5,
+    maxDrawdownPct: 10,
+    maxOpenPositions: 2,
+    maxLeverage: 5,
+    maxSymbolExposurePct: 10,
+    blockDuringHighImpactNews: true,
+  });
+
+  setPaperProviders({
+    clock: CLOSED_CLOCK,
+    quote: async (symbol) => ({ symbol, market: "us", price: 100, currency: "USD", source: "mock" }),
+  });
+
+  try {
+    const acc = await repo.createAccount({ name: "MT5Free", baseCurrency: "USD", startingCash: 10_000 });
+
+    // Even when exceeding maxSymbolExposurePct (50% > 10%), without SL/TP, and with market closed:
+    // relaxedRisk: true allows the paper trade with non-blocking advisory warnings
+    const okRes = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "AAPL",
+      side: "buy",
+      type: "market",
+      qty: 50, // $5,000 notional = 50% > 10% maxSymbolExposurePct
+      relaxedRisk: true,
+    });
+    assert.equal(okRes.ok, true, `Expected relaxedRisk order to succeed, got: ${okRes.message}`);
+    assert.ok((okRes.warnings?.length ?? 0) >= 1, "Expected non-blocking advisory warnings");
+
+    // Still rejects invalid inverted SL geometry (BUY with SL above entry)
+    const badSl = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "MSFT",
+      side: "buy",
+      type: "market",
+      qty: 5,
+      stopLoss: 110, // above entry 100
+      relaxedRisk: true,
+    });
+    assert.equal(badSl.ok, false);
+    assert.match(badSl.message, /below/i);
+  } finally {
+    setPaperProviders({ clock: marketClock });
+    db.close();
+  }
+});
+
+test("Gemini runWithModelFailover retries and fails over on 503 high-demand and throws clean user-friendly error if all fail", async () => {
+  const attempts: string[] = [];
+  const res = await runWithModelFailover(
+    null,
+    async (model) => {
+      attempts.push(model);
+      if (model === "gemini-4-hydrogen") {
+        const err = new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary.","status":"UNAVAILABLE"}}');
+        (err as { status?: number }).status = 503;
+        throw err;
+      }
+      return `ok-from-${model}`;
+    },
+    { candidates: ["gemini-4-hydrogen", "gemini-3.5-flash-lite"], baseDelayMs: 5 },
+  );
+  assert.equal(res.model, "gemini-3.5-flash-lite");
+  assert.equal(res.result, "ok-from-gemini-3.5-flash-lite");
+  assert.ok(attempts.includes("gemini-4-hydrogen") && attempts.includes("gemini-3.5-flash-lite"));
+
+  // When every candidate fails with 503 across both passes, error must be clean (never raw JSON)
+  await assert.rejects(
+    async () => {
+      await runWithModelFailover(
+        null,
+        async () => {
+          const err = new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}');
+          (err as { status?: number }).status = 503;
+          throw err;
+        },
+        { candidates: ["gemini-4-hydrogen", "gemini-3.5-flash-lite"], baseDelayMs: 5 },
+      );
+    },
+    (err: Error) => {
+      assert.doesNotMatch(err.message, /\{"error":/);
+      assert.match(err.message, /busy|high demand|try again/i);
+      return true;
+    },
+  );
+});
+
+test("P0-1: order ticket safety — BTC default sizing, risk % validation, precision rounding, readiness gate, and cost breakdown", () => {
+  // Risk % validation accepts 0.1–10 including 1.0 and 5, rejects out-of-range
+  assert.equal(validateRiskPct("0.1").valid, true);
+  assert.equal(validateRiskPct("1.0").valid, true);
+  assert.equal(validateRiskPct("5").valid, true);
+  assert.equal(validateRiskPct("10").valid, true);
+  assert.equal(validateRiskPct("0").valid, false);
+  assert.equal(validateRiskPct("15").valid, false);
+  assert.equal(validateRiskPct("abc").valid, false);
+
+  // Float rounding eliminates raw float noise like 0.10000000149011612
+  assert.equal(fmtInputQty(0.10000000149011612, "BTC-USD"), "0.1");
+  assert.equal(fmtInputPrice(1.1000000000000001, "EURUSD=X"), "1.10000");
+
+  // BTC-USD default sizing must NEVER be 1 whole coin (~$48k+ on a $10k account); must respect risk & 25% exposure cap
+  const btcSized = computeDefaultOrderSize({
+    symbol: "BTC-USD",
+    price: 68_000,
+    equity: 10_000,
+    riskPct: 1,
+    maxSymbolExposurePct: 25,
+    defaultStopPct: 2,
+  });
+  assert.ok(btcSized.qty > 0 && btcSized.qty < 0.04, `expected BTC default qty < 0.04 (~25% cap), got ${btcSized.qty}`);
+  assert.ok(btcSized.qty * 68_000 <= 2_500.01, "default notional must stay within 25% exposure cap");
+
+  // Order readiness gate disables Buy/Sell while loading, missing account, stale quote, or missing SL/TP
+  const loadingGate = evaluateOrderReadiness({
+    accountsLoaded: false,
+    hasAccount: false,
+    symbol: "BTC-USD",
+    quote: null,
+    barsLoading: true,
+    orderType: "market",
+    qty: 0.02,
+    limitPrice: "",
+    stopPrice: "",
+    stopLoss: "66000",
+    takeProfit: "72000",
+    trailingStopPct: "",
+    riskPctInput: "1.0",
+    riskMode: "strict",
+    unprotectedConfirmed: false,
+    submitting: false,
+  });
+  assert.equal(loadingGate.ready, false);
+  assert.ok(Boolean(loadingGate.reason));
+
+  const validGate = evaluateOrderReadiness({
+    accountsLoaded: true,
+    hasAccount: true,
+    symbol: "BTC-USD",
+    quote: { symbol: "BTC-USD", price: 68_000, marketOpen: true, stale: false },
+    barsLoading: false,
+    orderType: "market",
+    qty: btcSized.qty,
+    limitPrice: "",
+    stopPrice: "",
+    stopLoss: "66000",
+    takeProfit: "72000",
+    trailingStopPct: "",
+    riskPctInput: "1.0",
+    riskMode: "strict",
+    unprotectedConfirmed: false,
+    submitting: false,
+  });
+  assert.equal(validGate.ready, true);
+
+  // Cost breakdown includes notional, risk $, % equity, margin, fee, and spread cost
+  const costs = computeOrderCostBreakdown({
+    symbol: "BTC-USD",
+    market: "crypto",
+    side: "buy",
+    qty: 0.03,
+    entryPrice: 68_000,
+    stopLoss: 66_000,
+    equity: 10_000,
+    broker: null,
+  });
+  assert.ok(Math.abs(costs.notionalUsd - 2040) < 0.01);
+  assert.ok((costs.riskUsd ?? 0) >= 60);
+  assert.ok((costs.riskPctOfEquity ?? 0) >= 0.6);
+  assert.ok(costs.marginUsd > 0);
+  assert.ok(costs.estFeeUsd > 0);
+  assert.ok(costs.spreadCostUsd > 0);
+});
+
+test("P0-3: closed-market equities/FX get Grade D Q0 + Dubai timestamp, 0R edge cannot be A/B, and ledger totals sum cleanly", async () => {
+  // 0R / rounded-to-0R expectancy cannot receive Grade A or B
+  const zeroEdge = deriveGradeAndQuality({ rawQualityScore: 84, edgeR: 0 });
+  assert.equal(zeroEdge.grade, "C");
+  const tinyZeroDisplayEdge = deriveGradeAndQuality({ rawQualityScore: 72, edgeR: 0.004 });
+  assert.equal(tinyZeroDisplayEdge.grade, "C");
+
+  // Closed-market override forces Grade D Q0
+  const closedOverride = deriveGradeAndQuality({ rawQualityScore: 88, edgeR: 0.4, marketClosed: true });
+  assert.equal(closedOverride.grade, "D");
+  assert.equal(closedOverride.qualityScore, 0);
+
+  // Weekend analyzeSymbol on MSFT produces Grade D Q0 and "Market closed — price as of ... GMT+4"
+  const bars = makeSyntheticBars(240, { startPrice: 430, trendPerBar: 0.1, amplitude: 1.2 });
+  const saturdayUtc = new Date(Date.UTC(2026, 11, 12, 16, 0, 0));
+  const closedEq = await analyzeSymbol("MSFT", {
+    timeframe: "1h",
+    now: saturdayUtc,
+    history: {
+      symbol: "MSFT",
+      market: "us",
+      bars,
+      currency: "USD",
+      source: "yahoo",
+      lagSec: 120,
+    },
+    quote: {
+      symbol: "MSFT",
+      market: "us",
+      price: bars[bars.length - 1].close,
+      currency: "USD",
+      source: "yahoo",
+      asOf: new Date(Date.UTC(2026, 11, 11, 21, 0, 0)).toISOString(),
+      lagSec: 120,
+    },
+    verify: { status: "verified", freshSources: 1, spreadPct: 0.02 },
+    pooled: new Map(),
+    includeSentiment: false,
+  });
+  assert.ok(closedEq !== null);
+  assert.equal(closedEq.grade, "D");
+  assert.equal(closedEq.qualityScore, 0);
+  assert.equal(closedEq.direction, "neutral");
+  assert.match(closedEq.dataQuality.staleReason ?? "", /Market closed — price as of .*GMT\+4/);
+
+  // Ledger totals: resolved + open === totalSignals, Net R / win rate / PF from resolved rows only
+  const nowTs = Date.now();
+  const stats = computeSignalStats(
+    [
+      {
+        id: "r1",
+        symbol: "EURUSD=X",
+        market: "forex",
+        direction: "buy",
+        timeframe: "1h",
+        setup: "trend_pullback",
+        grade: "A",
+        strength: 80,
+        status: "win",
+        rMultiple: 2.0,
+        netR: 1.9,
+        pnlPct: 1.5,
+        exitReason: "tp",
+        exitTs: nowTs,
+        createdAt: nowTs - 120_000,
+      },
+      {
+        id: "r2",
+        symbol: "USDCHF=X",
+        market: "forex",
+        direction: "sell",
+        timeframe: "1h",
+        setup: "trend_pullback",
+        grade: "B",
+        strength: 68,
+        status: "loss",
+        rMultiple: -1.0,
+        netR: -1.0,
+        pnlPct: -0.8,
+        exitReason: "sl",
+        exitTs: nowTs,
+        createdAt: nowTs - 60_000,
+      },
+      {
+        id: "r3",
+        symbol: "BTC-USDT",
+        market: "crypto",
+        direction: "buy",
+        timeframe: "1h",
+        setup: "breakout_retest",
+        grade: "B",
+        strength: 65,
+        status: "expired",
+        rMultiple: 0,
+        netR: 0,
+        pnlPct: 0,
+        exitReason: "timeout",
+        exitTs: nowTs,
+        createdAt: nowTs - 30_000,
+      },
+    ],
+    4,
+  );
+  assert.equal(stats.resolved, 3);
+  assert.equal(stats.open, 4);
+  assert.equal(stats.totalSignals, 7);
+  assert.equal(stats.resolved + stats.open, stats.totalSignals);
+  assert.equal(stats.winRate, 50);
+  assert.equal(stats.totalNetR, 0.9);
+  assert.equal(stats.profitFactor, 1.9);
+});
+
+test("P1-4 & P1-5: stripTrailingFlatBars, pending order expiry, manual close R-multiple/avgRSampleCount, memory edit, and friendly agent errors", async () => {
+  // Flat trailing zero-volume synthetic bars are stripped
+  const baseTs = Date.UTC(2026, 11, 11, 18, 0, 0);
+  const rawBars: CandleBar[] = [
+    { date: new Date(baseTs).toISOString(), ts: baseTs, open: 1.1, high: 1.105, low: 1.098, close: 1.102, volume: 500 },
+    { date: new Date(baseTs + 3_600_000).toISOString(), ts: baseTs + 3_600_000, open: 1.102, high: 1.102, low: 1.102, close: 1.102, volume: 0 },
+    { date: new Date(baseTs + 7_200_000).toISOString(), ts: baseTs + 7_200_000, open: 1.102, high: 1.102, low: 1.102, close: 1.102, volume: 0 },
+  ];
+  const cleaned = stripTrailingFlatBars(rawBars);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].ts, baseTs);
+
+  // Pending order expiry + manual close R-multiple from active SL + avgRSampleCount + memory edit
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_p14");
+  await repo.setRiskLimits({
+    maxRiskPerTradePct: 50,
+    maxDailyLossPct: 90,
+    maxDrawdownPct: 90,
+    maxOpenPositions: 10,
+    maxLeverage: 10,
+    maxSymbolExposurePct: 100,
+    blockDuringHighImpactNews: false,
+  });
+
+  let price = 100;
+  setPaperProviders({
+    clock: OPEN_CLOCK,
+    quote: async (symbol) => ({ symbol, market: "us", price, currency: "USD", source: "mock" }),
+  });
+
+  try {
+    const acc = await repo.createAccount({ name: "P14Acct", baseCurrency: "USD", startingCash: 25_000 });
+
+    // Place a pending limit order with an already-past expiresAt -> refreshLimitOrders marks it expired
+    const expLim = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "AAPL",
+      side: "buy",
+      type: "limit",
+      qty: 10,
+      limitPrice: 80,
+      stopLoss: 75,
+      takeProfit: 95,
+      timeInForce: "DAY",
+      expiresAt: Date.now() - 60_000,
+    });
+    assert.equal(expLim.ok, true);
+    await refreshLimitOrders(repo, acc.id);
+    const ordersAfterExp = await repo.listOrders(acc.id);
+    const expiredRow = ordersAfterExp.find((o) => o.id === expLim.orderId);
+    assert.equal(expiredRow?.status, "expired");
+    assert.equal(expiredRow?.timeInForce, "DAY");
+
+    // Open position with SL=95, manually close at 110 -> Journal records non-null rMultiple (~+3R) & avgRSampleCount === 1
+    const open = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "AAPL",
+      side: "buy",
+      type: "market",
+      qty: 20,
+      stopLoss: 95,
+      takeProfit: 120,
+    });
+    assert.equal(open.ok, true);
+    price = 110;
+    const manualClose = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "AAPL",
+      side: "sell",
+      type: "market",
+      qty: 20,
+    });
+    assert.equal(manualClose.ok, true);
+
+    const journal = await repo.listJournal(10);
+    assert.equal(journal.length, 1);
+    assert.ok(journal[0].rMultiple != null && journal[0].rMultiple > 1.8 && journal[0].rMultiple <= 2.1, `expected ~+2R, got ${journal[0].rMultiple}`);
+    const analytics = computeJournalAnalytics(journal);
+    assert.equal(analytics.avgRSampleCount, 1);
+    assert.ok(analytics.avgR != null && analytics.avgR > 1.8);
+
+    // P1-5: User-editable agent memory
+    const mem = await repo.insertMemory({ kind: "note", content: "Old preference", entities: [] });
+    const edited = await repo.updateMemory(mem.id, { kind: "preference", content: "Risk 1.5% max per trade" });
+    assert.equal(edited?.kind, "preference");
+    assert.equal(edited?.content, "Risk 1.5% max per trade");
+  } finally {
+    setPaperProviders({ clock: marketClock });
+    db.close();
+  }
+
+  // P1-5: Raw 503 JSON error is sanitized to user-friendly guidance
+  const friendly = formatFriendlyAgentError(
+    new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'),
+  );
+  assert.doesNotMatch(friendly, /\{"error":/);
+  assert.match(friendly, /busy|retry|high demand|try again/i);
+
+  // Universe "all" includes USDCHF=X
+  assert.ok(resolveUniverseSymbols("all").includes("USDCHF=X"));
+});
+
+
+
 
 

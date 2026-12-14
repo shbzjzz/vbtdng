@@ -62,6 +62,13 @@ function isSignalStale(s: SignalCandidate): boolean {
   );
 }
 
+function isMarketClosed(s: SignalCandidate): boolean {
+  return Boolean(
+    s.dataQuality?.marketOpen === false ||
+      /market closed/i.test(String(s.dataQuality?.staleReason ?? s.blockedBy ?? s.dataQuality?.blockedBy ?? '')),
+  );
+}
+
 function isWatchlistOnly(s: SignalCandidate): boolean {
   return (
     s.grade === 'C' ||
@@ -69,7 +76,9 @@ function isWatchlistOnly(s: SignalCandidate): boolean {
     Boolean(s.watchOnly) ||
     Boolean(s.blockedBy || s.dataQuality?.blockedBy) ||
     isSignalStale(s) ||
-    (s.edgeR != null && s.edgeR <= 0)
+    isMarketClosed(s) ||
+    (s.status != null && s.status !== 'open') ||
+    (s.edgeR != null && Math.round(s.edgeR * 100) / 100 <= 0)
   );
 }
 
@@ -129,6 +138,7 @@ export function SignalsView({
 
   // Tasks state
   const [tasks, setTasks] = useState<ScanTask[]>([]);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
   const [taskName, setTaskName] = useState('FX Hourly Watch');
   const [taskSymbols, setTaskSymbols] = useState('EURUSD=X, GBPUSD=X, USDJPY=X');
   const [taskTf, setTaskTf] = useState('1h');
@@ -151,7 +161,7 @@ export function SignalsView({
 
   const loadLedger = async (status = ledgerStatusFilter) => {
     try {
-      const res = await api.listSignals(120, status);
+      const res = await api.listSignals(300, status);
       const seen = new Set<string>();
       const unique = (res.signals || []).filter((s) => {
         const key = s.id || `${s.symbol}|${s.timeframe}|${s.direction}|${s.createdAt}`;
@@ -174,6 +184,8 @@ export function SignalsView({
       setTasks(res.tasks || []);
     } catch {
       // ignore
+    } finally {
+      setTasksLoaded(true);
     }
   };
 
@@ -245,7 +257,17 @@ export function SignalsView({
     setDeepLoading(true);
     setDeepError('');
     try {
-      const res = await api.deepAnalysis(target);
+      let res;
+      try {
+        res = await api.deepAnalysis(target);
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : '';
+        if (/abort|timed out|network|502|503|504/i.test(msg)) {
+          res = await api.deepAnalysis(target);
+        } else {
+          throw firstErr;
+        }
+      }
       setDeepQuote(res.quote || null);
       setDeepAsOf(res.asOf || null);
       setDeepAnalyses(res.analyses || []);
@@ -255,7 +277,7 @@ export function SignalsView({
         setDeepError(`No market bars returned for ${target}`);
       }
     } catch (err) {
-      setDeepError(err instanceof Error ? err.message : 'Deep analysis failed');
+      setDeepError(err instanceof Error ? err.message : 'Deep analysis failed — please retry');
       setDeepQuote(null);
       setDeepAnalyses([]);
     } finally {
@@ -281,6 +303,7 @@ export function SignalsView({
   const filteredByGrade = useMemo(() => {
     const match = (s: SignalCandidate) =>
       (dirFilter === 'ALL' || s.direction === dirFilter) &&
+      (universe === 'all' || s.market === universe) &&
       (marketFilter === 'ALL' || s.market === marketFilter) &&
       (minQuality <= 0 || (s.qualityScore ?? s.strength ?? 0) >= minQuality);
     return {
@@ -289,7 +312,7 @@ export function SignalsView({
       C: (byGrade.C || []).filter(match),
       D: (byGrade.D || []).filter(match),
     };
-  }, [byGrade, dirFilter, marketFilter, minQuality]);
+  }, [byGrade, dirFilter, universe, marketFilter, minQuality]);
 
   const counts = useMemo(
     () => ({
@@ -361,8 +384,13 @@ export function SignalsView({
           {[
             { id: 'scanner', label: 'A–D Scanner' },
             { id: 'deep', label: 'Deep MTF' },
-            { id: 'ledger', label: ledgerLoaded ? `Ledger (${savedSignals.length})` : 'Ledger' },
-            { id: 'tasks', label: `Alerts (${tasks.length})` },
+            {
+              id: 'ledger',
+              label: ledgerLoaded
+                ? `Ledger (${stats?.totalSignals ?? ((stats?.n ?? stats?.resolved ?? 0) + (stats?.open ?? 0))})`
+                : 'Ledger',
+            },
+            { id: 'tasks', label: tasksLoaded ? `Alerts (${tasks.length})` : 'Alerts' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -677,16 +705,15 @@ export function SignalsView({
                                       Q{sig.qualityScore}
                                     </span>
                                   )}
-                                  {stale && (
+                                  {marketClosed ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-300">
+                                      Market Closed
+                                    </span>
+                                  ) : stale ? (
                                     <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-semibold text-rose-300">
                                       Stale — Do Not Trade
                                     </span>
-                                  )}
-                                  {marketClosed && !stale && (
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] text-amber-300">
-                                      Closed
-                                    </span>
-                                  )}
+                                  ) : null}
                                 </div>
                                 <span
                                   className={`text-xs font-semibold shrink-0 ${
@@ -787,7 +814,11 @@ export function SignalsView({
                                       : 'bg-[#0A0D12] border-white/10 text-slate-400'
                                   }`}
                                 >
-                                  {stale ? 'Stale — Do Not Trade' : 'Watchlist Only'}
+                                  {marketClosed
+                                    ? 'Market Closed — Watchlist'
+                                    : stale
+                                      ? 'Stale — Do Not Trade'
+                                      : 'Watchlist Only'}
                                 </span>
                               ) : (
                                 <button
@@ -989,6 +1020,11 @@ export function SignalsView({
                 Cross-Source Price Verification · {deepVerify.status} ({deepVerify.freshSources} fresh sources
                 {deepVerify.spreadPct != null ? `, ${deepVerify.spreadPct.toFixed(3)}% spread` : ''})
               </div>
+              {(deepVerify as any).disagreementDetail && (
+                <div className="text-xs text-rose-300">
+                  Source disagreement: {(deepVerify as any).disagreementDetail}
+                </div>
+              )}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 {(deepVerify.sources ?? []).map((src) => (
                   <div key={src.source} className="rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2">
@@ -1115,10 +1151,30 @@ export function SignalsView({
                 </button>
               )}
             </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 px-1">
+              <span>
+                {!ledgerLoaded
+                  ? 'Loading signal ledger...'
+                  : `Showing ${savedSignals.length} of ${
+                      stats?.totalSignals ?? ((stats?.n ?? stats?.resolved ?? 0) + (stats?.open ?? 0))
+                    } signals (${stats?.n ?? stats?.resolved ?? 0} resolved · ${stats?.open ?? 0} open)`}
+              </span>
+              {stats?.totalNetR != null && (
+                <span className="font-mono-num">
+                  Cumulative Net R:{' '}
+                  <strong className={stats.totalNetR >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                    {stats.totalNetR >= 0 ? '+' : ''}
+                    {stats.totalNetR.toFixed(2)}R
+                  </strong>
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
-            {savedSignals.length === 0 ? (
+            {!ledgerLoaded ? (
+              <div className="p-8 text-center text-xs text-slate-400">Loading signal ledger...</div>
+            ) : savedSignals.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 Saved Grade A, B, and C signals appear here with live forward outcome tracking.
               </div>
@@ -1165,9 +1221,13 @@ export function SignalsView({
                             : 'open'}
                         </td>
                         <td className="py-2.5 px-4 text-right">
-                          {isWatchlistOnly(s) ? (
+                          {s.status !== 'open' ? (
+                            <span className="text-[11px] text-slate-500 capitalize">
+                              Resolved ({s.status})
+                            </span>
+                          ) : isWatchlistOnly(s) ? (
                             <span className="text-[11px] text-slate-500">
-                              {isSignalStale(s) ? 'Stale' : 'Watchlist'}
+                              {isMarketClosed(s) ? 'Closed' : isSignalStale(s) ? 'Stale' : 'Watchlist'}
                             </span>
                           ) : (
                             <button

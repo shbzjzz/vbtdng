@@ -76,7 +76,26 @@ export function defaultNotificationPreferences(
   };
 }
 
+const TIF_EXP_RE = /\[TIF:(GTC|DAY|GTD)(?:\|EXP:(\d+))?\]/i;
+
+function parseOrderTif(note: string | null): {
+  timeInForce: "GTC" | "DAY" | "GTD";
+  expiresAt: number | null;
+} {
+  if (!note) return { timeInForce: "GTC", expiresAt: null };
+  const m = TIF_EXP_RE.exec(note);
+  if (!m) return { timeInForce: "GTC", expiresAt: null };
+  const tif = (m[1]?.toUpperCase() || "GTC") as "GTC" | "DAY" | "GTD";
+  const exp = m[2] ? Number(m[2]) : null;
+  return {
+    timeInForce: tif,
+    expiresAt: exp != null && Number.isFinite(exp) ? exp : null,
+  };
+}
+
 function orderFromRow(r: Record<string, unknown>) {
+  const note = str(r.note);
+  const { timeInForce, expiresAt } = parseOrderTif(note);
   return {
     id: String(r.id),
     accountId: String(r.account_id),
@@ -101,7 +120,9 @@ function orderFromRow(r: Record<string, unknown>) {
     attachedStopLoss: num(r.attached_stop_loss),
     attachedTakeProfit: num(r.attached_take_profit),
     attachedTrailingStopPct: num(r.attached_trailing_stop_pct),
-    note: str(r.note),
+    timeInForce,
+    expiresAt,
+    note,
     source: String(r.source ?? "manual"),
     createdAt: num0(r.created_at),
     filledAt: num(r.filled_at),
@@ -271,6 +292,7 @@ function signalFromRow(r: Record<string, unknown>) {
   const setup = str(r.setup);
   const blocked = Boolean(dq?.blockedBy);
   const stale = Boolean(dq?.stale);
+  const marketClosed = dq?.marketOpen === false;
   const normalized = deriveGradeAndQuality({
     rawQualityScore: rawQuality,
     edgeR,
@@ -278,6 +300,7 @@ function signalFromRow(r: Record<string, unknown>) {
     watchOnly: setup === "directional_bias",
     blocked,
     stale,
+    marketClosed,
   });
   return {
     id: String(r.id),
@@ -772,6 +795,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       if (userId && !(await this.getAccount(input.accountId))) {
         throw new Error("Account not found");
       }
+      const { timeInForce, expiresAt } = parseOrderTif(input.note ?? null);
       const row = {
         id: uid(),
         ...input,
@@ -790,6 +814,8 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         attachedStopLoss: input.attachedStopLoss ?? null,
         attachedTakeProfit: input.attachedTakeProfit ?? null,
         attachedTrailingStopPct: input.attachedTrailingStopPct ?? null,
+        timeInForce,
+        expiresAt,
         createdAt: now(),
         filledAt: null,
       };
@@ -936,6 +962,20 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
             id,
           );
       return await changed(r, id, "canceled");
+    },
+
+    async expireOrder(id: string) {
+      const r = userId
+        ? await run(
+            "UPDATE paper_orders SET status = 'expired', exit_reason = 'expired' WHERE id = ? AND status = 'pending' AND account_id IN (SELECT id FROM paper_accounts WHERE user_id = ?)",
+            id,
+            userId,
+          )
+        : await run(
+            "UPDATE paper_orders SET status = 'expired', exit_reason = 'expired' WHERE id = ? AND status = 'pending'",
+            id,
+          );
+      return await changed(r, id, "expired");
     },
 
     async updateCash(accountId: string, delta: number) {
@@ -1434,7 +1474,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         where.push("s.symbol = ?");
         args.push(symbol);
       }
-      const fetchLimit = Math.min(Math.max(limit * 2, 100), 1000);
+      const fetchLimit = Math.min(Math.max(limit * 4, 250), 2000);
       args.push(fetchLimit);
       const raw = (
         await all<Record<string, unknown>>(
@@ -1571,7 +1611,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
             "SELECT * FROM signals WHERE status IN ('win','loss','expired') ORDER BY exit_ts DESC NULLS LAST, created_at DESC LIMIT ?",
             Math.min(Math.max(limit, 1), 5000),
           );
-      return rows.map((r) => {
+      const mapped = rows.map((r) => {
         const s = signalFromRow(r);
         return {
           id: s.id,
@@ -1591,6 +1631,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           strength: s.strength,
         };
       });
+      return dedupeSignalRows(mapped);
     },
 
     // --- Scan Tasks ---
@@ -2340,6 +2381,45 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       } else {
         await run("UPDATE agent_memory SET pinned = ? WHERE id = ?", pinned ? 1 : 0, id);
       }
+    },
+
+    async updateMemory(
+      id: string,
+      patch: { content?: string; kind?: string; pinned?: boolean },
+    ) {
+      const sets: string[] = [];
+      const vals: unknown[] = [];
+      if (typeof patch.content === "string" && patch.content.trim()) {
+        sets.push("content = ?");
+        vals.push(patch.content.trim().slice(0, 400));
+      }
+      if (typeof patch.kind === "string" && patch.kind.trim()) {
+        sets.push("kind = ?");
+        vals.push(patch.kind.trim().slice(0, 40));
+      }
+      if (typeof patch.pinned === "boolean") {
+        sets.push("pinned = ?");
+        vals.push(patch.pinned ? 1 : 0);
+      }
+      if (!sets.length) return null;
+      vals.push(id);
+      if (userId) {
+        vals.push(userId);
+        await run(
+          `UPDATE agent_memory SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`,
+          ...vals,
+        );
+      } else {
+        await run(`UPDATE agent_memory SET ${sets.join(", ")} WHERE id = ?`, ...vals);
+      }
+      const r = userId
+        ? await first<Record<string, unknown>>(
+            "SELECT * FROM agent_memory WHERE id = ? AND user_id = ?",
+            id,
+            userId,
+          )
+        : await first<Record<string, unknown>>("SELECT * FROM agent_memory WHERE id = ?", id);
+      return r ? memoryFromRow(r) : null;
     },
 
     async deleteMemory(id: string) {
