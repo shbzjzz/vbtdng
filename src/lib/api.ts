@@ -2,48 +2,141 @@ import type {
   AgentMemory,
   AttachmentAnalysis,
   AuthState,
+  AuthUser,
   BacktestRun,
   BrokerConnection,
   BrokerDefinition,
   CandleBar,
   ChatMessage,
   ChatSession,
+  GlobalKillSwitchState,
   Grade,
+  JournalAnalytics,
+  JournalEntry,
+  KillSwitchAuditEntry,
   MacroOverview,
   NotificationItem,
+  NotificationPreferences,
   PaperAccount,
   PaperOrder,
+  PasswordResetAuditEntry,
+  PositionSizingResult,
+  ProtectiveOrder,
   QuoteData,
+  RegistrationInvite,
+  RiskDashboardSummary,
+  RiskLimits,
   ScanTask,
   SentimentData,
+  SessionInfo,
   SignalCandidate,
-  SignalCardData,
   SignalStats,
   ToolTraceItem,
+  VaultStatus,
   VerifyResult,
+  WorkspaceUserSummary,
 } from './types';
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: 'include',
-    ...init,
-    headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await res.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
+let inMemorySessionToken: string | null = null;
+const unauthorizedListeners = new Set<() => void>();
+
+export function clearInMemorySessionToken(): void {
+  inMemorySessionToken = null;
+}
+
+export function subscribeUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function notifyUnauthorized(): void {
+  inMemorySessionToken = null;
+  for (const fn of unauthorizedListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore listener errors
+    }
   }
-  if (!res.ok) {
-    const errObj = data as { error?: string; message?: string } | null;
-    throw new Error(errObj?.error || errObj?.message || `Request failed (${res.status})`);
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? 2 : 1;
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = !init?.signal ? new AbortController() : null;
+    const timeoutMs = init?.timeoutMs ?? 30_000;
+    let timedOut = false;
+    const timer =
+      controller != null
+        ? window.setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s — please retry`));
+          }, timeoutMs)
+        : null;
+
+    try {
+      const res = await fetch(path, {
+        credentials: 'include',
+        ...init,
+        signal: init?.signal ?? controller?.signal,
+        headers: {
+          'X-Vibe-CSRF': '1',
+          ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+          ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+          ...(init?.headers ?? {}),
+        },
+      });
+      const text = await res.text();
+      let data: unknown = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        const errObj = data as { error?: string; message?: string } | null;
+        const msg = errObj?.error || errObj?.message || `Request failed (${res.status})`;
+        if (
+          res.status === 401 &&
+          msg === 'Authentication required' &&
+          !path.startsWith('/api/auth/login') &&
+          !path.startsWith('/api/auth/me')
+        ) {
+          notifyUnauthorized();
+        }
+        if (attempt + 1 < maxAttempts && res.status >= 502 && res.status <= 504) {
+          lastError = new Error(msg);
+          await new Promise((r) => window.setTimeout(r, 350));
+          continue;
+        }
+        throw new Error(msg);
+      }
+      return data as T;
+    } catch (err) {
+      const aborted = (err as { name?: string })?.name === 'AbortError' || timedOut;
+      lastError = timedOut
+        ? new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s — please retry`)
+        : err instanceof Error
+          ? err
+          : new Error('Network error');
+      if (attempt + 1 < maxAttempts && !aborted) {
+        await new Promise((r) => window.setTimeout(r, 350));
+        continue;
+      }
+      throw lastError;
+    } finally {
+      if (timer != null) window.clearTimeout(timer);
+    }
   }
-  return data as T;
+  throw lastError ?? new Error('Request failed');
 }
 
 export function isFxSymbol(symbol: string): boolean {
@@ -75,93 +168,301 @@ export function fmtMoney(val: number | null | undefined): string {
 
 export function fmtPct(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val)) return '—';
-  return `${val >= 0 ? '+' : ''}${val.toFixed(2)}%`;
+  const normalized = Math.abs(val) < 0.005 ? 0 : val;
+  return `${normalized >= 0 ? '+' : ''}${normalized.toFixed(2)}%`;
 }
 
-export function fmtRelativeTime(iso?: string | null): string {
-  if (!iso) return '';
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms)) return '';
+export function fmtDrawdownPct(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return '—';
+  const abs = Math.abs(val);
+  if (abs < 0.005) return '0.00%';
+  return `-${abs.toFixed(2)}%`;
+}
+
+export function fmtQty(val: number | null | undefined, symbol = ''): string {
+  if (val == null || !Number.isFinite(val)) return '—';
+  if (Math.abs(val) < 1e-10) return '0';
+  const sign = val < 0 ? '-' : '';
+  const abs = Math.abs(val);
+  const maxFrac = isFxSymbol(symbol)
+    ? 2
+    : abs >= 100
+      ? 3
+      : abs >= 1
+        ? 4
+        : 6;
+  const rounded = Number(abs.toFixed(maxFrac));
+  return sign + rounded.toLocaleString('en-US', { maximumFractionDigits: maxFrac });
+}
+
+export function fmtTimestamp(ts?: string | number | null): string {
+  if (ts == null) return '—';
+  const epoch = typeof ts === 'number' ? ts : Date.parse(String(ts));
+  if (!Number.isFinite(epoch)) return '—';
+  return new Date(epoch).toLocaleString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    timeZoneName: 'short',
+  });
+}
+
+export function csvCell(value: unknown): string {
+  if (value == null) return '';
+  let str = String(value);
+  const trimmed = str.trimStart();
+  const isFormulaStart =
+    trimmed.startsWith('=') ||
+    trimmed.startsWith('+') ||
+    trimmed.startsWith('@') ||
+    trimmed.startsWith('\t') ||
+    trimmed.startsWith('\r') ||
+    (trimmed.startsWith('-') && !/^-\d+(\.\d+)?$/.test(trimmed));
+  if (isFormulaStart) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function exportCsv(filename: string, headers: string[], rows: Array<Array<unknown>>): void {
+  const lines = [
+    headers.map(csvCell).join(','),
+    ...rows.map((r) => r.map(csvCell).join(',')),
+  ];
+  const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function fmtRelativeTime(ts?: string | number | null): string {
+  if (ts == null) return '';
+  const epoch = typeof ts === 'number' ? ts : Date.parse(String(ts));
+  if (!Number.isFinite(epoch)) return '';
+  const ms = Date.now() - epoch;
   const min = Math.floor(ms / 60_000);
   if (min < 1) return 'just now';
   if (min < 60) return `${min}m ago`;
   const hr = Math.floor(min / 60);
   if (hr < 24) return `${hr}h ago`;
-  return new Date(iso).toLocaleDateString();
+  return new Date(epoch).toLocaleDateString();
 }
 
 export const api = {
+  // --- Auth, Sessions, MFA & Invites ---
   authMe: () => request<AuthState>('/api/auth/me'),
-  authLogin: (payload: { username: string; password: string; register?: boolean }) =>
-    request<AuthState & { ok: boolean }>('/api/auth/login', {
+  authLogin: async (payload: {
+    mode: 'login' | 'register';
+    username: string;
+    password: string;
+    inviteCode?: string;
+    totpCode?: string;
+    recoveryCode?: string;
+  }) => {
+    const res = await request<{
+      ok: boolean;
+      mfaRequired?: boolean;
+      message?: string;
+      user?: AuthUser;
+      sessionToken?: string;
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res.ok && res.sessionToken) {
+      inMemorySessionToken = res.sessionToken;
+    }
+    return res;
+  },
+  authLogout: async () => {
+    try {
+      return await request<{ ok: boolean }>('/api/auth/me', { method: 'DELETE' });
+    } finally {
+      inMemorySessionToken = null;
+    }
+  },
+  changePassword: (payload: {
+    currentPassword: string;
+    newPassword: string;
+    revokeOtherSessions?: boolean;
+  }) =>
+    request<{ ok: boolean; revokedOtherSessions: number }>('/api/auth/password', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  authLogout: () => request<{ ok: boolean }>('/api/auth/me', { method: 'DELETE' }),
+  listAuthSessions: () => request<{ sessions: SessionInfo[] }>('/api/auth/sessions'),
+  revokeSession: (prefix: string) =>
+    request<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(prefix)}`, {
+      method: 'DELETE',
+    }),
+  logoutAllDevices: async (includeCurrent = false) => {
+    const res = await request<{ ok: boolean; revoked: number; loggedOutCurrent: boolean }>(
+      '/api/auth/logout-all',
+      {
+        method: 'POST',
+        body: JSON.stringify({ includeCurrent }),
+      },
+    );
+    if (includeCurrent && res.ok) {
+      inMemorySessionToken = null;
+    }
+    return res;
+  },
+  mfaSetup: () =>
+    request<{ secret: string; otpauthUri: string; recoveryCodes: string[] }>(
+      '/api/auth/mfa/setup',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  mfaVerify: (code: string) =>
+    request<{ ok: boolean; mfaEnabled: boolean }>('/api/auth/mfa/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  mfaDisable: (password: string) =>
+    request<{ ok: boolean; mfaEnabled: boolean }>('/api/auth/mfa/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  listInvites: () => request<{ invites: RegistrationInvite[] }>('/api/auth/invites'),
+  createInvite: (expiresInHours = 48) =>
+    request<{ invite: RegistrationInvite; code: string }>('/api/auth/invites', {
+      method: 'POST',
+      body: JSON.stringify({ expiresInHours }),
+    }),
+  deleteInvite: (id: string) =>
+    request<{ ok: boolean }>(`/api/auth/invites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listWorkspaceUsers: () =>
+    request<{ users: WorkspaceUserSummary[]; resetAudit: PasswordResetAuditEntry[] }>(
+      '/api/auth/users',
+    ),
+  adminResetUserPassword: (
+    userId: string,
+    payload: { newPassword: string; reason?: string },
+  ) =>
+    request<{ ok: boolean; audit: PasswordResetAuditEntry }>(
+      `/api/auth/users/${encodeURIComponent(userId)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
-  // Market & Macro
-  quote: (symbol: string, fresh = true) =>
-    request<QuoteData>(
+  // --- Market & Macro ---
+  quoteBundle: (symbol: string, fresh = true, signal?: AbortSignal) =>
+    request<{ quote: QuoteData; verification: VerifyResult | null }>(
       `/api/market/quote?symbol=${encodeURIComponent(symbol)}&fresh=${fresh ? '1' : '0'}`,
+      { signal },
     ),
-  quotesBatch: (symbols: string[]) =>
-    request<{ quotes: QuoteData[] }>(
-      `/api/market/quotes?symbols=${encodeURIComponent(symbols.join(','))}`,
-    ),
-  history: (symbol: string, interval: string, bars = 180) =>
+  history: (symbol: string, interval: string, bars = 180, signal?: AbortSignal) =>
     request<{ symbol: string; bars: CandleBar[]; source?: string }>(
       `/api/market/history?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&bars=${bars}`,
+      { signal },
     ),
-  verifyPrice: (symbol: string) =>
-    request<VerifyResult>(`/api/market/verify?symbol=${encodeURIComponent(symbol)}`),
   searchSymbol: (q: string) =>
     request<{ results: Array<{ symbol: string; name?: string; market?: string }> }>(
       `/api/market/search?q=${encodeURIComponent(q)}`,
     ),
-  macroOverview: () => request<MacroOverview>('/api/market/macro'),
+  macroOverview: (opts?: { currency?: string; impact?: string; hours?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.currency) params.set('currency', opts.currency);
+    if (opts?.impact) params.set('impact', opts.impact);
+    if (opts?.hours != null) params.set('hours', String(opts.hours));
+    const qs = params.toString();
+    return request<MacroOverview>(`/api/market/macro${qs ? `?${qs}` : ''}`);
+  },
+  sentiment: (symbol: string, signal?: AbortSignal) =>
+    request<SentimentData>(`/api/sentiment?symbol=${encodeURIComponent(symbol)}`, { signal }),
 
-  // Signals & Deep Analysis
+  // --- Signals & Scheduled Tasks ---
   scanSignals: (payload: {
     universe?: string;
     timeframe?: string;
     symbols?: string[];
-    symbol?: string;
     includeSentiment?: boolean;
+    save?: boolean;
+    minQuality?: number;
+    grade?: Grade;
   }) =>
     request<{
-      best: SignalCandidate[];
-      all: SignalCandidate[];
+      scannedAt?: string;
+      scannedSymbols: number;
+      timeframes: string[];
+      totalAnalyzed: number;
+      totalBeforeFilter?: number;
       byGrade: Record<Grade, SignalCandidate[]>;
-      saved: number;
+      candidates: SignalCandidate[];
+      saved: SignalCandidate[];
       error?: string;
     }>('/api/signals/scan', {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: 65_000,
     }),
-  deepAnalysis: (symbol: string) => {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return request<{
-      symbol: string;
-      analyses: SignalCandidate[];
-      byGrade: Record<Grade, SignalCandidate[]>;
-      cards: SignalCardData[];
-      sentiment: SentimentData | null;
-      verify: VerifyResult | null;
-    }>(`/api/signals/deep?symbol=${encodeURIComponent(symbol)}&tz=${encodeURIComponent(tz)}`);
-  },
-  sentiment: (symbol: string) =>
-    request<{ sentiment: SentimentData }>(
-      `/api/signals/sentiment?symbol=${encodeURIComponent(symbol)}`,
-    ),
-  listSignals: (limit = 80) =>
-    request<{ signals: SignalCandidate[]; stats: SignalStats }>(`/api/signals/list?limit=${limit}`),
-  evaluateSignals: () =>
-    request<{ resolved: number; wins: number; losses: number }>('/api/signals/evaluate', {
+  latestScan: () =>
+    request<{
+      snapshot: {
+        scannedAt: string;
+        universe: string;
+        timeframe: string;
+        scannedSymbols: number;
+        totalAnalyzed: number;
+        byGrade: Record<Grade, SignalCandidate[]>;
+        candidates: SignalCandidate[];
+      } | null;
+    }>('/api/signals/latest'),
+  analyzeSymbol: (symbol: string, timeframe: string, includeSentiment = true) =>
+    request<{ candidate: SignalCandidate; saved: SignalCandidate | null }>('/api/signals/analyze', {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify({ symbol, timeframe, includeSentiment, save: false }),
+      timeoutMs: 45_000,
     }),
+  deepAnalysis: async (symbol: string) => {
+    const res = await request<{
+      symbol: string;
+      quote: QuoteData | null;
+      verify: VerifyResult | null;
+      sentiment: SentimentData | null;
+      candidates: SignalCandidate[];
+      asOf: string;
+    }>('/api/signals/deep', {
+      method: 'POST',
+      body: JSON.stringify({ symbol, includeSentiment: true }),
+      timeoutMs: 45_000,
+    });
+    return {
+      symbol: res.symbol,
+      quote: res.quote,
+      analyses: res.candidates,
+      sentiment: res.sentiment,
+      verify: res.verify,
+      asOf: res.asOf,
+    };
+  },
+  listSignals: (limit = 80, status?: string) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (status && status !== 'all') params.set('status', status);
+    return request<{ signals: SignalCandidate[]; stats: SignalStats }>(`/api/signals?${params.toString()}`);
+  },
+  evaluateSignals: () =>
+    request<{ evaluation: { checked: number; resolved: number }; stats: SignalStats }>(
+      '/api/signals/evaluate',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
   clearSignals: () => request<{ ok: boolean }>('/api/signals', { method: 'DELETE' }),
-  listTasks: () => request<{ tasks: ScanTask[] }>('/api/signals/tasks'),
+  listTasks: () => request<{ tasks: ScanTask[] }>('/api/tasks'),
   createTask: (payload: {
     name: string;
     symbols: string[];
@@ -169,87 +470,255 @@ export const api = {
     intervalMin: number;
     minStrength: number;
   }) =>
-    request<ScanTask>('/api/signals/tasks', {
+    request<{ task: ScanTask }>('/api/tasks', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  patchTask: (payload: { id: string; action?: 'run' | 'toggle' }) =>
-    request<{ task?: ScanTask; signals?: number }>('/api/signals/tasks', {
+  updateTask: (id: string, patch: { active?: boolean; name?: string }) =>
+    request<{ task: ScanTask }>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  runTaskNow: (id: string) =>
+    request<{ saved?: number; found?: number; error?: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/run`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  deleteTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // --- Risk Management & Sizing ---
+  getRiskLimits: () => request<{ limits: RiskLimits }>('/api/risk/limits'),
+  setRiskLimits: (patch: Partial<RiskLimits>) =>
+    request<{ ok: boolean; limits: RiskLimits }>('/api/risk/limits', {
       method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  riskDashboard: () =>
+    request<{ dashboard: RiskDashboardSummary; accounts: PaperAccount[] }>('/api/risk/dashboard'),
+  riskSize: (payload: {
+    symbol: string;
+    side?: 'buy' | 'sell';
+    entry: number;
+    stopLoss: number;
+    takeProfit?: number | null;
+    riskPct?: number;
+    accountId?: string;
+  }) =>
+    request<PositionSizingResult>('/api/risk/size', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteTask: (id: string) =>
-    request<{ ok: boolean }>(`/api/signals/tasks?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
 
-  // Notifications
-  listNotifications: () =>
-    request<{ notifications: NotificationItem[]; unread: number }>('/api/notifications?limit=60'),
-  markNotificationsRead: () =>
-    request<{ ok: boolean }>('/api/notifications', { method: 'PUT' }),
-  deleteNotification: (id?: string) =>
-    request<{ ok: boolean }>(
-      id ? `/api/notifications?id=${encodeURIComponent(id)}` : '/api/notifications',
-      { method: 'DELETE' },
-    ),
-
-  // Paper Accounts & Orders
+  // --- Paper Accounts, Orders & Protective Orders ---
+  portfolioOverview: () =>
+    request<{
+      accounts: PaperAccount[];
+      risk: RiskDashboardSummary;
+      killSwitch: GlobalKillSwitchState;
+      personalPause: { paused: boolean; pausedAt: string | null };
+      recentJournal: JournalEntry[];
+    }>('/api/portfolio'),
   listPaperAccounts: () => request<{ accounts: PaperAccount[] }>('/api/paper/accounts'),
   createPaperAccount: (name: string, startingCash: number) =>
-    request<{ account: PaperAccount; message: string }>('/api/paper/accounts', {
+    request<{ account: PaperAccount }>('/api/paper/accounts', {
       method: 'POST',
       body: JSON.stringify({ name, startingCash }),
     }),
-  getPaperAccount: (id: string) =>
-    request<{ account: PaperAccount; orders: PaperOrder[] }>(
-      `/api/paper/accounts/${encodeURIComponent(id)}`,
-    ),
+  getPaperAccount: async (id: string) => {
+    const [snap, ord] = await Promise.all([
+      request<{ account: PaperAccount }>(`/api/paper/accounts/${encodeURIComponent(id)}/snapshot`),
+      request<{ orders: PaperOrder[] }>(`/api/paper/accounts/${encodeURIComponent(id)}/orders`),
+    ]);
+    return { account: snap.account, orders: ord.orders };
+  },
   paperNavHistory: (accountId: string) =>
-    request<{ series: Array<{ date: string; nav: number }> }>(
-      `/api/paper/nav?accountId=${encodeURIComponent(accountId)}&days=120`,
+    request<{ history: Array<{ date: string; nav: number }> }>(
+      `/api/paper/accounts/${encodeURIComponent(accountId)}/nav?days=120`,
     ),
+  listProtectiveOrders: (accountId: string, activeOnly = true) =>
+    request<{ orders: ProtectiveOrder[] }>(
+      `/api/paper/protective?accountId=${encodeURIComponent(accountId)}&active=${activeOnly ? '1' : '0'}`,
+    ),
+  createProtectiveOrder: (payload: {
+    accountId: string;
+    symbol: string;
+    side: 'buy' | 'sell';
+    kind: ProtectiveOrder['kind'];
+    qty: number;
+    triggerPrice: number;
+    trailDistance?: number | null;
+    note?: string;
+  }) =>
+    request<{ order: ProtectiveOrder }>('/api/paper/protective', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateProtectiveOrder: (id: string, triggerPrice: number) =>
+    request<{ order: ProtectiveOrder }>(`/api/paper/protective/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ triggerPrice }),
+    }),
+  cancelProtectiveOrder: (id: string) =>
+    request<{ ok: boolean }>(`/api/paper/protective/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   placePaperOrder: (payload: {
     accountId: string;
     symbol: string;
     side: 'buy' | 'sell';
-    type: 'market' | 'limit';
+    type: 'market' | 'limit' | 'stop_market' | 'stop_limit';
     qty: number;
     limitPrice?: number;
+    stopPrice?: number;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    trailingStopPct?: number | null;
+    allowUnprotected?: boolean;
     note?: string;
   }) =>
-    request<{ ok: boolean; orderId?: string; message: string }>('/api/paper/order', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  closePaperPosition: (accountId: string, symbol: string) =>
-    request<{ ok: boolean; message: string }>('/api/paper/close', {
-      method: 'POST',
-      body: JSON.stringify({ accountId, symbol }),
-    }),
-  cancelPaperOrder: (accountId: string, orderId: string) =>
-    request<{ ok: boolean; message: string }>('/api/paper/order', {
+    request<{ ok: boolean; orderId?: string; message?: string; error?: string; account?: PaperAccount }>(
+      '/api/paper/order',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  updatePendingOrder: (
+    orderId: string,
+    patch: {
+      limitPrice?: number | null;
+      stopPrice?: number | null;
+      stopLoss?: number | null;
+      takeProfit?: number | null;
+      trailingStopPct?: number | null;
+    },
+  ) =>
+    request<{ ok: boolean; order: PaperOrder }>(`/api/paper/orders/${encodeURIComponent(orderId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ cancel: true, accountId, orderId }),
+      body: JSON.stringify(patch),
     }),
-  checkLimitFills: (accountId: string) =>
-    request<{ ok: boolean; filled: number; message: string }>('/api/paper/order', {
-      method: 'PATCH',
-      body: JSON.stringify({ accountId }),
+  closePaperPosition: (accountId: string, symbol: string, currentQty: number) =>
+    request<{ ok: boolean; message?: string; error?: string; account?: PaperAccount }>(
+      '/api/paper/order',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          accountId,
+          symbol,
+          side: currentQty > 0 ? 'sell' : 'buy',
+          type: 'market',
+          qty: Math.abs(currentQty),
+          note: 'Manual position close',
+        }),
+      },
+    ),
+  cancelPaperOrder: (orderId: string) =>
+    request<{ ok: boolean }>(`/api/paper/orders/${encodeURIComponent(orderId)}`, {
+      method: 'DELETE',
+    }),
+  tickPaperAccount: (accountId?: string) =>
+    request<{
+      ok: boolean;
+      filledLimits: number;
+      triggeredProtective: number;
+      stopOuts: number;
+      accounts: PaperAccount[];
+    }>('/api/paper/tick', {
+      method: 'POST',
+      body: JSON.stringify(accountId ? { accountId } : {}),
     }),
 
-  // Backtest
-  listBacktests: () => request<{ runs: BacktestRun[] }>('/api/backtest/list'),
-  getBacktest: (id: string) =>
-    request<BacktestRun>(`/api/backtest/${encodeURIComponent(id)}`),
+  // --- Backtest ---
+  listBacktests: () => request<{ runs: BacktestRun[] }>('/api/backtests'),
   runBacktest: (payload: Record<string, unknown>) =>
     request<BacktestRun>('/api/backtest/run', {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: 60_000,
     }),
 
-  // Agent Sessions, Attachments, Memory & SSE Chat
+  // --- Trade Journal & AI Coach ---
+  listJournal: (limit = 150) =>
+    request<{ entries: JournalEntry[]; analytics: JournalAnalytics }>(
+      `/api/journal?limit=${limit}`,
+    ),
+  createJournalEntry: (payload: {
+    symbol: string;
+    side: 'buy' | 'sell';
+    qty: number;
+    entryPrice: number;
+    exitPrice?: number | null;
+    pnlUsd?: number | null;
+    rMultiple?: number | null;
+    strategyTag?: string;
+    setupTag?: string;
+    emotion?: string;
+    mistakes?: string[];
+    notes?: string;
+  }) =>
+    request<{ entry: JournalEntry }>('/api/journal', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateJournalEntry: (
+    id: string,
+    patch: Partial<{
+      strategyTag: string | null;
+      setupTag: string | null;
+      emotion: string | null;
+      mistakes: string[];
+      notes: string | null;
+    }>,
+  ) =>
+    request<{ entry: JournalEntry }>(`/api/journal/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteJournalEntry: (id: string) =>
+    request<{ ok: boolean }>(`/api/journal/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  askJournalCoach: (question?: string) =>
+    request<{ review: string; groundedTrades: number }>('/api/journal/coach', {
+      method: 'POST',
+      body: JSON.stringify({ question }),
+      timeoutMs: 45_000,
+    }),
+
+  // --- Notifications & Preferences ---
+  listNotifications: () =>
+    request<{ notifications: NotificationItem[]; unread: number }>('/api/notifications?limit=60'),
+  markNotificationsRead: () =>
+    request<{ ok: boolean }>('/api/notifications/read', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  deleteNotification: (id?: string) =>
+    request<{ ok: boolean }>(
+      id ? `/api/notifications/${encodeURIComponent(id)}` : '/api/notifications',
+      { method: 'DELETE' },
+    ),
+  getNotificationPrefs: () =>
+    request<{ preferences: NotificationPreferences }>('/api/notifications/preferences'),
+  saveNotificationPrefs: (
+    patch: Partial<NotificationPreferences> & { telegramBotToken?: string },
+  ) =>
+    request<{ ok: boolean; preferences: NotificationPreferences }>(
+      '/api/notifications/preferences',
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  // --- Agent Sessions, Attachments & Memory ---
   listSessions: () => request<{ sessions: ChatSession[] }>('/api/agent/sessions'),
+  createSession: (title = 'New chat') =>
+    request<{ session: ChatSession }>('/api/agent/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    }),
   renameSession: (id: string, title: string) =>
     request<{ ok: boolean }>(`/api/agent/sessions/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -260,27 +729,34 @@ export const api = {
       method: 'DELETE',
     }),
   listMessages: (sessionId: string) =>
-    request<{ messages: ChatMessage[] }>(
-      `/api/agent/messages?sessionId=${encodeURIComponent(sessionId)}`,
+    request<{ session: ChatSession; messages: ChatMessage[] }>(
+      `/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`,
     ),
-  uploadAttachment: (payload: { sessionId?: string | null; name: string; dataUrl: string }) =>
+  uploadAttachment: (payload: { sessionId: string; name: string; dataUrl: string }) =>
     request<{
-      id: string;
-      sessionId: string;
-      name: string;
-      mime: string;
-      size: number;
-      analysis: AttachmentAnalysis | null;
-    }>('/api/agent/attachments', { method: 'POST', body: JSON.stringify(payload) }),
+      attachment: {
+        id: string;
+        sessionId: string;
+        name: string;
+        mime: string;
+        size: number;
+        analysis: AttachmentAnalysis | null;
+        createdAt: number;
+      };
+    }>('/api/agent/attachments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 45_000,
+    }),
   listMemory: () => request<{ memories: AgentMemory[] }>('/api/agent/memory'),
   addMemory: (kind: string, content: string) =>
-    request<AgentMemory>('/api/agent/memory', {
+    request<{ memory: AgentMemory }>('/api/agent/memory', {
       method: 'POST',
       body: JSON.stringify({ kind, content }),
     }),
   pinMemory: (id: string, pinned: boolean) =>
     request<{ ok: boolean }>(`/api/agent/memory/${encodeURIComponent(id)}`, {
-      method: 'PUT',
+      method: 'PATCH',
       body: JSON.stringify({ pinned }),
     }),
   deleteMemory: (id: string) =>
@@ -288,33 +764,70 @@ export const api = {
       method: 'DELETE',
     }),
 
-  // Settings & Broker Connections
+  // --- Kill Switch, Vault, Settings & Broker Connections ---
   getKillSwitch: () =>
-    request<{ engaged: boolean; engagedAt?: string | null }>('/api/settings/kill-switch'),
-  setKillSwitch: (engaged: boolean) =>
-    request<{ engaged: boolean; engagedAt?: string | null }>('/api/settings/kill-switch', {
+    request<{
+      global: GlobalKillSwitchState;
+      personalPause: { paused: boolean; pausedAt: string | null };
+      audit: KillSwitchAuditEntry[];
+      canControlGlobal: boolean;
+    }>('/api/settings/kill-switch'),
+  setKillSwitch: (engaged: boolean, reason?: string) =>
+    request<{ ok: boolean; global: GlobalKillSwitchState; audit: KillSwitchAuditEntry[] }>(
+      '/api/settings/kill-switch',
+      {
+        method: 'POST',
+        body: JSON.stringify({ engaged, reason }),
+      },
+    ),
+  setPersonalPause: (paused: boolean) =>
+    request<{ ok: boolean; paused: boolean; pausedAt: string | null }>(
+      '/api/settings/personal-pause',
+      {
+        method: 'POST',
+        body: JSON.stringify({ paused }),
+      },
+    ),
+  getVaultStatus: () => request<VaultStatus>('/api/vault/status'),
+  repairVault: () =>
+    request<{ ok: boolean; message: string; status: VaultStatus }>('/api/vault/repair', {
       method: 'POST',
-      body: JSON.stringify({ engaged }),
+      body: JSON.stringify({}),
     }),
-  getSettings: () => request<{ chains: Record<string, string[]> }>('/api/settings'),
-  saveSettings: (chains: Record<string, string[]>) =>
-    request<{ ok: boolean }>('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ chains }),
+  rotateVaultKey: (newKey?: string) =>
+    request<{
+      ok: boolean;
+      rotatedConnections: number;
+      rotatedUsers: number;
+      newKeyWrittenToFile: boolean;
+      newKey?: string;
+      warning?: string;
+    }>('/api/vault/rotate', {
+      method: 'POST',
+      body: JSON.stringify(newKey ? { newKey } : {}),
     }),
-  listBrokers: () => request<{ brokers: BrokerDefinition[] }>('/api/connections/brokers'),
-  listConnections: () =>
-    request<{ connections: BrokerConnection[]; vaultReady: boolean }>('/api/connections'),
-  createConnection: (payload: Record<string, unknown>) =>
-    request<BrokerConnection>('/api/connections', {
+  listBrokers: () => request<{ brokers: BrokerDefinition[] }>('/api/brokers'),
+  listConnections: () => request<{ connections: BrokerConnection[] }>('/api/connections'),
+  createConnection: (payload: {
+    brokerId: string;
+    name: string;
+    environment: 'paper' | 'live';
+    credentials: Record<string, string>;
+  }) =>
+    request<{ connection: BrokerConnection | null }>('/api/connections', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   testConnection: (id: string) =>
-    request<{ ok: boolean; message: string }>(
-      `/api/connections/${encodeURIComponent(id)}/test`,
-      { method: 'POST', body: JSON.stringify({}) },
-    ),
+    request<{
+      ok: boolean;
+      verifiedLiveRead?: boolean;
+      formatValidatedOnly?: boolean;
+      message: string;
+    }>(`/api/connections/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   deleteConnection: (id: string) =>
     request<{ ok: boolean }>(`/api/connections/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -329,6 +842,7 @@ export interface StreamCallbacks {
     messageId: string;
     content: string;
     toolTrace: ToolTraceItem[];
+    meta?: { signalCards?: unknown[]; sources?: unknown[] } | null;
     sessionId: string;
   }) => void;
   onError?: (message: string) => void;
@@ -336,10 +850,11 @@ export interface StreamCallbacks {
 
 export async function streamAgentChat(
   payload: {
-    sessionId?: string | null;
+    sessionId: string;
     message: string;
+    clientId?: string;
     attachmentIds?: string[];
-    appContext?: Record<string, unknown>;
+    context?: Record<string, unknown>;
   },
   callbacks: StreamCallbacks,
   signal?: AbortSignal,
@@ -348,7 +863,11 @@ export async function streamAgentChat(
   const res = await fetch('/api/agent/chat', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Vibe-CSRF': '1',
+      ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+    },
     body: JSON.stringify({ ...payload, tz }),
     signal,
   });
@@ -359,15 +878,22 @@ export async function streamAgentChat(
     try {
       const j = JSON.parse(errText);
       msg = j.error || j.message || msg;
-    } catch {}
+    } catch {
+      // ignore parse failure
+    }
+    if (res.status === 401 && msg === 'Authentication required') {
+      notifyUnauthorized();
+    }
     callbacks.onError?.(msg);
     return;
   }
 
+  callbacks.onStart?.(payload.sessionId);
+
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  let eventName = 'message';
+  const recordedTools: ToolTraceItem[] = [];
 
   const dispatchBlock = (block: string) => {
     const lines = block.split(/\r?\n/);
@@ -385,15 +911,32 @@ export async function streamAgentChat(
     const raw = dataLines.join('\n');
     try {
       const parsed = JSON.parse(raw);
-      if (ev === 'start') callbacks.onStart?.(parsed.sessionId);
-      else if (ev === 'tool_start') callbacks.onToolStart?.(parsed);
-      else if (ev === 'tool_result') callbacks.onToolResult?.(parsed);
-      else if (ev === 'done') callbacks.onDone?.(parsed);
-      else if (ev === 'error') callbacks.onError?.(parsed.message || 'Agent error');
+      if (ev === 'start') {
+        callbacks.onStart?.(parsed.sessionId || payload.sessionId);
+      } else if (ev === 'tool_start') {
+        callbacks.onToolStart?.(parsed);
+      } else if (ev === 'tool_end' || ev === 'tool_result') {
+        const item: ToolTraceItem = {
+          name: parsed.name,
+          summary: parsed.summary || '',
+          meta: parsed.meta ?? null,
+        };
+        recordedTools.push(item);
+        callbacks.onToolResult?.(item);
+      } else if (ev === 'done') {
+        callbacks.onDone?.({
+          messageId: parsed.messageId || `msg_${Date.now()}`,
+          content: parsed.content || '',
+          meta: parsed.meta ?? null,
+          toolTrace: parsed.toolTrace || recordedTools,
+          sessionId: parsed.sessionId || payload.sessionId,
+        });
+      } else if (ev === 'error') {
+        callbacks.onError?.(parsed.error || parsed.message || 'Agent error');
+      }
     } catch {
-      // ignore partial JSON keepalive
+      // ignore partial keepalive JSON
     }
-    eventName = ev;
   };
 
   while (true) {
@@ -408,5 +951,4 @@ export async function streamAgentChat(
     }
   }
   if (buffer.trim()) dispatchBlock(buffer);
-  void eventName;
 }

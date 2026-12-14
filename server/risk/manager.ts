@@ -1,0 +1,618 @@
+import { detectMarket } from "../market/detect.ts";
+import { getQuote } from "../market/gateway.ts";
+import type { RiskLimits } from "../types.ts";
+
+export const FOREX_LEVERAGE = 20;
+const USD_LIKE = new Set(["USD", "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI"]);
+const MINOR_UNITS: Record<string, { major: string; fraction: number }> = {
+  GBX: { major: "GBP", fraction: 0.1 },
+  ZAC: { major: "ZAR", fraction: 0.01 },
+};
+const FX_CODE = /^([A-Z]{6})(?:=X)?$/;
+
+export type QuoteFetcher = (
+  symbol: string,
+  opts?: { fresh?: boolean },
+) => Promise<{ price: number; currency?: string; bid?: number | null; ask?: number | null }>;
+
+let riskQuoteProvider: QuoteFetcher = (symbol, opts) => getQuote(symbol, opts);
+
+export function setRiskQuoteProvider(fn: QuoteFetcher): void {
+  riskQuoteProvider = fn;
+}
+
+export function getRiskQuoteProvider(): QuoteFetcher {
+  return riskQuoteProvider;
+}
+
+export function fxPair(symbol: string): { base: string; quote: string } | null {
+  const m = FX_CODE.exec(symbol.trim().toUpperCase());
+  return m && detectMarket(symbol).market === "forex"
+    ? { base: m[1].slice(0, 3), quote: m[1].slice(3, 6) }
+    : null;
+}
+
+export function pipSizeForSymbol(symbol: string): number {
+  const upper = symbol.trim().toUpperCase();
+  if (upper.includes("JPY")) return 0.01;
+  if (upper.startsWith("XAU") || upper.startsWith("XAG") || upper === "GC=F" || upper === "SI=F") {
+    return 0.01;
+  }
+  if (fxPair(upper)) return 0.0001;
+  return 0.01;
+}
+
+export async function usdPerUnit(currency: string): Promise<number | null> {
+  const c = currency.trim().toUpperCase();
+  if (!c || USD_LIKE.has(c)) return 1;
+  const minor = MINOR_UNITS[c];
+  if (minor) {
+    const major = await usdPerUnit(minor.major);
+    return major == null ? null : major * minor.fraction;
+  }
+  for (const symbol of [`${c}USD=X`, `USD${c}=X`]) {
+    try {
+      const q = await riskQuoteProvider(symbol);
+      if (q.price > 0) return symbol.startsWith("USD") ? 1 / q.price : q.price;
+    } catch {
+      // try next symbol
+    }
+  }
+  return null;
+}
+
+export async function quoteToUsd(
+  pair: { base: string; quote: string },
+  price: number,
+): Promise<number | null> {
+  if (pair.quote === "USD") return 1;
+  if (pair.base === "USD") return price > 0 ? 1 / price : null;
+  return usdPerUnit(pair.quote);
+}
+
+export async function quoteCurrencyToUsd(symbol: string, price: number): Promise<number | null> {
+  const pair = fxPair(symbol);
+  if (pair) return quoteToUsd(pair, price);
+  let currency = "USD";
+  try {
+    currency = (await riskQuoteProvider(symbol)).currency || "USD";
+  } catch {
+    return null;
+  }
+  return usdPerUnit(currency);
+}
+
+export interface PositionSizingInput {
+  symbol: string;
+  entry: number;
+  stopLoss: number;
+  takeProfit?: number | null;
+  riskPct?: number;
+  nav: number;
+  cash: number;
+  leverageLimit?: number;
+  maxSymbolExposurePct?: number | null;
+  existingSymbolNotionalUsd?: number | null;
+  maxRiskPerTradePct?: number | null;
+  side?: "buy" | "sell";
+}
+
+export interface PositionSizingResult {
+  symbol: string;
+  isForex: boolean;
+  entry: number;
+  stopLoss: number;
+  stopDistance: number;
+  pipSize: number;
+  pipsToStop: number | null;
+  pipValueUsdPerLot: number | null;
+  convToUsd: number;
+  exact: boolean;
+  qty: number;
+  lots: number | null;
+  riskPctRequested: number;
+  riskPctActual: number;
+  riskAmountUsd: number;
+  notionalUsd: number;
+  marginRequiredUsd: number;
+  exposurePctAfter: number;
+  appliedCaps: string[];
+  rrRatio: number | null;
+  affordable: boolean;
+  warnings: string[];
+}
+
+export async function calculatePositionSize(
+  input: PositionSizingInput,
+): Promise<PositionSizingResult> {
+  const detected = detectMarket(input.symbol);
+  const symbol = detected.canonical;
+  const pair = fxPair(symbol);
+  const pipSize = pipSizeForSymbol(symbol);
+  const dist = Math.abs(input.entry - input.stopLoss);
+  const riskPctRequested = Math.max(0.05, Math.min(100, input.riskPct ?? 1));
+  const warnings: string[] = [];
+  const appliedCaps: string[] = [];
+
+  if (!(dist > 0) || !(input.entry > 0) || !(input.nav > 0)) {
+    return {
+      symbol,
+      isForex: Boolean(pair),
+      entry: input.entry,
+      stopLoss: input.stopLoss,
+      stopDistance: dist,
+      pipSize,
+      pipsToStop: null,
+      pipValueUsdPerLot: null,
+      convToUsd: 1,
+      exact: false,
+      qty: 0,
+      lots: pair ? 0 : null,
+      riskPctRequested,
+      riskPctActual: 0,
+      riskAmountUsd: 0,
+      notionalUsd: 0,
+      marginRequiredUsd: 0,
+      exposurePctAfter: 0,
+      appliedCaps: [],
+      rrRatio: null,
+      affordable: false,
+      warnings: ["Provide positive entry, stop-loss (different from entry), and account equity."],
+    };
+  }
+
+  let exact = true;
+  let conv = 1;
+  if (pair) {
+    const rate = await quoteToUsd(pair, input.entry).catch(() => null);
+    if (rate == null || !(rate > 0)) {
+      exact = false;
+      conv = pair.base === "USD" ? 1 / input.entry : 1;
+      warnings.push(`Cross-currency quote ${pair.quote}/USD unavailable; using fallback estimate.`);
+    } else {
+      conv = rate;
+    }
+  } else {
+    const rate = await quoteCurrencyToUsd(symbol, input.entry).catch(() => null);
+    if (rate == null || !(rate > 0)) {
+      exact = false;
+      conv = 1;
+    } else {
+      conv = rate;
+    }
+  }
+
+  let effectiveRiskPct = riskPctRequested;
+  if (
+    input.maxRiskPerTradePct != null &&
+    Number.isFinite(input.maxRiskPerTradePct) &&
+    input.maxRiskPerTradePct > 0 &&
+    effectiveRiskPct > input.maxRiskPerTradePct
+  ) {
+    effectiveRiskPct = input.maxRiskPerTradePct;
+    appliedCaps.push(`Capped to ${input.maxRiskPerTradePct}% max risk per trade`);
+  }
+
+  const targetRiskUsd = input.nav * (effectiveRiskPct / 100);
+  let qty = targetRiskUsd / (dist * conv);
+  const unitNotionalUsd = input.entry * conv;
+  const existingNotionalUsd = Math.max(0, Number(input.existingSymbolNotionalUsd ?? 0) || 0);
+
+  // Respect max symbol exposure cap (default 25% of NAV) when provided
+  if (
+    input.maxSymbolExposurePct != null &&
+    Number.isFinite(input.maxSymbolExposurePct) &&
+    input.maxSymbolExposurePct > 0 &&
+    unitNotionalUsd > 0
+  ) {
+    const maxAllowedSymbolNotional = input.nav * (input.maxSymbolExposurePct / 100);
+    const remainingNotional = Math.max(0, maxAllowedSymbolNotional - existingNotionalUsd);
+    const maxQtyByExposure = remainingNotional / unitNotionalUsd;
+    if (qty > maxQtyByExposure + 1e-9) {
+      qty = maxQtyByExposure;
+      const capMsg =
+        remainingNotional <= 0
+          ? `Symbol already at or above ${input.maxSymbolExposurePct}% max exposure cap`
+          : `Capped to ${input.maxSymbolExposurePct}% max symbol exposure ($${maxAllowedSymbolNotional.toFixed(0)})`;
+      appliedCaps.push(capMsg);
+      warnings.push(capMsg);
+    }
+  }
+
+  // Respect leverage / cash capacity when exposure cap or leverage is active
+  const maxLev = input.leverageLimit ?? FOREX_LEVERAGE;
+  if (input.maxSymbolExposurePct != null && unitNotionalUsd > 0) {
+    const maxNotionalByLev = input.nav * maxLev;
+    if (qty * unitNotionalUsd > maxNotionalByLev) {
+      qty = maxNotionalByLev / unitNotionalUsd;
+      const msg = `Capped to ${maxLev}x max leverage`;
+      appliedCaps.push(msg);
+      warnings.push(msg);
+    }
+    if (!pair && input.side !== "sell" && input.cash > 0) {
+      // Leave tiny buffer for 4 bps fee+slippage
+      const maxQtyByCash = (input.cash / 1.001) / unitNotionalUsd;
+      if (qty > maxQtyByCash) {
+        qty = maxQtyByCash;
+        const msg = `Capped to available cash ($${input.cash.toFixed(2)})`;
+        appliedCaps.push(msg);
+        warnings.push(msg);
+      }
+    }
+  }
+
+  let lots: number | null = null;
+  if (pair) {
+    // Round down to micro-lots (0.01 lots = 1,000 units)
+    lots = Math.max(0, Math.floor(qty / 1000 + 1e-9) / 100);
+    qty = lots * 100_000;
+    if (lots === 0) {
+      warnings.push("Calculated size is below 0.01 lots (1,000 units) under current risk/exposure caps.");
+    }
+  } else if (detected.market === "a_share" || detected.market === "hk") {
+    qty = Math.max(0, Math.floor(qty));
+  } else if (detected.market === "us") {
+    qty = Math.max(0, Math.floor(qty * 100) / 100);
+  } else {
+    qty = Math.max(0, Math.floor(qty * 10000) / 10000);
+  }
+
+  const riskAmountUsd = qty * dist * conv;
+  const riskPctActual = input.nav > 0 ? (riskAmountUsd / input.nav) * 100 : 0;
+  const notionalUsd = qty * input.entry * conv;
+  const exposurePctAfter =
+    input.nav > 0 ? ((existingNotionalUsd + notionalUsd) / input.nav) * 100 : 0;
+  const marginRequiredUsd = pair ? notionalUsd / maxLev : input.side === "sell" ? notionalUsd * 0.5 : notionalUsd;
+  const affordable =
+    qty > 0 &&
+    (pair
+      ? notionalUsd <= input.nav * maxLev
+      : input.side === "sell"
+        ? notionalUsd <= input.nav * 4
+        : notionalUsd <= input.cash);
+
+  if (!affordable && qty > 0) {
+    warnings.push(
+      pair
+        ? `Exceeds ${maxLev}x FX margin capacity (${notionalUsd.toFixed(0)} USD notional).`
+        : `Exceeds available cash (${notionalUsd.toFixed(2)} USD needed vs ${input.cash.toFixed(2)} USD cash).`,
+    );
+  }
+
+  const pipsToStop = pair ? dist / pipSize : null;
+  const pipValueUsdPerLot = pair ? 100_000 * pipSize * conv : null;
+  const rrRatio =
+    input.takeProfit != null && Number.isFinite(input.takeProfit)
+      ? Math.abs(input.takeProfit - input.entry) / dist
+      : null;
+
+  return {
+    symbol,
+    isForex: Boolean(pair),
+    entry: input.entry,
+    stopLoss: input.stopLoss,
+    stopDistance: dist,
+    pipSize,
+    pipsToStop: pipsToStop != null ? Math.round(pipsToStop * 10) / 10 : null,
+    pipValueUsdPerLot:
+      pipValueUsdPerLot != null ? Math.round(pipValueUsdPerLot * 100) / 100 : null,
+    convToUsd: conv,
+    exact,
+    qty,
+    lots,
+    riskPctRequested,
+    riskPctActual: Math.round(riskPctActual * 100) / 100,
+    riskAmountUsd: Math.round(riskAmountUsd * 100) / 100,
+    notionalUsd: Math.round(notionalUsd * 100) / 100,
+    marginRequiredUsd: Math.round(marginRequiredUsd * 100) / 100,
+    exposurePctAfter: Math.round(exposurePctAfter * 100) / 100,
+    appliedCaps,
+    rrRatio: rrRatio != null ? Math.round(rrRatio * 100) / 100 : null,
+    affordable,
+    warnings,
+  };
+}
+
+export interface RiskSnapshotAccount {
+  id: string;
+  name: string;
+  nav: number;
+  cash: number;
+  startingCash: number;
+  realizedPnl: number;
+  forexNotional: number;
+  positions: Array<{
+    symbol: string;
+    market: string;
+    qty: number;
+    avgCost: number;
+    lastPrice: number;
+    marketValue: number;
+    unrealizedPnl: number;
+  }>;
+}
+
+export interface PreTradeRiskInput {
+  limits: RiskLimits;
+  snapshot: RiskSnapshotAccount;
+  todayRealizedPnlUsd: number;
+  peakNavUsd: number;
+  symbol: string;
+  side: "buy" | "sell";
+  qty: number;
+  price: number;
+  convToUsd: number;
+  stopLoss?: number | null;
+  upcomingHighImpactEvent?: { currency: string; title: string; minutesTo: number } | null;
+}
+
+export interface PreTradeRiskResult {
+  allowed: boolean;
+  reasons: string[];
+  warnings: string[];
+  projectedRiskPct: number | null;
+  projectedLeverage: number;
+  projectedSymbolExposurePct: number;
+}
+
+export function checkPreTradeRisk(input: PreTradeRiskInput): PreTradeRiskResult {
+  const { limits, snapshot, symbol, side, qty, price, convToUsd, stopLoss } = input;
+  const reasons: string[] = [];
+  const warnings: string[] = [];
+  const nav = snapshot.nav;
+  const pair = fxPair(symbol);
+  const existingPos = snapshot.positions.find((p) => p.symbol === symbol);
+  const existingQty = existingPos?.qty ?? 0;
+  const signedDelta = side === "buy" ? qty : -qty;
+  const newQty = existingQty + signedDelta;
+  const isReducing = Math.abs(newQty) <= Math.abs(existingQty) + 1e-9;
+
+  // Always allow closing or reducing an existing position cleanly
+  if (isReducing && existingQty !== 0) {
+    return {
+      allowed: true,
+      reasons: [],
+      warnings: [],
+      projectedRiskPct: null,
+      projectedLeverage: nav > 0 ? snapshot.forexNotional / nav : 0,
+      projectedSymbolExposurePct:
+        nav > 0 ? ((Math.abs(newQty) * price * convToUsd) / nav) * 100 : 0,
+    };
+  }
+
+  if (nav <= 0) {
+    reasons.push("Account equity (NAV) must be positive before opening new risk.");
+  }
+
+  // 1. High-impact news block
+  if (limits.blockDuringHighImpactNews && input.upcomingHighImpactEvent) {
+    const ev = input.upcomingHighImpactEvent;
+    reasons.push(
+      `Blocked by high-impact news rule: ${ev.currency} ${ev.title} (${ev.minutesTo <= 0 ? "in progress" : `in ${ev.minutesTo}m`}).`,
+    );
+  }
+
+  // 2. Daily loss limit (realized today + current floating P&L)
+  const floatingPnl = snapshot.positions.reduce((s, p) => s + p.unrealizedPnl, 0);
+  const dailyPnl = input.todayRealizedPnlUsd + floatingPnl;
+  if (nav > 0 && dailyPnl < 0) {
+    const dailyLossPct = (Math.abs(dailyPnl) / Math.max(snapshot.startingCash, nav)) * 100;
+    if (dailyLossPct >= limits.maxDailyLossPct) {
+      reasons.push(
+        `Max daily loss limit reached (${dailyLossPct.toFixed(2)}% >= ${limits.maxDailyLossPct}% limit).`,
+      );
+    } else if (dailyLossPct >= limits.maxDailyLossPct * 0.8) {
+      warnings.push(
+        `Approaching daily loss limit (${dailyLossPct.toFixed(2)}% of ${limits.maxDailyLossPct}%).`,
+      );
+    }
+  }
+
+  // 3. Max drawdown from peak
+  const peak = Math.max(input.peakNavUsd, snapshot.startingCash, nav);
+  if (peak > 0 && nav < peak) {
+    const ddPct = ((peak - nav) / peak) * 100;
+    if (ddPct >= limits.maxDrawdownPct) {
+      reasons.push(
+        `Max account drawdown reached (${ddPct.toFixed(2)}% >= ${limits.maxDrawdownPct}% limit).`,
+      );
+    }
+  }
+
+  // 4. Max open positions (only when opening a brand new symbol)
+  const openingNewSymbol = Math.abs(existingQty) < 1e-9 && Math.abs(newQty) > 1e-9;
+  if (openingNewSymbol && snapshot.positions.length >= limits.maxOpenPositions) {
+    reasons.push(
+      `Max open positions limit reached (${snapshot.positions.length}/${limits.maxOpenPositions}).`,
+    );
+  }
+
+  // 5. Max risk per trade (when stopLoss is provided)
+  let projectedRiskPct: number | null = null;
+  if (stopLoss != null && Number.isFinite(stopLoss) && stopLoss > 0 && nav > 0) {
+    const riskUsd = Math.abs(price - stopLoss) * qty * convToUsd;
+    projectedRiskPct = (riskUsd / nav) * 100;
+    if (projectedRiskPct > limits.maxRiskPerTradePct + 0.05) {
+      reasons.push(
+        `Trade risk ${projectedRiskPct.toFixed(2)}% exceeds max risk per trade (${limits.maxRiskPerTradePct}%).`,
+      );
+    }
+  }
+
+  // 6. Symbol exposure % & leverage cap (enforced uniformly across FX and non-FX; basis = notional / equity)
+  const newSymbolNotional = Math.abs(newQty) * price * convToUsd;
+  const projectedSymbolExposurePct = nav > 0 ? (newSymbolNotional / nav) * 100 : 0;
+  if (projectedSymbolExposurePct > limits.maxSymbolExposurePct + 0.05) {
+    reasons.push(
+      `Symbol exposure ${projectedSymbolExposurePct.toFixed(1)}% of equity (${pair ? "FX notional" : "position notional"}) exceeds max per-symbol limit (${limits.maxSymbolExposurePct}%).`,
+    );
+  }
+
+  const totalNotional =
+    snapshot.positions.reduce(
+      (s, p) => s + (p.symbol === symbol ? 0 : p.marketValue),
+      0,
+    ) + newSymbolNotional;
+  const projectedLeverage = nav > 0 ? totalNotional / nav : 0;
+  if (projectedLeverage > limits.maxLeverage + 0.05) {
+    reasons.push(
+      `Projected leverage ${projectedLeverage.toFixed(2)}x exceeds max ${limits.maxLeverage}x limit.`,
+    );
+  }
+
+  return {
+    allowed: reasons.length === 0,
+    reasons,
+    warnings,
+    projectedRiskPct:
+      projectedRiskPct != null ? Math.round(projectedRiskPct * 100) / 100 : null,
+    projectedLeverage: Math.round(projectedLeverage * 100) / 100,
+    projectedSymbolExposurePct: Math.round(projectedSymbolExposurePct * 100) / 100,
+  };
+}
+
+export interface RiskDashboardSummary {
+  totalNav: number;
+  totalCash: number;
+  totalStartingCash: number;
+  totalRealizedPnl: number;
+  totalUnrealizedPnl: number;
+  dailyPnlUsd: number;
+  dailyPnlPct: number;
+  peakNavUsd: number;
+  drawdownPct: number;
+  totalExposureUsd: number;
+  forexNotionalUsd: number;
+  marginUsedUsd: number;
+  freeMarginUsd: number;
+  marginLevelPct: number | null;
+  marginStatus: "healthy" | "warning" | "stop_out";
+  leverage: number;
+  openPositionsCount: number;
+  symbolExposure: Array<{
+    symbol: string;
+    market: string;
+    qty: number;
+    notionalUsd: number;
+    exposurePct: number;
+    unrealizedPnl: number;
+    breached: boolean;
+  }>;
+  limits: RiskLimits;
+  breaches: string[];
+}
+
+export function buildRiskDashboard(input: {
+  accounts: RiskSnapshotAccount[];
+  limits: RiskLimits;
+  todayRealizedPnlUsd: number;
+  peakNavUsd: number;
+}): RiskDashboardSummary {
+  const { accounts, limits, todayRealizedPnlUsd, peakNavUsd } = input;
+  const totalNav = accounts.reduce((s, a) => s + a.nav, 0);
+  const totalCash = accounts.reduce((s, a) => s + a.cash, 0);
+  const totalStartingCash = accounts.reduce((s, a) => s + a.startingCash, 0);
+  const totalRealizedPnl = accounts.reduce((s, a) => s + a.realizedPnl, 0);
+  const allPositions = accounts.flatMap((a) => a.positions);
+  const totalUnrealizedPnl = allPositions.reduce((s, p) => s + p.unrealizedPnl, 0);
+  const dailyPnlUsd = todayRealizedPnlUsd + totalUnrealizedPnl;
+  const dailyBase = Math.max(totalStartingCash, totalNav, 1);
+  const dailyPnlPct = (dailyPnlUsd / dailyBase) * 100;
+  const peak = Math.max(peakNavUsd, totalStartingCash, totalNav);
+  const drawdownPct = peak > totalNav && peak > 0 ? ((peak - totalNav) / peak) * 100 : 0;
+
+  const forexNotionalUsd = accounts.reduce((s, a) => s + a.forexNotional, 0);
+  const shortNotionalUsd = allPositions
+    .filter((p) => !fxPair(p.symbol) && p.qty < 0)
+    .reduce((s, p) => s + p.marketValue, 0);
+  const totalExposureUsd = allPositions.reduce((s, p) => s + p.marketValue, 0);
+  const marginUsedUsd = forexNotionalUsd / FOREX_LEVERAGE + shortNotionalUsd * 0.5;
+  const freeMarginUsd = Math.max(0, totalNav - marginUsedUsd);
+  const marginLevelPct = marginUsedUsd > 0 ? (totalNav / marginUsedUsd) * 100 : null;
+  const marginStatus: RiskDashboardSummary["marginStatus"] =
+    marginLevelPct == null
+      ? "healthy"
+      : marginLevelPct <= 50
+        ? "stop_out"
+        : marginLevelPct <= 100
+          ? "warning"
+          : "healthy";
+
+  const bySym = new Map<
+    string,
+    { symbol: string; market: string; qty: number; notionalUsd: number; unrealizedPnl: number }
+  >();
+  for (const p of allPositions) {
+    const cur = bySym.get(p.symbol) ?? {
+      symbol: p.symbol,
+      market: p.market,
+      qty: 0,
+      notionalUsd: 0,
+      unrealizedPnl: 0,
+    };
+    cur.qty += p.qty;
+    cur.notionalUsd += p.marketValue;
+    cur.unrealizedPnl += p.unrealizedPnl;
+    bySym.set(p.symbol, cur);
+  }
+  const symbolExposure = [...bySym.values()]
+    .map((x) => {
+      const exposurePct = totalNav > 0 ? Math.round((x.notionalUsd / totalNav) * 1000) / 10 : 0;
+      return {
+        ...x,
+        exposurePct,
+        breached: exposurePct > limits.maxSymbolExposurePct + 0.05,
+      };
+    })
+    .sort((a, b) => b.notionalUsd - a.notionalUsd);
+
+  const leverage = totalNav > 0 ? totalExposureUsd / totalNav : 0;
+  const breaches: string[] = [];
+  if (dailyPnlPct <= -limits.maxDailyLossPct) {
+    breaches.push(`Daily loss limit exceeded (${dailyPnlPct.toFixed(2)}%)`);
+  }
+  if (drawdownPct >= limits.maxDrawdownPct) {
+    breaches.push(`Max drawdown limit exceeded (${drawdownPct.toFixed(2)}%)`);
+  }
+  if (allPositions.length > limits.maxOpenPositions) {
+    breaches.push(`Open positions (${allPositions.length}) exceed max (${limits.maxOpenPositions})`);
+  }
+  if (leverage > limits.maxLeverage) {
+    breaches.push(`Portfolio leverage (${leverage.toFixed(2)}x) exceeds max (${limits.maxLeverage}x)`);
+  }
+  for (const sym of symbolExposure) {
+    if (sym.breached) {
+      breaches.push(
+        `Symbol concentration breach: ${sym.symbol} is ${sym.exposurePct.toFixed(1)}% of equity (notional/NAV) vs ${limits.maxSymbolExposurePct}% max limit`,
+      );
+    }
+  }
+  if (marginStatus === "warning") {
+    breaches.push(`Margin Call warning: margin level ${marginLevelPct?.toFixed(1)}% (<100%)`);
+  } else if (marginStatus === "stop_out") {
+    breaches.push(`Stop-Out threshold breached: margin level ${marginLevelPct?.toFixed(1)}% (<50%)`);
+  }
+
+  return {
+    totalNav: Math.round(totalNav * 100) / 100,
+    totalCash: Math.round(totalCash * 100) / 100,
+    totalStartingCash: Math.round(totalStartingCash * 100) / 100,
+    totalRealizedPnl: Math.round(totalRealizedPnl * 100) / 100,
+    totalUnrealizedPnl: Math.round(totalUnrealizedPnl * 100) / 100,
+    dailyPnlUsd: Math.round(dailyPnlUsd * 100) / 100,
+    dailyPnlPct: Math.round(dailyPnlPct * 100) / 100,
+    peakNavUsd: Math.round(peak * 100) / 100,
+    drawdownPct: Math.round(drawdownPct * 100) / 100,
+    totalExposureUsd: Math.round(totalExposureUsd * 100) / 100,
+    forexNotionalUsd: Math.round(forexNotionalUsd * 100) / 100,
+    marginUsedUsd: Math.round(marginUsedUsd * 100) / 100,
+    freeMarginUsd: Math.round(freeMarginUsd * 100) / 100,
+    marginLevelPct: marginLevelPct != null ? Math.round(marginLevelPct * 10) / 10 : null,
+    marginStatus,
+    leverage: Math.round(leverage * 100) / 100,
+    openPositionsCount: allPositions.length,
+    symbolExposure,
+    limits,
+    breaches,
+  };
+}

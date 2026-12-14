@@ -13,7 +13,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api, fmtPrice, fmtRelativeTime, streamAgentChat } from '../lib/api';
+import { api, fmtPrice, fmtRelativeTime, fmtTimestamp, streamAgentChat } from '../lib/api';
+import { emitNotificationsChanged, emitPortfolioChanged } from '../lib/events';
 import type {
   AgentMemory,
   AttachmentAnalysis,
@@ -42,22 +43,26 @@ const QUICK_PROMPTS = [
   {
     label: 'Wide Scan A–D Signals',
     subtitle: 'Forex, Crypto, US, Gold & Oil (15m–1d)',
-    prompt: 'Perform a wide multi-timeframe scan across all markets (Forex, Crypto, US stocks, Gold, Oil, Indices) using sentiment, macro calendar, and price verification, and show all Grade A, B, C, and D setups separately.',
+    prompt:
+      'Perform a wide multi-timeframe scan across all markets (Forex, Crypto, US stocks, Gold, Oil, Indices) using sentiment, macro calendar, and price verification, and show all Grade A, B, C, and D setups separately.',
   },
   {
     label: 'Deep Analyze EURUSD',
     subtitle: '15m–1d confluence, news & timing',
-    prompt: 'Run a full multi-timeframe deep analysis on EURUSD=X including sentiment, calendar events, and entry window.',
+    prompt:
+      'Run a full multi-timeframe deep analysis on EURUSD=X including sentiment, calendar events, and entry window.',
   },
   {
     label: 'Crypto & Fear/Greed',
     subtitle: '4h setups + macro sentiment',
-    prompt: 'Scan crypto 4h signals and check the current Crypto Fear & Greed index and macro headlines.',
+    prompt:
+      'Scan crypto 4h signals and check the current Crypto Fear & Greed index and macro headlines.',
   },
   {
     label: 'Audit Paper Portfolio',
     subtitle: 'Exposure, P&L & exit plan',
-    prompt: 'Review my paper portfolio positions, unrealized P&L, exposure, and suggest exit or risk adjustments.',
+    prompt:
+      'Review my paper portfolio positions, unrealized P&L, exposure, and suggest exit or risk adjustments.',
   },
 ];
 
@@ -69,13 +74,30 @@ function gradeTextClass(g: Grade): string {
 }
 
 function renderInlineMarkdown(line: string): ReactNode[] {
-  const parts = line.split(/(\*\*[^*]+\*\*|https?:\/\/[^\s)]+)/g);
+  const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|https?:\/\/[^\s)]+)/g);
   return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**')) {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
         <strong key={idx} className="font-semibold text-slate-50">
           {part.slice(2, -2)}
         </strong>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="px-1.5 py-0.5 rounded bg-[#0A0D12] border border-white/10 font-mono-num text-[12px] text-emerald-300"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+      return (
+        <em key={idx} className="italic text-slate-200">
+          {part.slice(1, -1)}
+        </em>
       );
     }
     if (/^https?:\/\//.test(part)) {
@@ -97,45 +119,116 @@ function renderInlineMarkdown(line: string): ReactNode[] {
 
 function FormattedMessage({ content }: { content: string }) {
   const lines = content.split(/\r?\n/);
-  return (
-    <div className="space-y-1.5 text-sm leading-relaxed text-slate-200">
-      {lines.map((raw, i) => {
-        const line = raw.trimEnd();
-        if (!line.trim()) return <div key={i} className="h-1.5" />;
-        const headingMatch = /^\*\*([A-Z0-9\s/&:-]+)\*\*(.*)$/.exec(line.trim());
-        if (headingMatch) {
-          return (
-            <div key={i} className="pt-2 first:pt-0">
-              <span className="text-xs font-bold tracking-wide text-emerald-400">
-                {headingMatch[1]}
-              </span>
-              {headingMatch[2] && (
-                <span className="text-slate-200">{renderInlineMarkdown(headingMatch[2])}</span>
-              )}
-            </div>
-          );
-        }
-        if (/^#{1,3}\s+/.test(line.trim())) {
-          return (
-            <h4 key={i} className="text-xs font-bold tracking-wide text-emerald-400 pt-2">
-              {line.trim().replace(/^#{1,3}\s+/, '')}
-            </h4>
-          );
-        }
-        if (/^[-•*]\s+/.test(line.trim())) {
-          return (
-            <div key={i} className="flex items-start gap-2 pl-1">
-              <span className="text-slate-500 mt-0.5">•</span>
-              <div className="flex-1 min-w-0">
-                {renderInlineMarkdown(line.trim().replace(/^[-•*]\s+/, ''))}
-              </div>
-            </div>
-          );
-        }
-        return <p key={i}>{renderInlineMarkdown(line)}</p>;
-      })}
-    </div>
-  );
+  const blocks: ReactNode[] = [];
+  let idx = 0;
+
+  while (idx < lines.length) {
+    const raw = lines[idx];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      blocks.push(<div key={`sp-${idx}`} className="h-1.5" />);
+      idx++;
+      continue;
+    }
+
+    // Markdown table block
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && idx + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[idx + 1].trim())) {
+      const parseCells = (row: string) =>
+        row
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+      const headers = parseCells(trimmed);
+      idx += 2;
+      const bodyRows: string[][] = [];
+      while (idx < lines.length && lines[idx].trim().startsWith('|') && lines[idx].trim().endsWith('|')) {
+        bodyRows.push(parseCells(lines[idx]));
+        idx++;
+      }
+      blocks.push(
+        <div key={`tbl-${idx}`} className="overflow-x-auto rounded-lg border border-white/8 my-1">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#0A0D12] border-b border-white/8 text-slate-300">
+              <tr>
+                {headers.map((h, hIdx) => (
+                  <th key={hIdx} className="py-2 px-2.5 font-semibold whitespace-nowrap">
+                    {renderInlineMarkdown(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/6">
+              {bodyRows.map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {row.map((cell, cIdx) => (
+                    <td key={cIdx} className="py-1.5 px-2.5 text-slate-200">
+                      {renderInlineMarkdown(cell)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    const headingMatch = /^\*\*([A-Z0-9\s/&:-]+)\*\*(.*)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push(
+        <div key={idx} className="pt-2 first:pt-0">
+          <span className="text-xs font-bold tracking-wide text-emerald-400">
+            {headingMatch[1]}
+          </span>
+          {headingMatch[2] && (
+            <span className="text-slate-200">{renderInlineMarkdown(headingMatch[2])}</span>
+          )}
+        </div>,
+      );
+      idx++;
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(trimmed)) {
+      blocks.push(
+        <h4 key={idx} className="text-xs font-bold tracking-wide text-emerald-400 pt-2">
+          {renderInlineMarkdown(trimmed.replace(/^#{1,4}\s+/, ''))}
+        </h4>,
+      );
+      idx++;
+      continue;
+    }
+    if (/^[-•*]\s+/.test(trimmed)) {
+      blocks.push(
+        <div key={idx} className="flex items-start gap-2 pl-1">
+          <span className="text-slate-500 mt-0.5">•</span>
+          <div className="flex-1 min-w-0">
+            {renderInlineMarkdown(trimmed.replace(/^[-•*]\s+/, ''))}
+          </div>
+        </div>,
+      );
+      idx++;
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const m = /^(\d+\.)\s+(.*)$/.exec(trimmed)!;
+      blocks.push(
+        <div key={idx} className="flex items-start gap-2 pl-1">
+          <span className="text-slate-500 font-mono-num text-xs mt-0.5">{m[1]}</span>
+          <div className="flex-1 min-w-0">{renderInlineMarkdown(m[2])}</div>
+        </div>,
+      );
+      idx++;
+      continue;
+    }
+    blocks.push(<p key={idx}>{renderInlineMarkdown(raw.trimEnd())}</p>);
+    idx++;
+  }
+
+  return <div className="space-y-1.5 text-sm leading-relaxed text-slate-200">{blocks}</div>;
 }
 
 interface PendingAttachment {
@@ -191,7 +284,6 @@ async function prepareImageDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 
-  // Keep small PNG/JPEG/WebP files crisp without re-encoding unless oversized or unusual format
   const supported = /^data:image\/(?:png|jpeg|webp);base64,/i.test(rawDataUrl);
   if (supported && file.size <= 1_800_000) {
     return rawDataUrl;
@@ -225,6 +317,47 @@ async function prepareImageDataUrl(file: File): Promise<string> {
   }
 }
 
+function parseMetaParts(toolMeta: ChatMessage['toolMeta']): {
+  tools: ToolTraceItem[];
+  cards: SignalCardData[];
+} {
+  if (!toolMeta) return { tools: [], cards: [] };
+  let parsed: unknown = toolMeta;
+  if (typeof toolMeta === 'string') {
+    try {
+      parsed = JSON.parse(toolMeta);
+    } catch {
+      return { tools: [], cards: [] };
+    }
+  }
+  const seen = new Set<string>();
+  const cards: SignalCardData[] = [];
+  const tools: ToolTraceItem[] = [];
+
+  const addCard = (c: SignalCardData) => {
+    const key = `${c.symbol}|${c.timeframe}|${c.direction}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    cards.push(c);
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed as ToolTraceItem[]) {
+      tools.push(item);
+      if (Array.isArray(item.meta?.signalCards)) {
+        item.meta.signalCards.forEach(addCard);
+      }
+    }
+  } else if (parsed && typeof parsed === 'object') {
+    const obj = parsed as { signalCards?: SignalCardData[] };
+    if (Array.isArray(obj.signalCards)) {
+      obj.signalCards.forEach(addCard);
+    }
+  }
+
+  return { tools, cards };
+}
+
 export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -234,6 +367,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [liveTools, setLiveTools] = useState<Array<{ name: string; summary?: string; done: boolean }>>([]);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -243,6 +377,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
   const [showMemoryDrawer, setShowMemoryDrawer] = useState(false);
   const [memories, setMemories] = useState<AgentMemory[]>([]);
+  const [memoriesLoaded, setMemoriesLoaded] = useState(false);
   const [memKind, setMemKind] = useState('preference');
   const [memText, setMemText] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -250,12 +385,16 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const [expandedToolsMsgId, setExpandedToolsMsgId] = useState<Record<string, boolean>>({});
 
   const abortRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef(false);
+  const userClearedNewChatRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const uploadPromisesRef = useRef<Map<string, Promise<{ id: string; sessionId: string } | null>>>(
     new Map(),
   );
   const skipNextFetchRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSessionId;
 
   const refreshSessions = async (selectId?: string) => {
     try {
@@ -263,8 +402,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
       const list = res.sessions || [];
       setSessions(list);
       if (selectId) {
+        userClearedNewChatRef.current = false;
         setActiveSessionId(selectId);
-      } else if (!activeSessionId && list.length > 0) {
+      } else if (!activeSessionIdRef.current && !userClearedNewChatRef.current && list.length > 0) {
         setActiveSessionId(list[0].id);
       }
     } catch {
@@ -280,7 +420,20 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
       setMemories(res.memories || []);
     } catch {
       // ignore
+    } finally {
+      setMemoriesLoaded(true);
     }
+  };
+
+  const ensureSession = async (titleHint?: string): Promise<string> => {
+    if (activeSessionIdRef.current) return activeSessionIdRef.current;
+    const created = await api.createSession(titleHint ? titleHint.slice(0, 60) : 'New chat');
+    const sid = created.session.id;
+    skipNextFetchRef.current = sid;
+    activeSessionIdRef.current = sid;
+    setActiveSessionId(sid);
+    void refreshSessions(sid);
+    return sid;
   };
 
   useEffect(() => {
@@ -329,11 +482,55 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   }, [activeSessionId]);
 
   useEffect(() => {
+    if (!sending) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [sending]);
+
+  const hasPendingAssistant = useMemo(
+    () => messages.some((m) => m.role === 'assistant' && m.status === 'pending'),
+    [messages],
+  );
+
+  useEffect(() => {
+    if (sending || !activeSessionId || !hasPendingAssistant) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.listMessages(activeSessionId);
+        if (cancelled) return;
+        const nextMsgs = res.messages || [];
+        setMessages(nextMsgs);
+        if (!nextMsgs.some((m) => m.role === 'assistant' && m.status === 'pending')) {
+          void refreshSessions(activeSessionId);
+          emitNotificationsChanged();
+          emitPortfolioChanged();
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    const id = window.setInterval(() => void poll(), 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [sending, activeSessionId, hasPendingAssistant]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, liveTools.length]);
 
   const handleNewChat = () => {
+    userClearedNewChatRef.current = true;
     setActiveSessionId(null);
+    activeSessionIdRef.current = null;
     setMessages([]);
     setPendingAttachments([]);
     setErrorMsg('');
@@ -343,20 +540,33 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
   const handleSend = async (promptOverride?: string) => {
     const rawText = (promptOverride ?? input).trim();
     const hasPending = pendingAttachments.length > 0;
-    if ((!rawText && !hasPending) || sending) return;
+    if ((!rawText && !hasPending) || sending || sendingRef.current) return;
+    sendingRef.current = true;
+    userClearedNewChatRef.current = false;
     setErrorMsg('');
     if (!promptOverride) setInput('');
     setSending(true);
     setLiveTools([]);
+    const clientId = `cid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    let effectiveSessionId: string;
+    try {
+      effectiveSessionId = await ensureSession(rawText || 'Chart analysis');
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start chat session');
+      return;
+    }
 
     const currentSnapshot = [...pendingAttachments];
     const tempUserMsgId = `tmp_u_${Date.now()}`;
     const tempUserMsg: ChatMessage = {
       id: tempUserMsgId,
-      sessionId: activeSessionId || 'pending',
+      sessionId: effectiveSessionId,
       role: 'user',
       content: rawText || '(attached an image)',
-      createdAt: new Date().toISOString(),
+      createdAt: Date.now(),
       attachments: currentSnapshot.map((a) => ({
         id: a.id || a.tempId,
         name: a.name,
@@ -368,8 +578,6 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     };
     setMessages((prev) => [...prev, tempUserMsg]);
 
-    // Await any in-flight image uploads so attachmentIds are guaranteed ready before sending
-    let effectiveSessionId = activeSessionId;
     const readyAttachmentIds: string[] = [];
     for (const att of currentSnapshot) {
       if (att.id) {
@@ -381,14 +589,12 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         const res = await inFlight;
         if (res?.id) {
           readyAttachmentIds.push(res.id);
-          if (!effectiveSessionId && res.sessionId) {
-            effectiveSessionId = res.sessionId;
-          }
         }
       }
     }
 
     if (!rawText && readyAttachmentIds.length === 0) {
+      sendingRef.current = false;
       setSending(false);
       setMessages((prev) => prev.filter((m) => m.id !== tempUserMsgId));
       setErrorMsg('Image could not be uploaded. Please retry attaching the image.');
@@ -399,24 +605,17 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
     const controller = new AbortController();
     abortRef.current = controller;
-    let resolvedSessionId = effectiveSessionId;
 
     try {
       await streamAgentChat(
         {
           sessionId: effectiveSessionId,
           message: rawText,
+          clientId,
           attachmentIds: readyAttachmentIds,
-          appContext: { view: 'agent' },
+          context: { view: 'agent' },
         },
         {
-          onStart: (sid) => {
-            resolvedSessionId = sid;
-            if (sid && sid !== activeSessionId) {
-              skipNextFetchRef.current = sid;
-              setActiveSessionId(sid);
-            }
-          },
           onToolStart: (ev) => {
             setLiveTools((prev) => [...prev, { name: ev.name, done: false }]);
           },
@@ -430,22 +629,26 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
             });
           },
           onDone: (ev) => {
-            resolvedSessionId = ev.sessionId;
             setLiveTools([]);
             const assistantMsg: ChatMessage = {
               id: ev.messageId || `tmp_a_${Date.now()}`,
-              sessionId: ev.sessionId,
+              sessionId: effectiveSessionId,
               role: 'assistant',
               content: ev.content,
-              createdAt: new Date().toISOString(),
-              toolMeta: ev.toolTrace,
+              status: 'done',
+              createdAt: Date.now(),
+              toolMeta:
+                ev.toolTrace?.length > 0
+                  ? ev.toolTrace
+                  : ((ev.meta as { signalCards?: SignalCardData[] } | null) ?? null),
             };
             setMessages((prev) => [...prev, assistantMsg]);
-            if (ev.sessionId) {
-              skipNextFetchRef.current = ev.sessionId;
-            }
-            void refreshSessions(ev.sessionId);
+            void refreshSessions(effectiveSessionId);
             void loadMemories();
+            emitNotificationsChanged();
+            if (ev.toolTrace?.some((t) => t.name === 'place_paper_order')) {
+              emitPortfolioChanged();
+            }
           },
           onError: (msg) => {
             setErrorMsg(msg);
@@ -453,15 +656,14 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
         },
         controller.signal,
       );
-      if (resolvedSessionId) {
-        const refreshed = await api.listMessages(resolvedSessionId).catch(() => null);
-        if (refreshed?.messages) setMessages(refreshed.messages);
-      }
+      const refreshed = await api.listMessages(effectiveSessionId).catch(() => null);
+      if (refreshed?.messages) setMessages(refreshed.messages);
     } catch (err) {
       if ((err as { name?: string })?.name !== 'AbortError') {
         setErrorMsg(err instanceof Error ? err.message : 'Unable to reach agent');
       }
     } finally {
+      sendingRef.current = false;
       setSending(false);
       setLiveTools([]);
       abortRef.current = null;
@@ -485,8 +687,12 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     setErrorMsg('');
 
     let dataUrl = '';
+    let sid = '';
     try {
-      dataUrl = await prepareImageDataUrl(file);
+      [dataUrl, sid] = await Promise.all([
+        prepareImageDataUrl(file),
+        ensureSession(file.name),
+      ]);
     } catch (err) {
       setUploadingImg(false);
       setErrorMsg(err instanceof Error ? err.message : 'Could not read image');
@@ -500,25 +706,21 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
     const uploadPromise = api
       .uploadAttachment({
-        sessionId: activeSessionId,
+        sessionId: sid,
         name: file.name,
         dataUrl,
       })
       .then((res) => {
-        if (!activeSessionId && res.sessionId) {
-          skipNextFetchRef.current = res.sessionId;
-          setActiveSessionId(res.sessionId);
-          void refreshSessions(res.sessionId);
-        }
+        const att = res.attachment;
         setPendingAttachments((prev) =>
           prev.map((item) =>
             item.tempId === tempId
-              ? { ...item, id: res.id, status: 'ready', analysis: res.analysis ?? null }
+              ? { ...item, id: att.id, status: 'ready', analysis: att.analysis ?? null }
               : item,
           ),
         );
         void loadMemories();
-        return { id: res.id, sessionId: res.sessionId };
+        return { id: att.id, sessionId: att.sessionId };
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : 'Image upload failed';
@@ -544,6 +746,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     await api.deleteSession(id).catch(() => {});
     if (activeSessionId === id) {
       setActiveSessionId(null);
+      activeSessionIdRef.current = null;
       setMessages([]);
     }
     void refreshSessions();
@@ -564,23 +767,6 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
     await api.addMemory(memKind, memText.trim()).catch(() => {});
     setMemText('');
     void loadMemories();
-  };
-
-  const extractCards = (trace?: ToolTraceItem[] | null): SignalCardData[] => {
-    if (!Array.isArray(trace)) return [];
-    const seen = new Set<string>();
-    const out: SignalCardData[] = [];
-    for (const t of trace) {
-      const cards = t.meta?.signalCards;
-      if (!Array.isArray(cards)) continue;
-      for (const c of cards) {
-        const key = `${c.symbol}|${c.timeframe}|${c.direction}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(c);
-      }
-    }
-    return out;
   };
 
   const visibleMessages = useMemo(
@@ -643,6 +829,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                     <button
                       type="button"
                       onClick={() => {
+                        userClearedNewChatRef.current = false;
                         setActiveSessionId(s.id);
                         setShowSessionsDrawer(false);
                       }}
@@ -706,7 +893,6 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
       {/* Main Chat Column */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#0A0D12]">
-        {/* Sub-toolbar */}
         <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2 border-b border-white/8 bg-[#0D1117]">
           <div className="flex items-center gap-2 min-w-0">
             <button
@@ -743,7 +929,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           >
             <Brain className="h-3.5 w-3.5" />
             <span>Memory</span>
-            <span className="font-mono-num text-slate-400">({memories.length})</span>
+            {memoriesLoaded && (
+              <span className="font-mono-num text-slate-400">({memories.length})</span>
+            )}
           </button>
         </div>
 
@@ -758,7 +946,7 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                   Research, analyze, and size setups
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-400 mt-1 leading-relaxed">
-                  Scan A–D signals, check multi-timeframe confluence, verify news &amp; macro risks, or upload chart screenshots.
+                  Context-aware assistant for portfolio risk audits, multi-timeframe technical setups, macro verification, and chart screenshot reading.
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -779,8 +967,9 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
             <div className="max-w-3xl mx-auto space-y-5">
               {visibleMessages.map((msg) => {
                 const isUser = msg.role === 'user';
-                const cards = !isUser ? extractCards(msg.toolMeta) : [];
-                const tools = !isUser && Array.isArray(msg.toolMeta) ? msg.toolMeta : [];
+                const { tools, cards } = !isUser
+                  ? parseMetaParts(msg.toolMeta)
+                  : { tools: [], cards: [] };
                 const expanded = !!expandedToolsMsgId[msg.id];
 
                 return (
@@ -857,21 +1046,40 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                           </div>
                         )}
 
-                        <div className="rounded-2xl bg-[#11161D] border border-white/8 px-4 py-3.5">
-                          <FormattedMessage content={msg.content} />
+                        <div
+                          className={`rounded-2xl border px-4 py-3.5 ${
+                            msg.status === 'error'
+                              ? 'bg-rose-500/10 border-rose-500/35'
+                              : 'bg-[#11161D] border-white/8'
+                          }`}
+                        >
+                          {msg.status === 'pending' && !msg.content ? (
+                            <span className="text-xs text-emerald-300 animate-pulse">
+                              Completing response in background…
+                            </span>
+                          ) : (
+                            <FormattedMessage content={msg.content} />
+                          )}
                         </div>
 
                         {cards.length > 0 && (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             {cards.map((card, cIdx) => {
                               const isBuy = card.direction === 'buy';
+                              const tradeBlocked =
+                                card.grade === 'C' ||
+                                card.grade === 'D' ||
+                                Boolean(card.watchOnly || card.blockedBy || card.stale) ||
+                                (card.edgeR != null && card.edgeR <= 0);
                               return (
                                 <div
                                   key={`${card.symbol}-${card.timeframe}-${cIdx}`}
-                                  className="rounded-xl bg-[#11161D] border border-white/10 p-3.5 flex flex-col justify-between gap-2.5"
+                                  className={`rounded-xl bg-[#11161D] border p-3.5 flex flex-col justify-between gap-2.5 ${
+                                    card.stale ? 'border-amber-500/40' : 'border-white/10'
+                                  }`}
                                 >
                                   <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 text-sm font-semibold">
+                                    <div className="flex items-center gap-2 text-sm font-semibold flex-wrap">
                                       <span className="text-slate-50">{card.symbol}</span>
                                       <span className="text-slate-500">·</span>
                                       <span className={gradeTextClass(card.grade)}>
@@ -882,10 +1090,16 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                                         {card.direction.toUpperCase()}
                                       </span>
                                     </div>
-                                    <span className="font-mono-num text-xs text-slate-400">
+                                    <span className="font-mono-num text-xs text-slate-400 shrink-0">
                                       {card.timeframe}
                                     </span>
                                   </div>
+
+                                  {card.stale && (
+                                    <div className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-2.5 py-1.5 text-[11px] text-amber-200 font-medium">
+                                      Stale — Do Not Trade{card.staleReason ? ` (${card.staleReason})` : ''}
+                                    </div>
+                                  )}
 
                                   <div className="grid grid-cols-3 gap-2 font-mono-num text-xs bg-[#0A0D12] rounded-lg px-2.5 py-2 border border-white/6">
                                     <div>
@@ -908,9 +1122,16 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                                     </div>
                                   </div>
 
+                                  {(card.priceSource || card.quoteAsOf) && (
+                                    <div className="text-[10px] text-slate-500 font-mono-num">
+                                      Quote: {card.priceSource || 'live'}
+                                      {card.quoteAsOf ? ` · as of ${fmtTimestamp(card.quoteAsOf)}` : ''}
+                                    </div>
+                                  )}
+
                                   <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
                                     <span>
-                                      {card.prob != null ? `Prob ${Math.round(card.prob * 100)}%` : card.setup}
+                                      {card.qualityScore != null ? `Q${card.qualityScore}/100` : card.setup}
                                       {card.edgeR != null
                                         ? ` · ${card.edgeR >= 0 ? '+' : ''}${card.edgeR.toFixed(2)}R`
                                         : ''}
@@ -923,22 +1144,28 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                                       >
                                         Analyze
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          onOpenTrade({
-                                            symbol: card.symbol,
-                                            side: card.direction,
-                                            entry: card.entry,
-                                            stopLoss: card.stopLoss,
-                                            takeProfit: card.takeProfit,
-                                            note: `Grade ${card.grade} ${card.setup} ${card.timeframe} | SL ${card.stopLoss} | TP ${card.takeProfit}`,
-                                          })
-                                        }
-                                        className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
-                                      >
-                                        Trade
-                                      </button>
+                                      {tradeBlocked ? (
+                                        <span className="px-2 py-1.5 rounded-lg bg-[#0A0D12] border border-white/10 text-[11px] text-slate-400">
+                                          {card.stale ? 'Stale' : 'Watchlist Only'}
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onOpenTrade({
+                                              symbol: card.symbol,
+                                              side: card.direction,
+                                              entry: card.entry,
+                                              stopLoss: card.stopLoss,
+                                              takeProfit: card.takeProfit,
+                                              note: `Grade ${card.grade} ${card.setup} ${card.timeframe}`,
+                                            })
+                                          }
+                                          className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
+                                        >
+                                          Trade
+                                        </button>
+                                      )}
                                     </div>
                                   </div>
                                 </div>
@@ -954,8 +1181,13 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
 
               {sending && (
                 <div className="rounded-2xl bg-[#11161D] border border-white/8 p-4 space-y-2">
-                  <div className="text-xs font-medium text-emerald-400">
-                    {liveTools.length > 0 ? 'Checking requested data...' : 'Thinking...'}
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-emerald-400">
+                    <span>
+                      {liveTools.length > 0 ? 'Checking requested data...' : 'Thinking...'}
+                    </span>
+                    <span className="font-mono-num text-[11px] text-slate-400">
+                      {Math.floor(elapsedSec / 60)}:{String(elapsedSec % 60).padStart(2, '0')}
+                    </span>
                   </div>
                   {liveTools.map((t, idx) => (
                     <div
@@ -1141,8 +1373,8 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
           </form>
           <div className="flex-1 min-h-0 overflow-y-auto scroll-touch p-3 space-y-2">
             {memories.length === 0 ? (
-              <p className="text-xs text-slate-500">
-                Preferences, holdings, and watchlist items remembered across sessions appear here.
+              <p className="text-xs text-slate-500 text-center py-6">
+                No saved memories yet.
               </p>
             ) : (
               memories.map((m) => (
@@ -1150,24 +1382,30 @@ export function AgentView({ onOpenTrade, onOpenDeepSymbol }: AgentViewProps) {
                   key={m.id}
                   className="rounded-xl bg-[#11161D] border border-white/8 p-2.5 text-xs space-y-1.5"
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                    <span className="capitalize font-medium text-emerald-400">{m.kind}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-400">
+                      {m.kind}
+                    </span>
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => void api.pinMemory(m.id, !m.pinned).then(loadMemories)}
+                        onClick={() =>
+                          void api.pinMemory(m.id, !m.pinned).then(() => void loadMemories())
+                        }
+                        title={m.pinned ? 'Unpin' : 'Pin'}
                         className={`p-1 rounded hover:bg-white/10 cursor-pointer ${
                           m.pinned ? 'text-amber-400' : 'text-slate-500'
                         }`}
-                        title={m.pinned ? 'Unpin' : 'Pin'}
                       >
                         <Pin className="h-3 w-3" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => void api.deleteMemory(m.id).then(loadMemories)}
-                        className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-rose-400 cursor-pointer"
+                        onClick={() =>
+                          void api.deleteMemory(m.id).then(() => void loadMemories())
+                        }
                         title="Delete"
+                        className="p-1 rounded hover:bg-white/10 text-slate-500 hover:text-rose-400 cursor-pointer"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>

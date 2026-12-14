@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bell, CheckCheck, Trash2, X } from 'lucide-react';
 import { api, fmtRelativeTime } from '../lib/api';
+import { subscribeNotificationsChanged, subscribePortfolioChanged } from '../lib/events';
 import type { NotificationItem } from '../lib/types';
 
 interface NotificationsMenuProps {
@@ -30,7 +31,13 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
   useEffect(() => {
     void load();
     const id = window.setInterval(() => void load(), 45_000);
-    return () => window.clearInterval(id);
+    const unsubNotif = subscribeNotificationsChanged(() => void load());
+    const unsubPort = subscribePortfolioChanged(() => void load());
+    return () => {
+      window.clearInterval(id);
+      unsubNotif();
+      unsubPort();
+    };
   }, []);
 
   useEffect(() => {
@@ -65,7 +72,7 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
       setUnread(0);
     } else {
       setItems((prev) => prev.filter((n) => n.id !== id));
-      setUnread((prev) => Math.max(0, prev - 1));
+      void load();
     }
   };
 
@@ -141,58 +148,61 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
               <div className="p-8 text-center">
                 <p className="text-sm font-medium text-slate-300">No notifications</p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Signal alerts from scheduled scans and resolved trade outcomes appear here.
+                  Signal alerts, protective stop triggers, margin notices, and trade outcomes appear here.
                 </p>
               </div>
             ) : (
-              items.map((item) => (
-                <div
-                  key={item.id}
-                  className={`px-4 py-3 flex items-start justify-between gap-3 transition-colors ${
-                    item.read ? 'opacity-80' : 'bg-emerald-500/[0.04]'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (item.symbol && onSelectSymbol) {
-                        onSelectSymbol(item.symbol);
-                        setOpen(false);
-                      }
-                    }}
-                    className="text-left min-w-0 flex-1 cursor-pointer"
+              items.map((item) => {
+                const tag = item.symbol || item.type || item.kind;
+                return (
+                  <div
+                    key={item.id}
+                    className={`px-4 py-3 flex items-start justify-between gap-3 transition-colors ${
+                      item.read ? 'opacity-80' : 'bg-emerald-500/[0.04]'
+                    }`}
                   >
-                    <div className="flex items-center gap-2 text-xs text-slate-400">
-                      {!item.read && <span className="text-emerald-400 font-semibold">New</span>}
-                      {item.symbol && (
-                        <span className="font-mono-num font-semibold text-slate-200">
-                          {item.symbol}
-                        </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (item.symbol && onSelectSymbol) {
+                          onSelectSymbol(item.symbol);
+                          setOpen(false);
+                        }
+                      }}
+                      className="text-left min-w-0 flex-1 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2 text-xs text-slate-400">
+                        {!item.read && <span className="text-emerald-400 font-semibold">New</span>}
+                        {tag && (
+                          <span className="font-mono-num font-semibold text-slate-200 uppercase text-[10px]">
+                            {tag}
+                          </span>
+                        )}
+                        {item.createdAt != null && (
+                          <>
+                            <span>·</span>
+                            <span>{fmtRelativeTime(item.createdAt)}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-sm font-medium text-slate-100 mt-0.5 leading-snug">
+                        {item.title}
+                      </div>
+                      {item.body && (
+                        <p className="text-xs text-slate-400 mt-1 line-clamp-2">{item.body}</p>
                       )}
-                      {item.createdAt && (
-                        <>
-                          <span>·</span>
-                          <span>{fmtRelativeTime(item.createdAt)}</span>
-                        </>
-                      )}
-                    </div>
-                    <div className="text-sm font-medium text-slate-100 mt-0.5 leading-snug">
-                      {item.title}
-                    </div>
-                    {item.body && (
-                      <p className="text-xs text-slate-400 mt-1 line-clamp-2">{item.body}</p>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(item.id)}
-                    aria-label="Delete notification"
-                    className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-white/5 shrink-0 cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(item.id)}
+                      aria-label="Delete notification"
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-white/5 shrink-0 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })
             )}
           </div>
         </div>

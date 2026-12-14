@@ -1,0 +1,1380 @@
+import { randomUUID } from "node:crypto";
+import { detectMarket } from "../market/detect.ts";
+import { getHistory, getQuote } from "../market/gateway.ts";
+import { fxSessions, marketClock } from "../market/time.ts";
+import type { AppRepo } from "../repo.ts";
+import {
+  checkPreTradeRisk,
+  FOREX_LEVERAGE,
+  fxPair,
+  getRiskQuoteProvider,
+  quoteCurrencyToUsd,
+  setRiskQuoteProvider,
+} from "../risk/manager.ts";
+import type { MarketKind, ProtectiveOrder } from "../types.ts";
+import { dispatchNotification } from "../alerts/service.ts";
+
+export const FEE_BPS = 2;
+export const SLIPPAGE_BPS = 2;
+export const DEFAULT_SPREAD_BPS: Record<string, number> = {
+  forex: 1.2,
+  crypto: 6.0,
+  us: 2.0,
+  a_share: 5.0,
+  hk: 6.0,
+  global: 4.0,
+};
+
+let historyProvider = (symbol: string, o: { days?: number; interval?: string; bars?: number }) =>
+  getHistory(symbol, o);
+let clockProvider: (market: MarketKind, now?: Date) => ReturnType<typeof marketClock> = marketClock;
+
+export function setPaperProviders(opts: {
+  quote?: typeof getQuote;
+  history?: typeof historyProvider;
+  clock?: typeof clockProvider;
+}) {
+  if (opts.quote) setRiskQuoteProvider(opts.quote);
+  if (opts.history) historyProvider = opts.history;
+  if (opts.clock) clockProvider = opts.clock;
+}
+
+interface PositionAccumulator {
+  qty: number;
+  avgPrice: number;
+  basis: number;
+  realized: number;
+  cashflow: number;
+  openedAt: number;
+  entryFeesUsd: number;
+}
+
+const emptyPosition = (): PositionAccumulator => ({
+  qty: 0,
+  avgPrice: 0,
+  basis: 0,
+  realized: 0,
+  cashflow: 0,
+  openedAt: 0,
+  entryFeesUsd: 0,
+});
+
+export function applyFill(
+  pos: PositionAccumulator,
+  side: "buy" | "sell",
+  qty: number,
+  price: number,
+  fee: number,
+  conv: number,
+  onMargin: boolean,
+  filledAt = Date.now(),
+  feeIsUsd = false,
+): {
+  closedQty: number;
+  grossPnlUsd: number;
+  feesUsd: number;
+  closedRealizedUsd: number;
+  entryPriceBeforeClose: number;
+} {
+  const signed = side === "buy" ? qty : -qty;
+  const feeUsd = feeIsUsd ? fee : fee * conv;
+  let profit = 0;
+  let closedQty = 0;
+  let allocEntryFee = 0;
+  let exitFeeShare = 0;
+  const entryPriceBeforeClose = pos.avgPrice;
+
+  if (pos.qty !== 0 && Math.sign(pos.qty) !== Math.sign(signed)) {
+    const absPos = Math.abs(pos.qty);
+    const closed = Math.min(absPos, qty);
+    closedQty = closed;
+    const closeRatio = closed / absPos;
+    const fillCloseRatio = closed / qty;
+    exitFeeShare = feeUsd * fillCloseRatio;
+    const openFeeShare = feeUsd - exitFeeShare;
+    allocEntryFee = pos.entryFeesUsd * closeRatio;
+    pos.entryFeesUsd -= allocEntryFee;
+
+    const direction = Math.sign(pos.qty);
+    profit = closed * (price - pos.avgPrice) * direction * conv;
+    // Book realized P&L ONLY on closed legs, net of allocated entry fee + closing leg fee.
+    // Opening entry fees remain attached to open positions until closed so realizedPnl === Journal sum.
+    pos.realized += profit - allocEntryFee - exitFeeShare;
+
+    const closedBasis = closeRatio * pos.basis;
+    pos.basis -= closedBasis;
+
+    // Cashflow for closing leg:
+    // - FX (onMargin) or closing a short (direction < 0): collateral held on margin; credit realized profit - exit fee
+    // - Closing a spot long (direction > 0, !onMargin): return sale proceeds (closedBasis + profit) - exit fee
+    if (onMargin || direction < 0) {
+      pos.cashflow += profit - exitFeeShare;
+    } else {
+      pos.cashflow += closed * price * conv - exitFeeShare;
+    }
+
+    if (qty > closed) {
+      const rem = qty - closed;
+      const newDir = -direction;
+      pos.avgPrice = price;
+      pos.openedAt = filledAt;
+      pos.entryFeesUsd = openFeeShare;
+      if (onMargin || newDir < 0) {
+        // Flipping into FX or a non-FX short: margined collateral, only deduct opening fee from cash
+        pos.basis = 0;
+        pos.cashflow -= openFeeShare;
+      } else {
+        // Flipping into a spot long: pay cash for the newly opened long leg
+        pos.basis = rem * price * conv;
+        pos.cashflow -= rem * price * conv + openFeeShare;
+      }
+    }
+  } else {
+    if (pos.qty === 0) pos.openedAt = filledAt;
+    pos.avgPrice = (Math.abs(pos.qty) * pos.avgPrice + qty * price) / (Math.abs(pos.qty) + qty);
+    pos.entryFeesUsd += feeUsd;
+
+    if (onMargin || signed < 0) {
+      // FX margin or non-FX short sale: short proceeds are held as collateral, never inflating free cash
+      pos.cashflow -= feeUsd;
+    } else {
+      // Spot long purchase
+      pos.basis += qty * price * conv;
+      pos.cashflow -= qty * price * conv + feeUsd;
+    }
+  }
+
+  pos.qty += signed;
+  if (Math.abs(pos.qty) < 1e-9) {
+    pos.qty = 0;
+    pos.avgPrice = 0;
+    pos.basis = 0;
+    pos.openedAt = 0;
+    pos.entryFeesUsd = 0;
+  }
+
+  const totalClosedFees = closedQty > 0 ? allocEntryFee + exitFeeShare : 0;
+  return {
+    closedQty,
+    grossPnlUsd: profit,
+    feesUsd: totalClosedFees,
+    closedRealizedUsd: closedQty > 0 ? profit - totalClosedFees : 0,
+    entryPriceBeforeClose,
+  };
+}
+
+type OrderRow = Awaited<ReturnType<AppRepo["listOrders"]>>[number];
+
+const byFillTime = (a: OrderRow, b: OrderRow) =>
+  (a.filledAt ?? a.createdAt) - (b.filledAt ?? b.createdAt);
+
+export async function computePositions(orders: OrderRow[]) {
+  const positions = new Map<string, PositionAccumulator>();
+  for (const o of [...orders].sort(byFillTime)) {
+    if (o.status !== "filled" || o.filledPrice == null) continue;
+    const pos = positions.get(o.symbol) ?? emptyPosition();
+    positions.set(o.symbol, pos);
+    const conv = (await quoteCurrencyToUsd(o.symbol, o.filledPrice).catch(() => null)) ?? 1;
+    applyFill(
+      pos,
+      o.side,
+      o.filledQty ?? o.qty,
+      o.filledPrice,
+      o.fee,
+      conv,
+      fxPair(o.symbol) !== null,
+      o.filledAt ?? o.createdAt,
+      o.feeCurrency === "USD",
+    );
+  }
+  return positions;
+}
+
+/**
+ * Replays filled orders for an account and returns exact gross/fees/net P&L per closing order ID,
+ * used to reconcile legacy Trade Journal rows whose gross_pnl_usd / fees_usd were previously null.
+ */
+export async function computeClosedOrderPnlMap(
+  orders: OrderRow[],
+): Promise<Map<string, { grossPnlUsd: number; feesUsd: number; netPnlUsd: number }>> {
+  const positions = new Map<string, PositionAccumulator>();
+  const map = new Map<string, { grossPnlUsd: number; feesUsd: number; netPnlUsd: number }>();
+  for (const o of [...orders].sort(byFillTime)) {
+    if (o.status !== "filled" || o.filledPrice == null) continue;
+    const pos = positions.get(o.symbol) ?? emptyPosition();
+    positions.set(o.symbol, pos);
+    const conv = (await quoteCurrencyToUsd(o.symbol, o.filledPrice).catch(() => null)) ?? 1;
+    const info = applyFill(
+      pos,
+      o.side,
+      o.filledQty ?? o.qty,
+      o.filledPrice,
+      o.fee,
+      conv,
+      fxPair(o.symbol) !== null,
+      o.filledAt ?? o.createdAt,
+      o.feeCurrency === "USD",
+    );
+    if (info.closedQty > 0) {
+      map.set(o.id, {
+        grossPnlUsd: Math.round(info.grossPnlUsd * 10000) / 10000,
+        feesUsd: Math.round(info.feesUsd * 10000) / 10000,
+        netPnlUsd: Math.round(info.closedRealizedUsd * 10000) / 10000,
+      });
+    }
+  }
+  return map;
+}
+
+const fallbackConversion = (symbol: string, price: number): number => {
+  const pair = fxPair(symbol);
+  return pair && pair.base === "USD" && price > 0 ? 1 / price : 1;
+};
+
+export async function snapshotFromAccount(
+  account: NonNullable<Awaited<ReturnType<AppRepo["getAccount"]>>>,
+  orders: OrderRow[],
+  protectiveOrders: ProtectiveOrder[] = [],
+) {
+  const positions = await computePositions(orders);
+  const open = [...positions].filter(([, p]) => p.qty !== 0);
+  const live = new Map<string, number>();
+  const qp = getRiskQuoteProvider();
+
+  await Promise.all(
+    open.map(async ([symbol]) => {
+      try {
+        live.set(symbol, (await qp(symbol, { fresh: true })).price);
+      } catch {
+        // fallback to avgPrice
+      }
+    }),
+  );
+
+  let realizedTotal = 0;
+  let openEntryFeesTotal = 0;
+  let cash = account.startingCash;
+  let forexNotional = 0;
+  let shortNotional = 0;
+  let openValue = 0;
+  const outPositions: Array<{
+    symbol: string;
+    market: string;
+    qty: number;
+    avgCost: number;
+    lastPrice: number;
+    marketValue: number;
+    unrealizedPnl: number;
+    unrealizedPct: number;
+    openEntryFeesUsd: number;
+    openedAt: number;
+  }> = [];
+
+  for (const [symbol, pos] of positions) {
+    realizedTotal += pos.realized;
+    cash += pos.cashflow;
+    if (!pos.qty) continue;
+    openEntryFeesTotal += pos.entryFeesUsd;
+    const price = live.get(symbol) ?? pos.avgPrice;
+    const conv =
+      (await quoteCurrencyToUsd(symbol, price).catch(() => null)) ??
+      fallbackConversion(symbol, price);
+    const notional = Math.abs(pos.qty) * price * conv;
+    const isFx = fxPair(symbol) !== null;
+    const isShort = !isFx && pos.qty < 0;
+    const isMargined = isFx || isShort;
+    const unrealizedPnl = isMargined
+      ? pos.qty * (price - pos.avgPrice) * conv
+      : pos.qty * price * conv - pos.basis;
+    openValue += isMargined ? unrealizedPnl : pos.basis + unrealizedPnl;
+    if (isFx) forexNotional += notional;
+    if (isShort) shortNotional += notional;
+    outPositions.push({
+      symbol,
+      market: detectMarket(symbol).market,
+      qty: pos.qty,
+      avgCost: pos.avgPrice,
+      lastPrice: price,
+      marketValue: notional,
+      unrealizedPnl,
+      unrealizedPct: notional > 0 ? (unrealizedPnl / notional) * 100 : 0,
+      openEntryFeesUsd: pos.entryFeesUsd,
+      openedAt: pos.openedAt,
+    });
+  }
+
+  const nav = cash + openValue;
+  const marginUsed = forexNotional / FOREX_LEVERAGE + shortNotional * 0.5;
+  const marginLevelPct = marginUsed > 0 ? (nav / marginUsed) * 100 : null;
+  const activeProtective = protectiveOrders.filter((p) => p.status === "active");
+
+  return {
+    id: account.id,
+    name: account.name,
+    baseCurrency: account.baseCurrency,
+    cash,
+    startingCash: account.startingCash,
+    positions: outPositions.sort((a, b) => b.marketValue - a.marketValue),
+    protectiveOrders: activeProtective,
+    nav,
+    totalPnl: nav - account.startingCash,
+    totalPnlPct: account.startingCash > 0 ? ((nav - account.startingCash) / account.startingCash) * 100 : 0,
+    openOrders: orders.filter((o) => o.status === "pending").length,
+    realizedPnl: realizedTotal,
+    openEntryFeesUsd: openEntryFeesTotal,
+    forexNotional,
+    marginUsed,
+    freeMargin: Math.max(0, nav - marginUsed),
+    marginLevelPct,
+    leverage: nav > 0 ? (forexNotional + shortNotional) / nav : null,
+  };
+}
+
+export async function getAccountSnapshot(store: AppRepo, accountId: string) {
+  const account = await store.getAccount(accountId);
+  if (!account) return null;
+  const [orders, protective] = await Promise.all([
+    store.listOrders(accountId),
+    store.listProtectiveOrders(accountId, true),
+  ]);
+  return snapshotFromAccount(account, orders, protective);
+}
+
+function estimateSpreadAndSlippage(
+  market: string,
+  side: "buy" | "sell",
+  refPrice: number,
+  qty: number,
+  bid?: number | null,
+  ask?: number | null,
+): { executionPrice: number; spreadCostPerUnit: number; slippagePerUnit: number } {
+  let halfSpread = refPrice * ((DEFAULT_SPREAD_BPS[market] ?? 4) / 20_000);
+  if (bid != null && ask != null && ask > bid && bid > 0) {
+    halfSpread = Math.min(refPrice * 0.01, (ask - bid) / 2);
+  }
+  const notionalApprox = qty * refPrice;
+  const sizeImpactBps = notionalApprox > 250_000 ? 4 : notionalApprox > 50_000 ? 2 : 0;
+  const slipFraction = (SLIPPAGE_BPS + sizeImpactBps) / 10_000;
+  const slippagePerUnit = refPrice * slipFraction;
+  const dir = side === "buy" ? 1 : -1;
+  const executionPrice = refPrice + dir * (halfSpread + slippagePerUnit);
+  return {
+    executionPrice,
+    spreadCostPerUnit: halfSpread,
+    slippagePerUnit,
+  };
+}
+
+async function bookFill(
+  store: AppRepo,
+  order: OrderRow,
+  price: number,
+  meta: {
+    slippageCostUsd?: number;
+    spreadCostUsd?: number;
+    exitReason?: string | null;
+    protectiveOrderId?: string | null;
+    stopLossForJournal?: number | null;
+  } = {},
+) {
+  const conv = (await quoteCurrencyToUsd(order.symbol, price).catch(() => null)) ?? 1;
+  // Always compute and persist commission fees in account base USD (BUG-26)
+  const feeUsd = price * order.qty * conv * (FEE_BPS / 10_000);
+  const others = (await store.listOrders(order.accountId)).filter((o) => o.id !== order.id);
+  const pos = (await computePositions(others)).get(order.symbol) ?? emptyPosition();
+  const openedAtBeforeClose = pos.openedAt;
+  const before = pos.cashflow;
+  const filledAt = Date.now();
+  const fillInfo = applyFill(
+    pos,
+    order.side,
+    order.qty,
+    price,
+    feeUsd,
+    conv,
+    fxPair(order.symbol) !== null,
+    filledAt,
+    true,
+  );
+
+  let rMultiple: number | null = null;
+  if (fillInfo.closedQty > 0 && meta.stopLossForJournal) {
+    const riskPerUnit = Math.abs(fillInfo.entryPriceBeforeClose - meta.stopLossForJournal);
+    if (riskPerUnit > 0) {
+      const closedSign = order.side === "sell" ? 1 : -1;
+      rMultiple =
+        ((price - fillInfo.entryPriceBeforeClose) * closedSign) / riskPerUnit;
+    }
+  }
+
+  const ok = await store.fillOrder(order.id, {
+    filledPrice: price,
+    filledQty: order.qty,
+    fee: feeUsd,
+    feeCurrency: "USD",
+    slippage: meta.slippageCostUsd ?? 0,
+    spreadCost: meta.spreadCostUsd ?? 0,
+    exitReason: meta.exitReason ?? null,
+    rMultiple,
+    filledAt,
+  });
+  if (!ok) return { fee: 0, filled: false, rMultiple: null, closedQty: 0 };
+
+  await store.updateCash(order.accountId, pos.cashflow - before);
+
+  // Atomically cancel any remaining SL/TP/trailing triggers when a manual close flattens the position (BUG-07)
+  if (!meta.protectiveOrderId && fillInfo.closedQty > 0 && Math.abs(pos.qty) < 1e-9) {
+    await store.cancelProtectiveOrdersForSymbol(order.accountId, order.symbol).catch(() => null);
+  }
+
+  // Auto-log closed positions into the Trade Journal with Gross / Fees / Net breakdown (BUG-18)
+  if (fillInfo.closedQty > 0) {
+    const activeSessions = fxSessions(new Date(filledAt))
+      .filter((s) => s.open)
+      .map((s) => s.name)
+      .join("+");
+    const grossRounded = Math.round(fillInfo.grossPnlUsd * 100) / 100;
+    const feesRounded = Math.round(fillInfo.feesUsd * 100) / 100;
+    const netRounded = Math.round((fillInfo.grossPnlUsd - fillInfo.feesUsd) * 100) / 100;
+    await store
+      .insertJournalEntry({
+        accountId: order.accountId,
+        orderId: order.id,
+        symbol: order.symbol,
+        market: order.market,
+        side: order.side === "sell" ? "buy" : "sell", // original trade direction
+        qty: fillInfo.closedQty,
+        entryPrice: fillInfo.entryPriceBeforeClose,
+        exitPrice: price,
+        grossPnlUsd: grossRounded,
+        feesUsd: feesRounded,
+        pnlUsd: netRounded,
+        rMultiple: rMultiple != null ? Math.round(rMultiple * 100) / 100 : null,
+        strategyTag: order.source ?? "paper",
+        setupTag: meta.exitReason ?? null,
+        sessionLabel: activeSessions || "Regular",
+        emotion: null,
+        mistakes: [],
+        notes: order.note ?? (meta.exitReason ? `Auto-logged (${meta.exitReason})` : null),
+        openedAt: openedAtBeforeClose || order.createdAt,
+        closedAt: filledAt,
+      })
+      .catch(() => null);
+  }
+
+  return {
+    fee: feeUsd,
+    filled: true,
+    rMultiple,
+    closedQty: fillInfo.closedQty,
+    closedRealizedUsd: fillInfo.closedRealizedUsd,
+  };
+}
+
+async function attachProtectiveOrdersForOrder(
+  store: AppRepo,
+  input: {
+    accountId: string;
+    orderId: string;
+    symbol: string;
+    side: "buy" | "sell";
+    qty: number;
+    fillPrice: number;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    trailingStopPct?: number | null;
+  },
+): Promise<ProtectiveOrder[]> {
+  const created: ProtectiveOrder[] = [];
+  const exitSide: "buy" | "sell" = input.side === "buy" ? "sell" : "buy";
+  const hasSl = input.stopLoss != null && Number.isFinite(input.stopLoss) && input.stopLoss > 0;
+  const hasTp =
+    input.takeProfit != null && Number.isFinite(input.takeProfit) && input.takeProfit > 0;
+  const hasTrail =
+    input.trailingStopPct != null && Number.isFinite(input.trailingStopPct) && input.trailingStopPct > 0;
+  const ocoGroupId = (hasSl || hasTrail) && hasTp ? `oco_${randomUUID().slice(0, 8)}` : null;
+
+  if (hasSl) {
+    created.push(
+      await store.createProtectiveOrder({
+        accountId: input.accountId,
+        symbol: input.symbol,
+        side: exitSide,
+        kind: hasTrail ? "trailing_stop" : "sl",
+        qty: input.qty,
+        triggerPrice: input.stopLoss as number,
+        trailDistance: hasTrail
+          ? Math.abs(input.fillPrice * ((input.trailingStopPct as number) / 100))
+          : null,
+        highWaterMark: input.fillPrice,
+        ocoGroupId,
+        parentOrderId: input.orderId,
+        note: "Attached stop-loss",
+      }),
+    );
+  } else if (hasTrail) {
+    const dist = input.fillPrice * ((input.trailingStopPct as number) / 100);
+    const trigger = input.side === "buy" ? input.fillPrice - dist : input.fillPrice + dist;
+    created.push(
+      await store.createProtectiveOrder({
+        accountId: input.accountId,
+        symbol: input.symbol,
+        side: exitSide,
+        kind: "trailing_stop",
+        qty: input.qty,
+        triggerPrice: trigger,
+        trailDistance: dist,
+        highWaterMark: input.fillPrice,
+        ocoGroupId,
+        parentOrderId: input.orderId,
+        note: `Trailing stop (${input.trailingStopPct}%)`,
+      }),
+    );
+  }
+
+  if (hasTp) {
+    created.push(
+      await store.createProtectiveOrder({
+        accountId: input.accountId,
+        symbol: input.symbol,
+        side: exitSide,
+        kind: "tp",
+        qty: input.qty,
+        triggerPrice: input.takeProfit as number,
+        ocoGroupId,
+        parentOrderId: input.orderId,
+        note: "Attached take-profit",
+      }),
+    );
+  }
+
+  return created;
+}
+
+export interface PlacePaperOrderInput {
+  accountId: string;
+  symbol: string;
+  side: "buy" | "sell";
+  type: "market" | "limit" | "stop_market" | "stop_limit";
+  qty: number;
+  limitPrice?: number;
+  stopPrice?: number;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  trailingStopPct?: number | null;
+  breakevenTriggerPct?: number | null;
+  note?: string;
+  source?: string;
+  allowUnprotected?: boolean;
+  bypassRiskCheck?: boolean;
+}
+
+export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInput) {
+  const blocked = await store.isTradingBlocked();
+  if (blocked.blocked) {
+    return { ok: false, message: blocked.reason ?? "Trading is currently blocked." };
+  }
+
+  const account = await store.getAccount(input.accountId);
+  if (!account) return { ok: false, message: "Account not found" };
+  if (!(input.qty > 0) || !Number.isFinite(input.qty)) {
+    return { ok: false, message: "Quantity must be a positive number" };
+  }
+
+  const detected = detectMarket(input.symbol);
+  const symbol = detected.canonical;
+  const pair = fxPair(symbol);
+  const clk = clockProvider(detected.market);
+
+  if (input.type === "limit" && !(input.limitPrice && input.limitPrice > 0)) {
+    return { ok: false, message: "Limit orders require a positive limit price" };
+  }
+  if (
+    (input.type === "stop_market" || input.type === "stop_limit") &&
+    !(input.stopPrice && input.stopPrice > 0)
+  ) {
+    return { ok: false, message: "Stop orders require a positive stop trigger price" };
+  }
+  if (input.type === "stop_limit" && !(input.limitPrice && input.limitPrice > 0)) {
+    return { ok: false, message: "Stop-limit orders require both a stop trigger price and a limit price" };
+  }
+
+  // Block market orders when market session is closed (BUG-30)
+  if (input.type === "market" && !clk.open && !input.bypassRiskCheck) {
+    return {
+      ok: false,
+      message: `Market closed (${clk.label}): market orders for ${symbol} cannot execute while the session is closed. Place a pending limit or stop order instead.`,
+    };
+  }
+
+  const qp = getRiskQuoteProvider();
+  let quote: Awaited<ReturnType<typeof qp>>;
+  try {
+    quote = await qp(symbol, { fresh: true });
+  } catch (e) {
+    return {
+      ok: false,
+      message: `No price is available for ${symbol} (${e instanceof Error ? e.message : "data source unavailable"})`,
+    };
+  }
+
+  const livePrice = quote.price;
+
+  // Validate stop trigger side relative to live price so breakout stops cannot be inverted
+  if (input.type === "stop_market" || input.type === "stop_limit") {
+    const sp = input.stopPrice as number;
+    if (input.side === "buy" && sp <= livePrice) {
+      return {
+        ok: false,
+        message: `Invalid BUY stop: stop trigger (${fmtPrice(sp, pair)}) must be above live price (${fmtPrice(livePrice, pair)}). Use a Limit order to buy below market.`,
+      };
+    }
+    if (input.side === "sell" && sp >= livePrice) {
+      return {
+        ok: false,
+        message: `Invalid SELL stop: stop trigger (${fmtPrice(sp, pair)}) must be below live price (${fmtPrice(livePrice, pair)}). Use a Limit order to sell above market.`,
+      };
+    }
+  }
+
+  const refPrice =
+    input.type === "limit"
+      ? (input.limitPrice as number)
+      : input.type === "stop_limit"
+        ? (input.limitPrice as number)
+        : input.type === "stop_market"
+          ? (input.stopPrice as number)
+          : livePrice;
+  const conv = (await quoteCurrencyToUsd(symbol, refPrice).catch(() => null)) ?? null;
+  if (conv == null) {
+    return {
+      ok: false,
+      message: `Paper trading cannot value ${symbol}: its quote currency has no USD rate`,
+    };
+  }
+
+  const orders = await store.listOrders(input.accountId);
+  const protective = await store.listProtectiveOrders(input.accountId, true);
+  const snapshot = await snapshotFromAccount(account, orders, protective);
+
+  const held = snapshot.positions.find((p) => p.symbol === symbol)?.qty ?? 0;
+  const signedQty = input.side === "buy" ? input.qty : -input.qty;
+  const isClosingOnly =
+    held !== 0 &&
+    Math.sign(held) !== Math.sign(signedQty) &&
+    input.qty <= Math.abs(held) + 1e-9;
+
+  // Mandatory SL & TP validation on opening/increasing orders (BUG-09)
+  const hasSl = input.stopLoss != null && Number.isFinite(input.stopLoss) && input.stopLoss > 0;
+  const hasTp =
+    input.takeProfit != null && Number.isFinite(input.takeProfit) && input.takeProfit > 0;
+  const hasTrail =
+    input.trailingStopPct != null &&
+    Number.isFinite(input.trailingStopPct) &&
+    input.trailingStopPct > 0;
+
+  if (!isClosingOnly && !input.bypassRiskCheck) {
+    if (hasSl) {
+      const sl = input.stopLoss as number;
+      if (input.side === "buy" && sl >= refPrice) {
+        return {
+          ok: false,
+          message: `Invalid stop-loss: BUY stop-loss (${sl}) must be below entry (${refPrice}).`,
+        };
+      }
+      if (input.side === "sell" && sl <= refPrice) {
+        return {
+          ok: false,
+          message: `Invalid stop-loss: SELL stop-loss (${sl}) must be above entry (${refPrice}).`,
+        };
+      }
+    }
+    if (hasTp) {
+      const tp = input.takeProfit as number;
+      if (input.side === "buy" && tp <= refPrice) {
+        return {
+          ok: false,
+          message: `Invalid take-profit: BUY take-profit (${tp}) must be above entry (${refPrice}).`,
+        };
+      }
+      if (input.side === "sell" && tp >= refPrice) {
+        return {
+          ok: false,
+          message: `Invalid take-profit: SELL take-profit (${tp}) must be below entry (${refPrice}).`,
+        };
+      }
+    }
+    if (!input.allowUnprotected && (!(hasSl || hasTrail) || !hasTp)) {
+      return {
+        ok: false,
+        message:
+          "Stop-loss (or trailing stop) and take-profit are required on opening orders. Set valid SL/TP levels or explicitly confirm paper-only unprotected override.",
+      };
+    }
+  }
+
+  // Check Risk Limits hard gate unless bypassed by internal protective/stop-out close
+  if (!input.bypassRiskCheck) {
+    const limits = await store.getRiskLimits();
+    const todayStart = new Date();
+    todayStart.setUTCHours(0, 0, 0, 0);
+    const todayRealized = (await store.listJournal(200))
+      .filter((j) => (j.closedAt ?? 0) >= todayStart.getTime())
+      .reduce((s, j) => s + (j.pnlUsd ?? 0), 0);
+
+    const riskCheck = checkPreTradeRisk({
+      limits,
+      snapshot,
+      todayRealizedPnlUsd: todayRealized,
+      peakNavUsd: Math.max(snapshot.nav, account.startingCash),
+      symbol,
+      side: input.side,
+      qty: input.qty,
+      price: refPrice,
+      convToUsd: conv,
+      stopLoss: input.stopLoss,
+    });
+    if (!riskCheck.allowed) {
+      return {
+        ok: false,
+        message: `Risk limit blocked order: ${riskCheck.reasons[0]}`,
+        riskReasons: riskCheck.reasons,
+      };
+    }
+  }
+
+  if (pair) {
+    const after = Math.abs(held + signedQty) * refPrice * conv;
+    const exposure = snapshot.forexNotional - Math.abs(held) * refPrice * conv + after;
+    const maximum = Math.max(snapshot.nav, 0) * FOREX_LEVERAGE;
+    if (exposure > maximum + 1e-6) {
+      return {
+        ok: false,
+        message: `Forex exposure limit: order would take FX notional to ${usd(exposure)} vs maximum ${usd(maximum)} (${FOREX_LEVERAGE}x equity)`,
+      };
+    }
+  } else if (input.side === "buy") {
+    if (held >= 0) {
+      const cost = input.qty * refPrice * (1 + (SLIPPAGE_BPS + FEE_BPS) / 10_000) * conv;
+      if (cost > snapshot.cash + 1e-6) {
+        return {
+          ok: false,
+          message: `Insufficient cash: need ${usd(cost)}, have ${usd(snapshot.cash)}`,
+        };
+      }
+    }
+  } else if (input.side === "sell") {
+    // Allow shorting if margin equity covers 50% initial requirement for non-FX shorts
+    if (held <= 0) {
+      const shortNotional = input.qty * refPrice * conv;
+      const maxShortNotional = Math.max(snapshot.nav, 0) * 4;
+      if (shortNotional > maxShortNotional) {
+        return {
+          ok: false,
+          message: `Short margin cap exceeded: ${usd(shortNotional)} vs max ${usd(maxShortNotional)}`,
+        };
+      }
+    }
+  }
+
+  const orderNote =
+    !isClosingOnly && input.allowUnprotected && (!(hasSl || hasTrail) || !hasTp)
+      ? `${input.note ? `${input.note} | ` : ""}[UNPROTECTED OVERRIDE]`
+      : input.note ?? null;
+
+  const order = await store.createOrder({
+    accountId: input.accountId,
+    symbol,
+    market: detected.market,
+    side: input.side,
+    type: input.type,
+    qty: input.qty,
+    limitPrice: input.limitPrice ?? null,
+    stopPrice: input.stopPrice ?? null,
+    attachedStopLoss: hasSl ? (input.stopLoss as number) : null,
+    attachedTakeProfit: hasTp ? (input.takeProfit as number) : null,
+    attachedTrailingStopPct: hasTrail ? (input.trailingStopPct as number) : null,
+    note: orderNote,
+    source: input.source ?? "manual",
+  });
+
+  const attachProtective = (fillPrice: number) =>
+    attachProtectiveOrdersForOrder(store, {
+      accountId: input.accountId,
+      orderId: order.id,
+      symbol,
+      side: input.side,
+      qty: input.qty,
+      fillPrice,
+      stopLoss: input.stopLoss,
+      takeProfit: input.takeProfit,
+      trailingStopPct: input.trailingStopPct,
+    });
+
+  if (input.type === "stop_market" || input.type === "stop_limit") {
+    const sp = input.stopPrice as number;
+    const typeLabel = input.type === "stop_limit" ? "Stop-Limit" : "Stop";
+    const priceDesc =
+      input.type === "stop_limit"
+        ? `trigger ${fmtPrice(sp, pair)} → limit ${fmtPrice(input.limitPrice as number, pair)}`
+        : `trigger ${fmtPrice(sp, pair)}`;
+    const msg = !clk.open
+      ? `Market closed (${clk.label}): ${typeLabel} ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} (${priceDesc}) queued as pending until market reopens`
+      : `${typeLabel} ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} (${priceDesc}) is pending`;
+    await dispatchNotification(store, {
+      category: "paper_fill",
+      title: `Pending ${typeLabel}: ${input.side.toUpperCase()} ${symbol}`,
+      body: `${describe(symbol, input.qty, pair)} (${priceDesc})`,
+      refId: order.id,
+    }).catch(() => null);
+    return {
+      ok: true,
+      message: msg,
+      orderId: order.id,
+      marketClosed: !clk.open,
+    };
+  }
+
+  if (input.type === "limit") {
+    // Never fill limit orders when the market is closed (BUG-30)
+    if (!clk.open) {
+      await dispatchNotification(store, {
+        category: "paper_fill",
+        title: `Pending limit queued: ${input.side.toUpperCase()} ${symbol}`,
+        body: `${describe(symbol, input.qty, pair)} @ ${fmtPrice(refPrice, pair)} (queued while market closed)`,
+        refId: order.id,
+      }).catch(() => null);
+      return {
+        ok: true,
+        message: `Market closed (${clk.label}): Limit ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} @ ${fmtPrice(refPrice, pair)} queued as pending until market reopens`,
+        orderId: order.id,
+        marketClosed: true,
+      };
+    }
+    const marketable = input.side === "buy" ? livePrice <= refPrice : livePrice >= refPrice;
+    if (!marketable) {
+      await dispatchNotification(store, {
+        category: "paper_fill",
+        title: `Pending limit placed: ${input.side.toUpperCase()} ${symbol}`,
+        body: `${describe(symbol, input.qty, pair)} @ ${fmtPrice(refPrice, pair)}`,
+        refId: order.id,
+      }).catch(() => null);
+      return {
+        ok: true,
+        message: `Limit ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} @ ${fmtPrice(refPrice, pair)} is pending`,
+        orderId: order.id,
+      };
+    }
+    const est = estimateSpreadAndSlippage(
+      detected.market,
+      input.side,
+      livePrice,
+      input.qty,
+      quote.bid,
+      quote.ask,
+    );
+    const fillPrice =
+      input.side === "buy"
+        ? Math.min(est.executionPrice, refPrice)
+        : Math.max(est.executionPrice, refPrice);
+    const booked = await bookFill(store, order, fillPrice, {
+      spreadCostUsd: est.spreadCostPerUnit * input.qty * conv,
+      slippageCostUsd: est.slippagePerUnit * input.qty * conv,
+    });
+    if (!booked.filled) {
+      return { ok: false, message: `The limit order for ${symbol} could not be filled` };
+    }
+    const attached = await attachProtective(fillPrice);
+    const limitRealized = booked.closedRealizedUsd ?? 0;
+    const pnlText =
+      booked.closedQty > 0
+        ? ` · Realized P&L ${limitRealized >= 0 ? "+" : "-"}$${Math.abs(limitRealized).toFixed(2)}`
+        : "";
+    await dispatchNotification(store, {
+      category: "paper_fill",
+      title: `Paper fill: ${input.side.toUpperCase()} ${symbol}`,
+      body: `Filled ${describe(symbol, input.qty, pair)} @ ${fmtPrice(fillPrice, pair)}${pnlText}`,
+      refId: order.id,
+    }).catch(() => null);
+    return {
+      ok: true,
+      message: `Limit ${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} filled @ ${fmtPrice(fillPrice, pair)} — fee ${usd(booked.fee)}`,
+      orderId: order.id,
+      protectiveOrders: attached,
+      fill: { price: fillPrice, qty: input.qty, fee: booked.fee },
+    };
+  }
+
+  const est = estimateSpreadAndSlippage(
+    detected.market,
+    input.side,
+    refPrice,
+    input.qty,
+    quote.bid,
+    quote.ask,
+  );
+  const booked = await bookFill(store, order, est.executionPrice, {
+    spreadCostUsd: est.spreadCostPerUnit * input.qty * conv,
+    slippageCostUsd: est.slippagePerUnit * input.qty * conv,
+  });
+  if (!booked.filled) {
+    return { ok: false, message: `The order for ${symbol} could not be filled` };
+  }
+  const attached = await attachProtective(est.executionPrice);
+  const mktRealized = booked.closedRealizedUsd ?? 0;
+  const pnlText =
+    booked.closedQty > 0
+      ? ` · Realized P&L ${mktRealized >= 0 ? "+" : "-"}$${Math.abs(mktRealized).toFixed(2)}`
+      : "";
+  await dispatchNotification(store, {
+    category: "paper_fill",
+    title: booked.closedQty > 0 ? `Position closed: ${symbol}` : `Paper fill: ${input.side.toUpperCase()} ${symbol}`,
+    body: `Filled ${describe(symbol, input.qty, pair)} @ ${fmtPrice(est.executionPrice, pair)}${pnlText}`,
+    refId: order.id,
+  }).catch(() => null);
+
+  return {
+    ok: true,
+    message: `${input.side.toUpperCase()} ${describe(symbol, input.qty, pair)} filled @ ${fmtPrice(est.executionPrice, pair)} — fee ${usd(booked.fee)}`,
+    orderId: order.id,
+    protectiveOrders: attached,
+    fill: { price: est.executionPrice, qty: input.qty, fee: booked.fee },
+  };
+}
+
+export async function refreshLimitOrders(store: AppRepo, accountId: string): Promise<number> {
+  const blocked = await store.isTradingBlocked();
+  if (blocked.blocked) return 0;
+  const account = await store.getAccount(accountId);
+  if (!account) return 0;
+
+  const qp = getRiskQuoteProvider();
+  let filled = 0;
+
+  for (const order of await store.listPendingLimitOrders(accountId)) {
+    // Skip orders for closed markets (BUG-30)
+    const clk = clockProvider(order.market as MarketKind);
+    if (!clk.open) continue;
+
+    let quote: Awaited<ReturnType<typeof qp>>;
+    try {
+      quote = await qp(order.symbol, { fresh: true });
+    } catch {
+      continue;
+    }
+    const price = quote.price;
+    if (!(price > 0)) continue;
+
+    let fillPrice: number | null = null;
+    let spreadCostUsd = 0;
+    let slippageCostUsd = 0;
+    const convEst = (await quoteCurrencyToUsd(order.symbol, price).catch(() => null)) ?? 1;
+
+    if (order.type === "limit") {
+      const limit = order.limitPrice ?? 0;
+      if (!(limit > 0)) continue;
+      if (!(order.side === "buy" ? price <= limit : price >= limit)) continue;
+      fillPrice = limit;
+    } else if (order.type === "stop_market") {
+      const sp = order.stopPrice ?? 0;
+      if (!(sp > 0)) continue;
+      const triggered = order.side === "buy" ? price >= sp : price <= sp;
+      if (!triggered) continue;
+      const est = estimateSpreadAndSlippage(
+        order.market,
+        order.side,
+        price,
+        order.qty,
+        quote.bid,
+        quote.ask,
+      );
+      fillPrice = est.executionPrice;
+      spreadCostUsd = est.spreadCostPerUnit * order.qty * convEst;
+      slippageCostUsd = est.slippagePerUnit * order.qty * convEst;
+    } else if (order.type === "stop_limit") {
+      const sp = order.stopPrice ?? 0;
+      const lim = order.limitPrice ?? 0;
+      if (!(sp > 0) || !(lim > 0)) continue;
+      const triggered = order.side === "buy" ? price >= sp : price <= sp;
+      if (!triggered) continue;
+      const limitSatisfied = order.side === "buy" ? price <= lim : price >= lim;
+      if (!limitSatisfied) {
+        // Stop triggered, convert to resting limit order at limitPrice so it fills on pullback.
+        const nextNote = `${order.note ? `${order.note} | ` : ""}[Stop ${sp} triggered -> active limit ${lim}]`;
+        await store.updatePendingOrder(order.id, { type: "limit", note: nextNote });
+        await dispatchNotification(store, {
+          category: "paper_fill",
+          title: `Stop-Limit triggered: ${order.side.toUpperCase()} ${order.symbol}`,
+          body: `Stop ${sp} hit — resting as limit @ ${lim}`,
+          refId: order.id,
+        }).catch(() => null);
+        continue;
+      }
+      const est = estimateSpreadAndSlippage(
+        order.market,
+        order.side,
+        price,
+        order.qty,
+        quote.bid,
+        quote.ask,
+      );
+      fillPrice =
+        order.side === "buy"
+          ? Math.min(est.executionPrice, lim)
+          : Math.max(est.executionPrice, lim);
+      spreadCostUsd = est.spreadCostPerUnit * order.qty * convEst;
+      slippageCostUsd = est.slippagePerUnit * order.qty * convEst;
+    } else {
+      continue;
+    }
+
+    if (fillPrice == null || !(fillPrice > 0)) continue;
+
+    const conv = (await quoteCurrencyToUsd(order.symbol, fillPrice).catch(() => null)) ?? 1;
+    if (!fxPair(order.symbol) && order.side === "buy") {
+      const snap = await snapshotFromAccount(account, await store.listOrders(accountId));
+      const cost = fillPrice * order.qty * (1 + FEE_BPS / 10_000) * conv;
+      if (cost > snap.cash) continue;
+    }
+    const booked = await bookFill(store, order, fillPrice, { spreadCostUsd, slippageCostUsd });
+    if (booked.filled) {
+      filled++;
+      if (
+        order.attachedStopLoss != null ||
+        order.attachedTakeProfit != null ||
+        order.attachedTrailingStopPct != null
+      ) {
+        await attachProtectiveOrdersForOrder(store, {
+          accountId,
+          orderId: order.id,
+          symbol: order.symbol,
+          side: order.side,
+          qty: order.qty,
+          fillPrice,
+          stopLoss: order.attachedStopLoss,
+          takeProfit: order.attachedTakeProfit,
+          trailingStopPct: order.attachedTrailingStopPct,
+        }).catch(() => null);
+      }
+      const typeLabel =
+        order.type === "stop_market"
+          ? "Stop"
+          : order.type === "stop_limit"
+            ? "Stop-Limit"
+            : "Limit";
+      await dispatchNotification(store, {
+        category: "paper_fill",
+        title: `Pending ${typeLabel} filled: ${order.side.toUpperCase()} ${order.symbol}`,
+        body: `Filled ${order.qty} ${order.symbol} @ ${fillPrice}`,
+        refId: order.id,
+      }).catch(() => null);
+    }
+  }
+  return filled;
+}
+
+export async function evaluateProtectiveOrders(
+  store: AppRepo,
+  accountId: string,
+): Promise<{ triggered: number; stopOuts: number }> {
+  const account = await store.getAccount(accountId);
+  if (!account) return { triggered: 0, stopOuts: 0 };
+
+  const active = await store.listProtectiveOrders(accountId, true);
+  const qp = getRiskQuoteProvider();
+  let triggered = 0;
+
+  // Fetch current positions & live quotes once per symbol
+  const orders = await store.listOrders(accountId);
+  const positions = await computePositions(orders);
+  const quotes = new Map<string, number>();
+
+  for (const po of active) {
+    if (!quotes.has(po.symbol)) {
+      try {
+        quotes.set(po.symbol, (await qp(po.symbol, { fresh: true })).price);
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  for (const po of active) {
+    // Re-check status in case an OCO sibling just canceled it
+    const currentList = await store.listProtectiveOrders(accountId, true);
+    const livePo = currentList.find((x) => x.id === po.id);
+    if (!livePo || livePo.status !== "active") continue;
+
+    const price = quotes.get(po.symbol);
+    if (price == null || !(price > 0)) continue;
+
+    const pos = positions.get(po.symbol);
+    if (!pos || Math.abs(pos.qty) < 1e-9) {
+      await store.updateProtectiveOrder(po.id, { status: "canceled" });
+      continue;
+    }
+
+    const closingLong = po.side === "sell";
+    let triggerPrice = po.triggerPrice;
+
+    // Ratchet trailing stop if price moved favorably
+    if (po.kind === "trailing_stop" && po.trailDistance && po.trailDistance > 0) {
+      const hwm = po.highWaterMark ?? price;
+      if (closingLong && price > hwm) {
+        const nextTrigger = price - po.trailDistance;
+        if (nextTrigger > triggerPrice) {
+          triggerPrice = nextTrigger;
+          await store.updateProtectiveOrder(po.id, {
+            highWaterMark: price,
+            triggerPrice: nextTrigger,
+          });
+        }
+      } else if (!closingLong && price < hwm) {
+        const nextTrigger = price + po.trailDistance;
+        if (nextTrigger < triggerPrice) {
+          triggerPrice = nextTrigger;
+          await store.updateProtectiveOrder(po.id, {
+            highWaterMark: price,
+            triggerPrice: nextTrigger,
+          });
+        }
+      }
+    }
+
+    const isSlLike =
+      po.kind === "sl" || po.kind === "trailing_stop" || po.kind === "breakeven";
+    const hit = isSlLike
+      ? closingLong
+        ? price <= triggerPrice
+        : price >= triggerPrice
+      : closingLong
+        ? price >= triggerPrice
+        : price <= triggerPrice;
+
+    if (!hit) continue;
+
+    const closeQty = Math.min(po.qty, Math.abs(pos.qty));
+    const exitOrder = await store.createOrder({
+      accountId,
+      symbol: po.symbol,
+      market: detectMarket(po.symbol).market,
+      side: po.side,
+      type: "market",
+      qty: closeQty,
+      limitPrice: null,
+      protectiveOrderId: po.id,
+      note: `Protective ${po.kind.toUpperCase()} triggered @ ${triggerPrice}`,
+      source: `protective_${po.kind}`,
+    });
+
+    const conv = (await quoteCurrencyToUsd(po.symbol, price).catch(() => null)) ?? 1;
+    const est = estimateSpreadAndSlippage(
+      detectMarket(po.symbol).market,
+      po.side,
+      price,
+      closeQty,
+    );
+    const slSibling = currentList.find(
+      (x) =>
+        x.symbol === po.symbol &&
+        x.status === "active" &&
+        (x.kind === "sl" || x.kind === "trailing_stop" || x.kind === "breakeven"),
+    );
+
+    const res = await bookFill(store, exitOrder, est.executionPrice, {
+      spreadCostUsd: est.spreadCostPerUnit * closeQty * conv,
+      slippageCostUsd: est.slippagePerUnit * closeQty * conv,
+      exitReason: po.kind,
+      protectiveOrderId: po.id,
+      stopLossForJournal: slSibling?.triggerPrice ?? triggerPrice,
+    });
+
+    if (res.filled) {
+      await store.updateProtectiveOrder(po.id, {
+        status: "triggered",
+        triggeredOrderId: exitOrder.id,
+        triggeredAt: Date.now(),
+      });
+      if (po.ocoGroupId) {
+        await store.cancelOcoSiblings(accountId, po.ocoGroupId, po.id);
+      }
+      triggered++;
+      const protRealized = res.closedRealizedUsd ?? 0;
+      const pnlLabel =
+        res.closedQty > 0
+          ? ` · Realized P&L ${protRealized >= 0 ? "+" : "-"}$${Math.abs(protRealized).toFixed(2)}`
+          : "";
+      await dispatchNotification(store, {
+        category: "sl_tp",
+        title: `${po.kind.toUpperCase()} triggered on ${po.symbol}`,
+        body: `Closed ${closeQty} ${po.symbol} @ ${est.executionPrice.toFixed(4)}${pnlLabel}`,
+        refId: po.id,
+      }).catch(() => null);
+    }
+  }
+
+  // Margin Call & Stop-Out check on leveraged positions
+  let stopOuts = 0;
+  const freshSnap = await getAccountSnapshot(store, accountId);
+  if (freshSnap && freshSnap.marginLevelPct != null) {
+    if (freshSnap.marginLevelPct <= 50 && freshSnap.positions.length > 0) {
+      const fxPositions = freshSnap.positions
+        .filter((p) => fxPair(p.symbol) !== null)
+        .sort((a, b) => a.unrealizedPnl - b.unrealizedPnl);
+      const victim = fxPositions[0];
+      if (victim) {
+        const closeSide: "buy" | "sell" = victim.qty > 0 ? "sell" : "buy";
+        const closeRes = await placePaperOrder(store, {
+          accountId,
+          symbol: victim.symbol,
+          side: closeSide,
+          type: "market",
+          qty: Math.abs(victim.qty),
+          note: `Margin Stop-Out liquidation (margin level ${freshSnap.marginLevelPct.toFixed(1)}%)`,
+          source: "stop_out",
+          bypassRiskCheck: true,
+        });
+        if (closeRes.ok) {
+          stopOuts++;
+          await store.cancelProtectiveOrdersForSymbol(accountId, victim.symbol);
+          await dispatchNotification(store, {
+            category: "margin",
+            force: true,
+            title: `MARGIN STOP-OUT: ${victim.symbol} liquidated`,
+            body: `Margin level dropped to ${freshSnap.marginLevelPct.toFixed(1)}% (<50%). Closed ${victim.symbol}.`,
+            refId: `${accountId}:${victim.symbol}`,
+          }).catch(() => null);
+        }
+      }
+    } else if (freshSnap.marginLevelPct <= 100) {
+      await dispatchNotification(store, {
+        category: "margin",
+        force: true,
+        title: `Margin Call Warning (${freshSnap.marginLevelPct.toFixed(1)}%)`,
+        body: `Account ${freshSnap.name} margin level is below 100%. Reduce exposure or add funds.`,
+        refId: `margin_call:${accountId}`,
+      }).catch(() => null);
+    }
+  }
+
+  return { triggered, stopOuts };
+}
+
+export async function navHistory(store: AppRepo, accountId: string, days = 120) {
+  const account = await store.getAccount(accountId);
+  if (!account) return [];
+  const filled = (await store.listOrders(accountId))
+    .filter((o) => o.status === "filled" && o.filledPrice != null)
+    .sort(byFillTime);
+  const createdDate = new Date(account.createdAt).toISOString().slice(0, 10);
+  const symbols = [...new Set(filled.map((o) => o.symbol))];
+  const priceSeries = new Map<string, Map<string, number>>();
+
+  await Promise.allSettled(
+    symbols.map(async (symbol) => {
+      const m = new Map<string, number>();
+      try {
+        for (const b of (await historyProvider(symbol, { days })).bars) {
+          m.set(b.date.slice(0, 10), b.close);
+        }
+      } catch {
+        // ignore missing symbol history
+      }
+      priceSeries.set(symbol, m);
+    }),
+  );
+
+  const priceAt = (symbol: string, date: string): number | null => {
+    const m = priceSeries.get(symbol);
+    if (!m?.size) return null;
+    if (m.get(date) != null) return m.get(date) ?? null;
+    let best: number | null = null;
+    let bestDate = "";
+    for (const [d, p] of m) {
+      if (d < date && d > bestDate) {
+        bestDate = d;
+        best = p;
+      }
+    }
+    return best;
+  };
+
+  const fixed = new Map<string, number>();
+  for (const symbol of symbols) {
+    const pair = fxPair(symbol);
+    if (!pair || (pair.base !== "USD" && pair.quote !== "USD")) {
+      fixed.set(symbol, (await quoteCurrencyToUsd(symbol, 1).catch(() => null)) ?? 1);
+    }
+  }
+
+  const convAt = (symbol: string, price: number): number => {
+    const pair = fxPair(symbol);
+    if (!pair) return fixed.get(symbol) ?? 1;
+    if (pair.quote === "USD") return 1;
+    if (pair.base === "USD") return price > 0 ? 1 / price : 0;
+    return fixed.get(symbol) ?? 1;
+  };
+
+  const allDates = new Set<string>();
+  for (const m of priceSeries.values()) {
+    for (const d of m.keys()) allDates.add(d);
+  }
+  const dates = [...allDates].sort().filter((d) => d >= createdDate).slice(-days);
+  if (!dates.length) dates.push(createdDate);
+
+  const out: Array<{ date: string; nav: number }> = [];
+  const positions = new Map<string, PositionAccumulator>();
+  let next = 0;
+
+  for (const date of dates) {
+    while (
+      next < filled.length &&
+      new Date(filled[next].filledAt ?? filled[next].createdAt)
+        .toISOString()
+        .slice(0, 10) <= date
+    ) {
+      const o = filled[next++];
+      const pos = positions.get(o.symbol) ?? emptyPosition();
+      positions.set(o.symbol, pos);
+      applyFill(
+        pos,
+        o.side,
+        o.filledQty ?? o.qty,
+        o.filledPrice as number,
+        o.fee,
+        convAt(o.symbol, o.filledPrice as number),
+        fxPair(o.symbol) !== null,
+        o.filledAt ?? o.createdAt,
+        o.feeCurrency === "USD",
+      );
+    }
+    let nav = account.startingCash;
+    for (const [symbol, pos] of positions) {
+      nav += pos.cashflow;
+      if (!pos.qty) continue;
+      const price = priceAt(symbol, date) ?? pos.avgPrice;
+      const conv = convAt(symbol, price);
+      const isMargined = fxPair(symbol) !== null || pos.qty < 0;
+      nav += isMargined ? pos.qty * (price - pos.avgPrice) * conv : pos.qty * price * conv;
+    }
+    out.push({ date, nav });
+  }
+  return out;
+}
+
+const usd = (v: number) => `${v.toLocaleString("en-US", { maximumFractionDigits: 2 })} USD`;
+
+function fmtPrice(price: number, pair: { base: string; quote: string } | null): string {
+  if (pair) return price.toFixed(pair.quote === "JPY" ? 3 : 5);
+  return price >= 1000 ? price.toFixed(2) : price >= 1 ? price.toFixed(4) : price.toFixed(6);
+}
+
+function describe(
+  symbol: string,
+  qty: number,
+  pair: { base: string; quote: string } | null,
+): string {
+  if (!pair) return `${qty} ${symbol}`;
+  const lots = qty / 100_000;
+  return `${lots.toFixed(2).replace(/\.?0+$/, "")} ${lots === 1 ? "lot" : "lots"} ${symbol} (${qty.toLocaleString("en-US")} units)`;
+}

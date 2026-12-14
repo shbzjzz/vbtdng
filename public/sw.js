@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vibe-trading-v4';
+const CACHE_NAME = 'vibe-trading-v6';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -7,6 +7,8 @@ const PRECACHE_URLS = [
   '/icon-32.png',
   '/icon-192.png',
   '/icon-512.png',
+  '/icon-192-maskable.png',
+  '/icon-512-maskable.png',
   '/apple-touch-icon.png',
 ];
 
@@ -66,6 +68,13 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return;
+  if (
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
+    return;
+  }
   if (!url.protocol.startsWith('http')) return;
 
   if (req.mode === 'navigate') {

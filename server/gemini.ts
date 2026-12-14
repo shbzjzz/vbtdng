@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import type { Content, FunctionDeclaration, Part, Schema } from "@google/genai";
 
 export interface ChatImagePart {
@@ -118,6 +118,12 @@ function classifyAndCooldownModel(model: string, err: unknown): boolean {
   return false;
 }
 
+function isRateLimitError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = err instanceof Error ? err.message : String(err);
+  return status === 429 || msg.includes('"code":429') || msg.includes("RESOURCE_EXHAUSTED") || /429|Too Many Requests/i.test(msg);
+}
+
 async function runWithModelFailover<T>(
   preferredModel: string | null,
   invoke: (model: string) => Promise<T>,
@@ -126,22 +132,41 @@ async function runWithModelFailover<T>(
   let lastErr: unknown;
 
   for (const model of candidates) {
-    try {
-      const result = await invoke(model);
-      lastHealthyModel = model;
-      modelCooldownUntil.delete(model);
-      return { model, result };
-    } catch (err) {
-      lastErr = err;
-      const shouldFailover = classifyAndCooldownModel(model, err);
-      if (!shouldFailover) {
-        throw err;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = await invoke(model);
+        lastHealthyModel = model;
+        modelCooldownUntil.delete(model);
+        return { model, result };
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransient429 =
+          attempt === 0 &&
+          isRateLimitError(err) &&
+          !msg.includes("PerDay") &&
+          !msg.includes("limit: 0");
+        if (isTransient429) {
+          const jitterMs = 450 + Math.floor(Math.random() * 400);
+          await new Promise((r) => setTimeout(r, jitterMs));
+          continue;
+        }
+        const shouldFailover = classifyAndCooldownModel(model, err);
+        if (!shouldFailover) {
+          throw err;
+        }
+        const status = (err as { status?: number })?.status ?? "unavailable";
+        console.warn(`[gemini] model ${model} returned ${status} — failing over`);
+        break;
       }
-      const status = (err as { status?: number })?.status ?? "unavailable";
-      console.warn(`[gemini] model ${model} returned ${status} — failing over`);
     }
   }
 
+  if (isRateLimitError(lastErr)) {
+    throw new Error(
+      "AI assistant is temporarily busy due to upstream rate limits. Please wait a few seconds and retry.",
+    );
+  }
   throw lastErr instanceof Error ? lastErr : new Error("All Gemini models failed");
 }
 
@@ -169,7 +194,7 @@ interface RawJsonSchema {
   description?: string;
   enum?: unknown[];
   items?: RawJsonSchema;
-  properties?: Record<string, RawJsonSchema>;
+  properties?: Record<string, unknown>;
   required?: string[];
 }
 
@@ -189,7 +214,7 @@ function toGeminiSchema(node: RawJsonSchema): Schema {
   if (node?.type === "object" && node?.properties) {
     const props: Record<string, Schema> = {};
     for (const [k, v] of Object.entries(node.properties)) {
-      props[k] = toGeminiSchema(v);
+      props[k] = toGeminiSchema(v as RawJsonSchema);
     }
     schema.properties = props;
     if (Array.isArray(node.required) && node.required.length > 0) {
@@ -367,12 +392,14 @@ export async function geminiChatCompletion(
     preferredModel,
     (model) => {
       const { systemInstruction, contents } = buildContents(messages);
+      const supportsThinkingLevel = model.startsWith("gemini-4") || model.startsWith("gemini-3");
       return ai.models.generateContent({
         model,
         contents,
         config: {
           ...(systemInstruction ? { systemInstruction } : {}),
           ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
+          ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
         },
       });
     },
@@ -600,8 +627,9 @@ export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promi
   const data = match[2].replace(/\s+/g, "");
   const ai = getClient();
 
-  const { result: response } = await runWithModelFailover(null, (model) =>
-    ai.models.generateContent({
+  const { result: response } = await runWithModelFailover(null, (model) => {
+    const supportsThinkingLevel = model.startsWith("gemini-4") || model.startsWith("gemini-3");
+    return ai.models.generateContent({
       model,
       contents: {
         parts: [
@@ -614,11 +642,11 @@ export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promi
           { text: prompt },
         ],
       },
-      config: {
-        temperature: 0.1,
-      },
-    }),
-  );
+      ...(supportsThinkingLevel
+        ? { config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } }
+        : {}),
+    });
+  });
 
   const content = response.text?.trim();
   if (!content) {
