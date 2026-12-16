@@ -278,6 +278,38 @@ export interface SignalCandidate {
   planStatus?: string | null;
   createdAt?: string | number;
   pattern5y?: Pattern5yConfirmation | null;
+  regimeAnalysis?: {
+    regime: string;
+    confidence: number;
+    reasons: string[];
+  } | null;
+  regimeSuitability?: {
+    suitability: 'ideal' | 'acceptable' | 'penalized' | 'avoid';
+    scoreAdjustment: number;
+    reason: string;
+  } | null;
+  mtfAlignment?: {
+    alignmentScore: number;
+    alignmentState: 'full_alignment' | 'partial_alignment' | 'counter_trend' | 'conflicting';
+    conflictWarnings: string[];
+    summary: string;
+    higherTf?: { timeframe: string; bias: string; strength: number };
+    middleTf?: { timeframe: string; bias: string; strength: number };
+    executionTf?: { timeframe: string; bias: string; strength: number };
+  } | null;
+  eventRiskGate?: {
+    level: 'normal' | 'caution' | 'high_risk' | 'block_new_entry';
+    blocksNewEntry: boolean;
+    blocksProtectiveExits: false;
+    nextEventMinutes: number | null;
+    nextEventTitle: string | null;
+    reasons: string[];
+  } | null;
+  netRiskReward?: number | null;
+  entryQuality?: 'optimal' | 'acceptable' | 'extended' | null;
+  recommendedExitStrategy?: string | null;
+  gateReasons?: string[];
+  rejectionReasons?: string[];
 }
 
 export type Pattern5yAgreementState = 'confirmed' | 'contradicts' | 'neutral' | 'stale' | 'computing';
@@ -436,6 +468,98 @@ export interface SignalCardData {
   pattern5y?: Pattern5yConfirmation | null;
 }
 
+export interface SegmentResearchMetrics {
+  resolvedTrades: number;
+  wins: number;
+  losses: number;
+  expired: number;
+  winRate: number | null;
+  wilsonInterval: { lower: number; upper: number; level: number } | null;
+  avgWinR: number | null;
+  avgLossR: number | null;
+  grossExpectancyR: number | null;
+  netExpectancyR: number | null;
+  totalNetR: number | null;
+  profitFactor: number | null;
+  maxDrawdownR: number;
+  maxConsecutiveLosses: number;
+  sampleSizeAdequate: boolean;
+  minimumSampleRequired: number;
+  oosMetrics: {
+    resolvedTrades: number;
+    wins: number;
+    losses: number;
+    winRate: number | null;
+    netExpectancyR: number | null;
+    profitFactor: number | null;
+    maxDrawdownR: number;
+  } | null;
+}
+
+export interface CalibrationReportSummary {
+  minimumSampleSize: number;
+  totalInputRows: number;
+  unresolvedExcluded: number;
+  duplicatesRemoved: number;
+  overlappingRemoved: number;
+  resolvedEvaluated: number;
+  overall: SegmentResearchMetrics;
+  segments: {
+    byMarket: Record<string, SegmentResearchMetrics>;
+    bySymbol: Record<string, SegmentResearchMetrics>;
+    bySetup: Record<string, SegmentResearchMetrics>;
+    byTimeframe: Record<string, SegmentResearchMetrics>;
+    byDirection: Record<string, SegmentResearchMetrics>;
+    byRegime: Record<string, SegmentResearchMetrics>;
+    byGrade: Record<string, SegmentResearchMetrics>;
+    byVolatility: Record<string, SegmentResearchMetrics>;
+    bySession: Record<string, SegmentResearchMetrics>;
+    byEntryQuality: Record<string, SegmentResearchMetrics>;
+  };
+  calibration: {
+    status: 'calibrated' | 'insufficient_evidence';
+    method: 'isotonic' | 'logistic' | 'none';
+    trainCount: number;
+    testCount: number;
+    oosBrierScore: number | null;
+    oosRawBrierScore: number | null;
+    oosEce: number | null;
+    disclaimer: string;
+  };
+}
+
+export interface ResearchMonitoringSummary {
+  evaluatedAt: string;
+  status: 'healthy' | 'degraded' | 'warning';
+  resolvedSampleSize: number;
+  rollingExpectancyR: number | null;
+  baselineExpectancyR: number | null;
+  oosExpectancyR: number | null;
+  maxDrawdownR: number;
+  calibrationEce: number | null;
+  calibrationBrier: number | null;
+  dataQualityScorePct: number | null;
+  warnings: Array<{
+    code: string;
+    severity: 'info' | 'warning' | 'critical';
+    scope: string;
+    message: string;
+    observed: number | null;
+    threshold: number | null;
+  }>;
+  shadowProposals: Array<{
+    id: string;
+    mode: 'shadow';
+    appliedToProduction: false;
+    target: string;
+    currentValue: string;
+    proposedValue: string;
+    rationale: string;
+    requiredSampleBeforePromotion: number;
+  }>;
+  note: string;
+}
+
 export interface SignalStats {
   n?: number;
   totalSignals?: number;
@@ -446,10 +570,16 @@ export interface SignalStats {
   expired?: number;
   winRate?: number | null;
   wilsonLower?: number | null;
+  wilsonInterval?: { lower: number; upper: number; level: number } | null;
   avgR?: number | null;
   netR?: number | null;
   totalNetR?: number | null;
+  avgWinR?: number | null;
+  avgLossR?: number | null;
+  maxDrawdownR?: number;
+  maxConsecutiveLosses?: number;
   profitFactor?: number | null;
+  calibrationReport?: CalibrationReportSummary;
   byPattern5y?: Pattern5yStatsBreakdown;
 }
 

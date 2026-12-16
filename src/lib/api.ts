@@ -574,6 +574,13 @@ export const api = {
       '/api/signals/evaluate',
       { method: 'POST', body: JSON.stringify({}) },
     ),
+  getResearchMetrics: () =>
+    request<{
+      stats: SignalStats;
+      calibrationReport: import('./types').CalibrationReportSummary;
+      monitoring: import('./types').ResearchMonitoringSummary;
+      dataQuality?: Record<string, unknown>;
+    }>('/api/signals/research-metrics'),
   clearSignals: () => request<{ ok: boolean }>('/api/signals', { method: 'DELETE' }),
   listTasks: () => request<{ tasks: ScanTask[] }>('/api/tasks'),
   createTask: (payload: {

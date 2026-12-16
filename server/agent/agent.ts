@@ -36,9 +36,11 @@ import {
   runWebSearch,
 } from "../signals/sentiment.ts";
 import { DEFAULT_SCAN_UNIVERSE, resolveUniverseSymbols } from "../signals/universe.ts";
+import { evaluateResearchHealth } from "../signals/monitor.ts";
 import { BROKERS } from "../trading/brokers.ts";
 import { getAccountSnapshot, placePaperOrder } from "../trading/paper.ts";
 import { formatMemory, normalizeEntity, recall } from "./memory.ts";
+import { runDeepResearchWorkflow } from "./research.ts";
 
 export interface ChatIntent {
   wantsMarketScan: boolean;
@@ -250,6 +252,19 @@ export const TOOL_SCHEMAS = [
     ["symbol"],
   ),
   schema(
+    "deep_research_asset",
+    "Execute the full 13-step structured quantitative research workflow for one instrument: verified quote freshness, 7-state market regime, 3-tier MTF alignment, bullish & bearish evidence, out-of-sample setup validation & probability calibration, OOS exit-strategy comparison, 5-year historical pattern context, 4-level event-risk gate, portfolio exposure impact, and disciplined trade/watchlist/no_trade verdict.",
+    {
+      symbol: prop("string", "Symbol e.g. EURUSD, XAUUSD, BTC-USDT, AAPL"),
+      timeframe: prop("string", "Execution timeframe: 5m | 15m | 30m | 1h | 4h | 1d (default 1h)"),
+    },
+    ["symbol"],
+  ),
+  schema(
+    "get_research_monitoring",
+    "Run automated quantitative research health monitoring across resolved signals: rolling expectancy vs baseline, OOS expectancy, drawdown, calibration ECE/Brier drift, setup deterioration warnings, and shadow-only threshold proposals.",
+  ),
+  schema(
     "validate_setup",
     "Validate one setup type on one symbol/timeframe with walk-forward replay.",
     {
@@ -453,9 +468,11 @@ export function selectToolsForIntent(intent: ChatIntent) {
     allowed.add("get_open_signals");
     allowed.add("get_signal_performance");
     allowed.add("verify_signals");
+    allowed.add("get_research_monitoring");
   }
   if (intent.wantsSymbolSetup || intent.wantsMarketScan) {
     allowed.add("deep_analysis");
+    allowed.add("deep_research_asset");
     allowed.add("analyze_historical_pattern");
     allowed.add("validate_setup");
   }
@@ -473,8 +490,11 @@ const AGENT_SYSTEM_PROMPT_BASE = `You are the Vibe Trading Agent — a senior qu
 - For portfolio reviews, risk checks, journal reviews, or position screenshots: inspect get_portfolio / get_risk_summary / get_trade_journal and/or the attached image, check live prices ONLY for held instruments when needed, and give concrete exposure, concentration, drawdown, and risk/exit insights.
 - For chart or general screenshots: analyze structure, key levels, trend/momentum, and invalidation directly from the image (plus live quote if helpful) without turning it into an unsolicited signal dump.
 
-## Analytical Quality & Speed Discipline
+## Analytical Quality, Quantitative Discipline & Speed
 - Be decisive, quantitative, and structured: lead with the direct answer, then back it with exact numbers, key levels, catalysts, and clear invalidation/risks.
+- **Comfortable saying NO TRADE**: Never force a buy or sell call when edge is unverified, negative after costs, conflicting across timeframes, blocked by imminent high-impact macro releases, or based on stale/missing data. Explicitly challenge weak user assumptions with data.
+- **Facts vs Calculations vs Interpretations**: Clearly separate verified retrieved facts (quotes, timestamps with timezone, positions, official releases) from deterministic calculations (indicators, market regime, OOS expectancy, Wilson CIs) from interpretation or analyst opinion/speculation. Never fabricate missing market data, calendar events, or historical statistics; explicitly state what is missing.
+- **Setup Quality vs Calibrated Probability**: Never present an AI estimate, Grade A label, quality score, or 5-Year historical pattern similarity as a statistically calibrated win probability or guaranteed edge. When out-of-sample trade counts are low, explicitly state that probability is uncalibrated.
 - Minimize tool round-trips: batch independent tool calls in parallel in the same turn, and NEVER re-call tools whose data you already have from an earlier tool call in this turn.
 - If a quote or signal is marked stale/blocked/closed, state that clearly and never recommend trading on stale or closed-market data.
 - Live Account Identity & Risk Settings in context are ALWAYS authoritative over older notes in Memory — never let stale memory facts (old names or old dollar risk caps) override live risk settings.
@@ -486,13 +506,13 @@ const AGENT_SIGNAL_ADDENDUM = `
 ## Signal Scan & Trade Setup Protocol (Active for this signal request)
 - For a market scan or "best trade ideas / opportunities":
   a) Call scan_signals ONCE with timeframe="multi" (15m, 1h, 4h, 1d) and universe="all" unless the user specified a narrower market or timeframe. Note: scan_signals ALREADY includes verified quotes, multi-TF signals, RSS sentiment, Fear & Greed, FX sessions, and upcoming high-impact economic events — do NOT redundantly call get_economic_calendar, get_fear_greed, or get_news_sentiment unless you specifically need extra breaking web context (at most 1 targeted web_search).
-  b) Only call deep_analysis on 1–2 top candidates if the user asked for deep breakdown on them; otherwise synthesize directly from scan_signals so the response stays fast.
-  c) Group discovered setups clearly under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, Quality Score, Market Regime, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, catalyst notes, and the exact **5Y confirmation** state from each signal's \`pattern5y\` field). Clearly label Grade C/D as Watchlist Only and any stale/closed setup as "stale — do not trade" (never quote exact entry/SL/TP on stale or closed-market setups).
+  b) Only call deep_analysis or deep_research_asset on 1–2 top candidates if the user asked for deep breakdown on them; otherwise synthesize directly from scan_signals so the response stays fast.
+  c) Group discovered setups clearly under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, Quality Score, Market Regime, 3-tier MTF alignment, win probability & calibration state, expectancy edgeR, confluence, entry window in UTC + user local time, event-risk gate level, and exact **5Y confirmation** state from \`pattern5y\`). Clearly label Grade C/D as Watchlist Only and any stale/closed setup as "stale — do not trade" (never quote exact entry/SL/TP on stale or closed-market setups).
   d) **5Y Confirmation Rule (MANDATORY)**: Every scanned signal includes a shared \`pattern5y\` verdict computed by the exact same 5-Year Historical Pattern engine as Scanner & Deep MTF. When recommending or rejecting any setup, cite the exact \`pattern5y\` bias, Bull/Bear/Flat %, 20-candle projection %, and history span from the tool output (NEVER invent or estimate a separate 5Y verdict). Always note that 5Y confirmation is **context only — does not affect A–D grades**, that confirmation/contradiction badges apply only to 4H/1D (15M/1H are context-only), and that stale/closed symbols have no 5Y confirmation.
-- For a single-symbol setup/decision ("should I buy X?", "deep analyze X"):
-  - Call deep_analysis ONCE (it ALREADY returns the live verified quote, multi-source verification, RSS sentiment, economic event risk, and all 15m/1h/4h/1d signals with shared \`pattern5y\` confirmation — do NOT redundantly call get_quote, verify_price, get_news_sentiment, or get_economic_calendar).
-  - If the user asks for 5-year historical pattern matching, similar past patterns, RSI/MACD/S&R pattern comparison, or a 20-candle price forecast, call \`analyze_historical_pattern\` ONCE and present the full report: actual history window/bar count, historical matches (dates, similarity %, realized 20-candle outcomes), RSI/MACD/key S&R readings, winsorized 20-candle projection, walk-forward check, and trade plan. Explicitly state that 5-Year Pattern Analog is **context only — does not affect A–D grades**, label analog splits as uncalibrated context, and NEVER invent or quote exact Entry/SL/TP when the report is stale, market-closed, or WAIT (present the block reason and condition to change the verdict instead).
-  - Present a decisive, structured response: **VERDICT** (clear buy/sell/stand-aside call + why), **SIGNALS BY GRADE** (non-neutral A/B/C/D setups across 15m/1h/4h/1d with exact entry/SL/TP/R:R/edgeR and exact \`pattern5y\` confirmation — omit exact Entry/SL/TP if stale or market-closed), **TECHNICAL & CONFLUENCE**, **CATALYSTS & SENTIMENT**, **TIMING** (UTC + user's local time), and **RISK & INVALIDATION**.
+- For a single-symbol deep research or trade decision ("should I buy X?", "deep analyze X", "research X"):
+  - Call \`deep_research_asset\` (or \`deep_analysis\`) ONCE — it executes the full structured quantitative workflow (live verified quote, 7-state regime, 3-tier MTF alignment, bullish & bearish evidence, OOS setup validation & calibration status, OOS exit-strategy comparison, 5Y context, 4-level event-risk gate, and portfolio impact). Do NOT redundantly call get_quote, verify_price, get_news_sentiment, or get_economic_calendar.
+  - If the user asks specifically for 5-year historical pattern matching, similar past patterns, RSI/MACD/S&R pattern comparison, or a 20-candle price forecast, call \`analyze_historical_pattern\` ONCE and present the full report. Explicitly state that 5-Year Pattern Analog is **context only — does not affect A–D grades**, label analog splits as uncalibrated context, and NEVER invent or quote exact Entry/SL/TP when the report is stale, market-closed, or WAIT.
+  - Present a decisive, structured response: **VERDICT** (TRADE / WATCHLIST / NO TRADE + why), **VERIFIED DATA & REGIME** (price, timestamp+timezone, 7-state regime, 3-tier MTF alignment), **BULLISH vs BEARISH EVIDENCE**, **HISTORICAL VALIDATION & CALIBRATION** (explicitly stating calibrated vs uncalibrated sample), **EVENT RISK & CATALYSTS** (fact vs opinion, 4-level gate), **EXECUTION & EXIT PLAN** (omit exact Entry/SL/TP if stale, closed, or NO TRADE), and **CONFIDENCE LIMITATIONS**.
 - For Auto-Trade Tasks (Paper Trading ONLY):
   - When the user gives a task to monitor symbols and auto-trade good signals, call \`create_signal_task\` with \`autoTrade: true\`, the target paper \`accountName\`/\`accountId\`, \`minGrade\` (\`"A"\` or \`"B"\`), \`riskPct\` (e.g. 1%), and \`runNow: true\` if they want an immediate check. Auto-trading strictly executes on PAPER accounts only, requires fresh open-market Grade A/B positive-expectancy signals, auto-sizes to risk/exposure caps, and attaches realistic reachable SL & TP. Live real-money broker routing is always disabled.`;
 
@@ -1567,6 +1587,53 @@ export async function executeTool(
           : `Nothing stored matches "${q}"`,
         data: { removed: hits.length },
         meta: { memoryChanged: true },
+      };
+    }
+
+    case "deep_research_asset": {
+      const sym = str("symbol");
+      if (!sym) return { summary: "Symbol is required", data: { error: "symbol required" } };
+      const tf = str("timeframe") || "1h";
+      const report = await runDeepResearchWorkflow(sym, {
+        timeframe: tf,
+        tz: ctx.tz || "Asia/Dubai",
+        repo,
+      });
+      return {
+        summary: `${report.symbol} (${report.timeframe}): verdict ${report.verdict.toUpperCase()} (${report.verdictDirection}) · regime ${
+          report.marketRegime?.regime ?? "unknown"
+        } · MTF ${report.mtfAlignment?.alignmentState ?? "unknown"} (${report.mtfAlignment?.alignmentScore ?? 0}/100) · event gate ${
+          report.eventRisk.gate?.level ?? "unknown"
+        }`,
+        data: report,
+      };
+    }
+
+    case "get_research_monitoring": {
+      const resolved = await repo.resolvedSignals(1000);
+      const openCount = await repo.countOpenSignals();
+      const stats = computeSignalStats(resolved, openCount);
+      const monitor = evaluateResearchHealth({
+        resolvedSignals: resolved.map((r) => ({
+          id: r.id,
+          symbol: r.symbol,
+          market: r.market,
+          setup: r.setup ?? null,
+          timeframe: r.timeframe,
+          direction: r.direction,
+          grade: r.grade ?? null,
+          status: r.status,
+          rMultiple: r.rMultiple ?? null,
+          netR: r.netR ?? null,
+          createdAt: r.createdAt,
+          signalTs: r.createdAt,
+          exitTs: r.exitTs ?? null,
+        })),
+        calibrationReport: stats.calibrationReport,
+      });
+      return {
+        summary: `Research monitor (${monitor.status.toUpperCase()}): ${monitor.resolvedSampleSize} resolved signals · ${monitor.warnings.length} warning(s) · ${monitor.shadowProposals.length} shadow proposal(s)`,
+        data: monitor,
       };
     }
 

@@ -1,5 +1,10 @@
 import type { CandleBar } from "../types.ts";
 import { wilsonLower } from "./indicators.ts";
+import {
+  classifyMarketRegime,
+  type DetailedMarketRegime,
+  type RegimeSetupPerformance,
+} from "./regime.ts";
 import { detectSetupsAt, type SignalContext } from "./setups.ts";
 
 const MIN_OOS_TRADES = 6;
@@ -21,6 +26,7 @@ export interface ReplayTrade {
   oos: boolean;
   ageFrac: number;
   symbol?: string;
+  regime?: DetailedMarketRegime;
 }
 
 export interface ReplayParams {
@@ -83,6 +89,7 @@ export function replayTrades(
     }
 
     const gross = (dir * (exit - entry)) / dist;
+    const entryRegime = classifyMarketRegime(c, i).regime;
     out.push({
       entryIndex: i + 1,
       exitIndex,
@@ -95,6 +102,7 @@ export function replayTrades(
       oos: false,
       ageFrac: (c.n - (i + 1)) / span,
       symbol,
+      regime: entryRegime,
     });
     nextAllowed = i + 1 + Math.max(2, Math.floor(params.maxHold / 2));
   }
@@ -218,6 +226,25 @@ export function summarizeTrades(
   );
   const recent = trades.slice(-40);
   const winCount = recent.filter((t) => t.outcome === "win").length;
+  const byRegime: Partial<Record<DetailedMarketRegime, RegimeSetupPerformance>> = {};
+  const regimeGroups = new Map<DetailedMarketRegime, ReplayTrade[]>();
+  for (const t of trades) {
+    if (!t.regime) continue;
+    const arr = regimeGroups.get(t.regime) ?? [];
+    arr.push(t);
+    regimeGroups.set(t.regime, arr);
+  }
+  for (const [reg, list] of regimeGroups) {
+    const rs = stats(list);
+    byRegime[reg] = {
+      trades: rs.trades,
+      wins: rs.wins,
+      losses: rs.losses,
+      winRate: rs.winRate,
+      expectancyR: rs.expectancyR,
+      profitFactor: Math.min(rs.profitFactor, 20),
+    };
+  }
   return {
     rr: params.rr,
     atrMult: params.atrMult,
@@ -225,6 +252,7 @@ export function summarizeTrades(
     all,
     inSample: inStats,
     outOfSample: oosStats,
+    byRegime,
     basis: usePool ? "pooled" : ownValidated ? "out_of_sample" : "all",
     winRate: w.winRate,
     prob: cal.prob,

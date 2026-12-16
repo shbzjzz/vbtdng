@@ -4,6 +4,7 @@ import type { AppRepo } from "../repo.ts";
 import { calculatePositionSize } from "../risk/manager.ts";
 import { getAccountSnapshot, placePaperOrder } from "../trading/paper.ts";
 import type { CandleBar, Grade } from "../types.ts";
+import { buildCalibrationReport } from "./calibration.ts";
 import { roundTripCost } from "./costs.ts";
 import { analyzeSymbol, type SignalCandidate } from "./engine.ts";
 import { describeTradePlan } from "./plan.ts";
@@ -360,6 +361,27 @@ export function computeSignalStats(
         } logged under the old freshness gate are flagged as pre-fix and excluded from post-fix 5Y confirmation counts.`
       : null;
 
+  const calibrationReport = buildCalibrationReport(
+    deduped.map((r) => ({
+      id: r.id,
+      symbol: r.symbol,
+      market: r.market,
+      setup: r.setup ?? null,
+      timeframe: r.timeframe,
+      direction: r.direction,
+      grade: r.grade ?? null,
+      status: r.status,
+      regime: (r as { regime?: string | null }).regime ?? null,
+      rawScore: (r as { qualityScore?: number | null }).qualityScore ?? null,
+      rawProb: (r as { prob?: number | null }).prob ?? null,
+      rMultiple: r.rMultiple ?? null,
+      netR: r.netR ?? null,
+      createdAt: r.createdAt,
+      signalTs: (r as { signalTs?: number | null }).signalTs ?? r.createdAt,
+      exitTs: r.exitTs ?? null,
+    })),
+  );
+
   return {
     ...stats,
     resolved: stats.n,
@@ -368,11 +390,16 @@ export function computeSignalStats(
     avgPnlPct: deduped.length
       ? deduped.reduce((a, r) => a + (r.pnlPct ?? 0), 0) / deduped.length
       : null,
+    maxDrawdownR: calibrationReport.overall.maxDrawdownR,
+    maxConsecutiveLosses: calibrationReport.overall.maxConsecutiveLosses,
+    wilsonInterval: calibrationReport.overall.wilsonInterval,
+    calibrationReport,
     bySetup: groupBy(deduped, (r) => r.setup ?? "unclassified"),
     byDirection: groupBy(deduped, (r) => r.direction),
     byTimeframe: groupBy(deduped, (r) => r.timeframe),
     byGrade: groupBy(deduped, (r) => r.grade ?? "-"),
     byMarket: groupBy(deduped, (r) => r.market),
+    bySymbol: groupBy(deduped, (r) => r.symbol),
     byPattern5y: {
       all: allPatternBreakdown,
       gradeAB: abPatternBreakdown,

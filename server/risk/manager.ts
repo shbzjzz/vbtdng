@@ -13,12 +13,62 @@ const FX_CODE = /^([A-Z]{6})(?:=X)?$/;
 export type QuoteFetcher = (
   symbol: string,
   opts?: { fresh?: boolean },
-) => Promise<{ price: number; currency?: string; bid?: number | null; ask?: number | null }>;
+) => Promise<{
+  price: number;
+  currency?: string | null;
+  bid?: number | null;
+  ask?: number | null;
+  source?: string | null;
+  asOf?: string | null;
+  stale?: boolean | null;
+  lagSec?: number | null;
+}>;
 
 let riskQuoteProvider: QuoteFetcher = (symbol, opts) => getQuote(symbol, opts);
 
+export interface CachedFxRate {
+  rate: number;
+  source: string;
+  fetchedAt: number;
+  conversionPair: string;
+}
+
+const fxRateCache = new Map<string, CachedFxRate>();
+let fxRateFreshTtlMs = 5 * 60_000; // 5 minutes fresh window
+let fxRateMaxStaleMs = 24 * 60 * 60_000; // 24 hours max stale fallback window
+
+export function clearFxRateCache(): void {
+  fxRateCache.clear();
+}
+
+export function seedFxRateCache(
+  currency: string,
+  entry: { rate: number; source: string; fetchedAt: number; conversionPair?: string },
+): void {
+  const c = currency.trim().toUpperCase();
+  if (!c || !Number.isFinite(entry.rate) || !(entry.rate > 0)) return;
+  fxRateCache.set(c, {
+    rate: entry.rate,
+    source: entry.source,
+    fetchedAt: entry.fetchedAt,
+    conversionPair: entry.conversionPair ?? `${c}/USD`,
+  });
+}
+
+export function getFxRateCacheSnapshot(): Record<string, CachedFxRate> {
+  return Object.fromEntries(fxRateCache.entries());
+}
+
+export function setFxRateTtlMs(freshMs: number, maxStaleMs?: number): void {
+  if (Number.isFinite(freshMs) && freshMs > 0) fxRateFreshTtlMs = freshMs;
+  if (maxStaleMs != null && Number.isFinite(maxStaleMs) && maxStaleMs >= fxRateFreshTtlMs) {
+    fxRateMaxStaleMs = maxStaleMs;
+  }
+}
+
 export function setRiskQuoteProvider(fn: QuoteFetcher): void {
   riskQuoteProvider = fn;
+  fxRateCache.clear();
 }
 
 export function getRiskQuoteProvider(): QuoteFetcher {
@@ -42,52 +92,207 @@ export function pipSizeForSymbol(symbol: string): number {
   return 0.01;
 }
 
-export async function usdPerUnit(currency: string): Promise<number | null> {
+export interface UsdRateLookupResult {
+  ok: boolean;
+  rate: number | null;
+  stale: boolean;
+  source: string | null;
+  timestamp: number | null;
+  ageSec: number | null;
+  conversionPair: string | null;
+  reason?: string;
+}
+
+export async function usdPerUnitDetailed(
+  currency: string,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
+): Promise<UsdRateLookupResult> {
+  const nowMs = opts.nowMs ?? Date.now();
   const c = currency.trim().toUpperCase();
-  if (!c || USD_LIKE.has(c)) return 1;
+  if (!c || USD_LIKE.has(c)) {
+    return {
+      ok: true,
+      rate: 1,
+      stale: false,
+      source: "exact_usd",
+      timestamp: nowMs,
+      ageSec: 0,
+      conversionPair: null,
+    };
+  }
   const minor = MINOR_UNITS[c];
   if (minor) {
-    const major = await usdPerUnit(minor.major);
-    return major == null || !Number.isFinite(major) || !(major > 0)
-      ? null
-      : major * minor.fraction;
+    const major = await usdPerUnitDetailed(minor.major, opts);
+    if (!major.ok || major.rate == null || !Number.isFinite(major.rate) || !(major.rate > 0)) {
+      return {
+        ok: false,
+        rate: null,
+        stale: false,
+        source: null,
+        timestamp: null,
+        ageSec: null,
+        conversionPair: `${minor.major}/USD`,
+        reason: major.reason ?? `Conversion rate ${minor.major}/USD unavailable for minor unit ${c}.`,
+      };
+    }
+    return {
+      ...major,
+      rate: major.rate * minor.fraction,
+      conversionPair: `${c}->${minor.major}/USD`,
+    };
   }
+
+  const conversionPair = `${c}/USD`;
+  let staleProviderCandidate: UsdRateLookupResult | null = null;
+
   for (const symbol of [`${c}USD=X`, `USD${c}=X`]) {
     try {
       const q = await riskQuoteProvider(symbol);
       if (q && Number.isFinite(q.price) && q.price > 0) {
         const rate = symbol.startsWith("USD") ? 1 / q.price : q.price;
-        if (Number.isFinite(rate) && rate > 0) return rate;
+        if (Number.isFinite(rate) && rate > 0) {
+          const parsedAsOf = q.asOf ? Date.parse(q.asOf) : NaN;
+          const quoteTs = Number.isFinite(parsedAsOf) ? parsedAsOf : nowMs;
+          const ageMs = Math.max(0, nowMs - quoteTs);
+          const lagSec =
+            q.lagSec != null && Number.isFinite(q.lagSec)
+              ? Math.max(0, Math.round(q.lagSec))
+              : Math.round(ageMs / 1000);
+          const isStaleQuote =
+            Boolean(q.stale) || ageMs > fxRateFreshTtlMs || lagSec * 1000 > fxRateFreshTtlMs;
+          const source = q.source ?? "provider";
+
+          if (!isStaleQuote) {
+            fxRateCache.set(c, { rate, source, fetchedAt: quoteTs, conversionPair });
+            return {
+              ok: true,
+              rate,
+              stale: false,
+              source,
+              timestamp: quoteTs,
+              ageSec: lagSec,
+              conversionPair,
+            };
+          }
+          // Preserve stale quote candidate (do not overwrite fresher cache; only use if allowStale=true)
+          if (!staleProviderCandidate && ageMs <= fxRateMaxStaleMs) {
+            staleProviderCandidate = {
+              ok: true,
+              rate,
+              stale: true,
+              source,
+              timestamp: quoteTs,
+              ageSec: lagSec,
+              conversionPair,
+              reason: `Conversion rate ${conversionPair} from ${source} is stale (${lagSec}s old).`,
+            };
+          }
+        }
       }
     } catch {
       // try next symbol
     }
   }
-  return null;
+
+  // Fallback to previously verified cached rate (fresh or stale)
+  const cached = fxRateCache.get(c);
+  if (cached && Number.isFinite(cached.rate) && cached.rate > 0) {
+    const ageMs = Math.max(0, nowMs - cached.fetchedAt);
+    const ageSec = Math.round(ageMs / 1000);
+    if (ageMs <= fxRateFreshTtlMs) {
+      return {
+        ok: true,
+        rate: cached.rate,
+        stale: false,
+        source: `cache:${cached.source}`,
+        timestamp: cached.fetchedAt,
+        ageSec,
+        conversionPair: cached.conversionPair,
+      };
+    }
+    if (opts.allowStale && ageMs <= fxRateMaxStaleMs) {
+      return {
+        ok: true,
+        rate: cached.rate,
+        stale: true,
+        source: `cache:${cached.source}`,
+        timestamp: cached.fetchedAt,
+        ageSec,
+        conversionPair: cached.conversionPair,
+        reason: `Using stale cached ${cached.conversionPair} rate (${ageSec}s old); live quote unavailable.`,
+      };
+    }
+  }
+
+  if (opts.allowStale && staleProviderCandidate) {
+    return staleProviderCandidate;
+  }
+
+  return {
+    ok: false,
+    rate: null,
+    stale: false,
+    source: null,
+    timestamp: null,
+    ageSec: null,
+    conversionPair,
+    reason: staleProviderCandidate
+      ? staleProviderCandidate.reason
+      : `Required conversion rate ${conversionPair} (${c}USD=X / USD${c}=X) is unavailable.`,
+  };
+}
+
+export async function usdPerUnit(
+  currency: string,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
+): Promise<number | null> {
+  const res = await usdPerUnitDetailed(currency, opts);
+  return res.ok && res.rate != null ? res.rate : null;
 }
 
 export type ConversionResolution =
   | {
       exact: true;
       conv: number;
+      stale: false;
       basis: "quote_is_usd" | "base_is_usd_inverse" | "external_fx_rate";
       conversionPair: string | null;
+      source: string;
+      timestamp: number;
+      ageSec: number;
     }
   | {
       exact: false;
-      conv: 0;
+      conv: number;
+      stale: boolean;
+      basis?: "external_fx_rate_stale";
+      conversionPair?: string | null;
       missingPair: string;
+      source?: string | null;
+      timestamp?: number | null;
+      ageSec?: number | null;
       reason: string;
     };
 
 export async function resolveFxConversionToUsd(
   pair: { base: string; quote: string },
   entryPrice: number,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
 ): Promise<ConversionResolution> {
+  const nowMs = opts.nowMs ?? Date.now();
   // Mathematically known exact conversions (no external lookup required):
   // 1) Quote currency IS USD (e.g. EURUSD, GBPUSD, AUDUSD) -> 1 quote unit = 1 USD
   if (pair.quote === "USD") {
-    return { exact: true, conv: 1, basis: "quote_is_usd", conversionPair: null };
+    return {
+      exact: true,
+      conv: 1,
+      stale: false,
+      basis: "quote_is_usd",
+      conversionPair: null,
+      source: "exact_usd",
+      timestamp: nowMs,
+      ageSec: 0,
+    };
   }
   // 2) Base currency IS USD (e.g. USDJPY, USDCAD, USDCHF) -> 1 quote unit = (1 / entryPrice) USD
   if (pair.base === "USD") {
@@ -95,42 +300,70 @@ export async function resolveFxConversionToUsd(
       return {
         exact: true,
         conv: 1 / entryPrice,
+        stale: false,
         basis: "base_is_usd_inverse",
         conversionPair: null,
+        source: "exact_inverse",
+        timestamp: nowMs,
+        ageSec: 0,
       };
     }
     return {
       exact: false,
       conv: 0,
+      stale: false,
       missingPair: `USD/${pair.quote}`,
       reason: `Positive entry price required to compute inverse USD/${pair.quote} conversion.`,
     };
   }
-  // 3) Cross-currency pair (e.g. EURGBP, GBPJPY, EURCHF): requires live external quoteCurrency/USD rate
+  // 3) Cross-currency pair (e.g. EURGBP, GBPJPY, EURCHF): requires verified quoteCurrency/USD rate
   const conversionPair = `${pair.quote}/USD`;
-  const rate = await usdPerUnit(pair.quote).catch(() => null);
-  if (rate == null || !Number.isFinite(rate) || !(rate > 0)) {
+  const lookup = await usdPerUnitDetailed(pair.quote, opts).catch(() => null);
+  if (!lookup || !lookup.ok || lookup.rate == null || !Number.isFinite(lookup.rate) || !(lookup.rate > 0)) {
     return {
       exact: false,
       conv: 0,
+      stale: false,
       missingPair: conversionPair,
-      reason: `Required live conversion rate ${conversionPair} (${pair.quote}USD=X / USD${pair.quote}=X) is unavailable.`,
+      reason:
+        lookup?.reason ??
+        `Required live conversion rate ${conversionPair} (${pair.quote}USD=X / USD${pair.quote}=X) is unavailable.`,
+    };
+  }
+  if (lookup.stale) {
+    return {
+      exact: false,
+      conv: lookup.rate,
+      stale: true,
+      basis: "external_fx_rate_stale",
+      conversionPair,
+      missingPair: conversionPair,
+      source: lookup.source,
+      timestamp: lookup.timestamp,
+      ageSec: lookup.ageSec,
+      reason: lookup.reason ?? `Conversion rate ${conversionPair} is stale.`,
     };
   }
   return {
     exact: true,
-    conv: rate,
+    conv: lookup.rate,
+    stale: false,
     basis: "external_fx_rate",
     conversionPair,
+    source: lookup.source ?? "provider",
+    timestamp: lookup.timestamp ?? nowMs,
+    ageSec: lookup.ageSec ?? 0,
   };
 }
 
 export async function resolveInstrumentConversionToUsd(
   symbol: string,
   entryPrice: number,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
 ): Promise<ConversionResolution> {
+  const nowMs = opts.nowMs ?? Date.now();
   const pair = fxPair(symbol);
-  if (pair) return resolveFxConversionToUsd(pair, entryPrice);
+  if (pair) return resolveFxConversionToUsd(pair, entryPrice, opts);
 
   const detected = detectMarket(symbol);
   const inferredCurrency =
@@ -154,43 +387,81 @@ export async function resolveInstrumentConversionToUsd(
     return {
       exact: false,
       conv: 0,
+      stale: false,
       missingPair: `${symbol}/USD`,
       reason: `Quote currency for ${symbol} could not be determined.`,
     };
   }
 
   if (USD_LIKE.has(currency)) {
-    return { exact: true, conv: 1, basis: "quote_is_usd", conversionPair: null };
+    return {
+      exact: true,
+      conv: 1,
+      stale: false,
+      basis: "quote_is_usd",
+      conversionPair: null,
+      source: "exact_usd",
+      timestamp: nowMs,
+      ageSec: 0,
+    };
   }
 
-  const rate = await usdPerUnit(currency).catch(() => null);
-  if (rate == null || !Number.isFinite(rate) || !(rate > 0)) {
+  const lookup = await usdPerUnitDetailed(currency, opts).catch(() => null);
+  if (!lookup || !lookup.ok || lookup.rate == null || !Number.isFinite(lookup.rate) || !(lookup.rate > 0)) {
     return {
       exact: false,
       conv: 0,
+      stale: false,
       missingPair: `${currency}/USD`,
-      reason: `Required live conversion rate ${currency}/USD is unavailable.`,
+      reason: lookup?.reason ?? `Required live conversion rate ${currency}/USD is unavailable.`,
+    };
+  }
+  if (lookup.stale) {
+    return {
+      exact: false,
+      conv: lookup.rate,
+      stale: true,
+      basis: "external_fx_rate_stale",
+      conversionPair: lookup.conversionPair ?? `${currency}/USD`,
+      missingPair: lookup.conversionPair ?? `${currency}/USD`,
+      source: lookup.source,
+      timestamp: lookup.timestamp,
+      ageSec: lookup.ageSec,
+      reason: lookup.reason ?? `Conversion rate ${currency}/USD is stale.`,
     };
   }
   return {
     exact: true,
-    conv: rate,
+    conv: lookup.rate,
+    stale: false,
     basis: "external_fx_rate",
-    conversionPair: `${currency}/USD`,
+    conversionPair: lookup.conversionPair ?? `${currency}/USD`,
+    source: lookup.source ?? "provider",
+    timestamp: lookup.timestamp ?? nowMs,
+    ageSec: lookup.ageSec ?? 0,
   };
 }
 
 export async function quoteToUsd(
   pair: { base: string; quote: string },
   price: number,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
 ): Promise<number | null> {
-  const resolved = await resolveFxConversionToUsd(pair, price);
-  return resolved.exact ? resolved.conv : null;
+  const resolved = await resolveFxConversionToUsd(pair, price, opts);
+  return resolved.exact || (opts.allowStale && resolved.stale && resolved.conv > 0)
+    ? resolved.conv
+    : null;
 }
 
-export async function quoteCurrencyToUsd(symbol: string, price: number): Promise<number | null> {
-  const resolved = await resolveInstrumentConversionToUsd(symbol, price);
-  return resolved.exact ? resolved.conv : null;
+export async function quoteCurrencyToUsd(
+  symbol: string,
+  price: number,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
+): Promise<number | null> {
+  const resolved = await resolveInstrumentConversionToUsd(symbol, price, opts);
+  return resolved.exact || (opts.allowStale && resolved.stale && resolved.conv > 0)
+    ? resolved.conv
+    : null;
 }
 
 export interface PositionSizingInput {

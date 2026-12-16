@@ -150,8 +150,13 @@ import {
   executeTool,
   selectToolsForIntent,
 } from "./agent/agent.ts";
+import { evaluateResearchHealth } from "./signals/monitor.ts";
 import { appContextLine } from "./agent/context-line.ts";
 import { summariseSession } from "./agent/memory.ts";
+import {
+  summarizeToolPayload,
+  ToolOrchestrator,
+} from "./agent/research.ts";
 import {
   analyzeAttachment,
   formatImageForAgent,
@@ -292,6 +297,38 @@ export async function runCron(env: ServerEnv): Promise<{
       }
     } catch {
       // ignore paper tick errors
+    }
+
+    try {
+      const monitorKey = `research_monitor:${uid ?? "global"}`;
+      const prevMon = await repo.kvGet<{ evaluatedAt?: string }>(monitorKey).catch(() => null);
+      const prevAt = prevMon?.evaluatedAt ? Date.parse(prevMon.evaluatedAt) : 0;
+      if (!prevAt || Date.now() - prevAt >= 30 * 60_000) {
+        const resolved = await repo.resolvedSignals(1000).catch(() => []);
+        const openCount = await repo.countOpenSignals().catch(() => 0);
+        const stats = computeSignalStats(resolved, openCount);
+        const monitorReport = evaluateResearchHealth({
+          resolvedSignals: resolved.map((r) => ({
+            id: r.id,
+            symbol: r.symbol,
+            market: r.market,
+            setup: r.setup ?? null,
+            timeframe: r.timeframe,
+            direction: r.direction,
+            grade: r.grade ?? null,
+            status: r.status,
+            rMultiple: r.rMultiple ?? null,
+            netR: r.netR ?? null,
+            createdAt: r.createdAt,
+            signalTs: r.createdAt,
+            exitTs: r.exitTs ?? null,
+          })),
+          calibrationReport: stats.calibrationReport,
+        });
+        await repo.kvSet(monitorKey, monitorReport, 2 * 3_600_000).catch(() => {});
+      }
+    } catch {
+      // ignore research monitor tick errors
     }
   }
 
@@ -1161,6 +1198,67 @@ export function createServerApp(env: ServerEnv) {
       postFixShadowSnapshots: shadowBreakdown.postFix,
     });
     res.json({ signals, stats, shadowLogs, shadowBreakdown });
+  });
+
+  app.get("/api/signals/research-metrics", async (_req, res) => {
+    const { repo } = authOf(res);
+    const [resolved, openCount] = await Promise.all([
+      repo.resolvedSignals(1500),
+      repo.countOpenSignals(),
+    ]);
+    const stats = computeSignalStats(resolved, openCount);
+    const monitoring = evaluateResearchHealth({
+      resolvedSignals: resolved.map((r) => ({
+        id: r.id,
+        symbol: r.symbol,
+        market: r.market,
+        setup: r.setup ?? null,
+        timeframe: r.timeframe,
+        direction: r.direction,
+        grade: r.grade ?? null,
+        status: r.status,
+        rMultiple: r.rMultiple ?? null,
+        netR: r.netR ?? null,
+        createdAt: r.createdAt,
+        signalTs: r.createdAt,
+        exitTs: r.exitTs ?? null,
+      })),
+      calibrationReport: stats.calibrationReport,
+    });
+    res.json({
+      stats,
+      calibrationReport: stats.calibrationReport,
+      monitoring,
+      dataQuality: gatewayStatus(),
+    });
+  });
+
+  app.get("/api/signals/monitoring", async (_req, res) => {
+    const { repo } = authOf(res);
+    const [resolved, openCount] = await Promise.all([
+      repo.resolvedSignals(1500),
+      repo.countOpenSignals(),
+    ]);
+    const stats = computeSignalStats(resolved, openCount);
+    const monitoring = evaluateResearchHealth({
+      resolvedSignals: resolved.map((r) => ({
+        id: r.id,
+        symbol: r.symbol,
+        market: r.market,
+        setup: r.setup ?? null,
+        timeframe: r.timeframe,
+        direction: r.direction,
+        grade: r.grade ?? null,
+        status: r.status,
+        rMultiple: r.rMultiple ?? null,
+        netR: r.netR ?? null,
+        createdAt: r.createdAt,
+        signalTs: r.createdAt,
+        exitTs: r.exitTs ?? null,
+      })),
+      calibrationReport: stats.calibrationReport,
+    });
+    res.json({ monitoring });
   });
 
   app.get("/api/signals/latest", async (_req, res) => {
@@ -2938,29 +3036,12 @@ export function createServerApp(env: ServerEnv) {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    const runToolWithTimeout = async (
-      name: string,
-      args: Record<string, unknown>,
-    ): Promise<{ summary: string; data: unknown; meta?: Record<string, any> }> => {
-      const limitMs =
-        name === "scan_signals" || name === "deep_analysis" || name === "run_backtest"
-          ? 38_000
-          : 18_000;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          executeTool(name, args, { repo, tz }),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`Tool ${name} timed out after ${Math.round(limitMs / 1000)}s`)),
-              limitMs,
-            );
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    };
+    const orchestrator = new ToolOrchestrator({
+      executor: (name, args) => executeTool(name, args, { repo, tz }),
+      maxCallsPerTurn: 16,
+      defaultTimeoutMs: 20_000,
+      retryDelayMs: 200,
+    });
 
     let pendingAssistantId: string | null = null;
     try {
@@ -3137,8 +3218,14 @@ export function createServerApp(env: ServerEnv) {
       // Never abort mid-generation if the user navigates away; finish in background and persist to DB.
       for (let step = 0; step < 6; step++) {
         let stepStreamed = "";
+        const taskTier = intent.isCasualOrConcept
+          ? "fast"
+          : needsDeepReasoning
+            ? "deep_research"
+            : "standard";
         const completion = await geminiChatCompletion(llmMessages, tools, {
           thinkingLevel: step === 0 ? thinkingLevel : "medium",
+          taskTier,
           timeoutMs: 32_000,
           onDelta: (chunk) => {
             stepStreamed += chunk;
@@ -3161,32 +3248,35 @@ export function createServerApp(env: ServerEnv) {
           tool_calls: choice.tool_calls,
         });
 
-        const toolResults = await Promise.all(
-          choice.tool_calls.map(async (call) => {
-            let parsedArgs: Record<string, unknown> = {};
-            try {
-              parsedArgs = JSON.parse(call.function.arguments || "{}");
-            } catch {
-              parsedArgs = {};
-            }
-            emit("tool_start", { name: call.function.name, args: parsedArgs });
-            let out: any;
-            try {
-              out = await runToolWithTimeout(call.function.name, parsedArgs);
-            } catch (err) {
-              out = {
-                summary: `Tool failed: ${err instanceof Error ? err.message : "error"}`,
-                data: { error: err instanceof Error ? err.message : "error" },
-              };
-            }
-            emit("tool_end", { name: call.function.name, summary: out.summary, meta: out.meta });
-            return { call, out };
-          }),
-        );
+        const parsedCalls = choice.tool_calls.map((call) => {
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = JSON.parse(call.function.arguments || "{}");
+          } catch {
+            parsedArgs = {};
+          }
+          return { id: call.id, name: call.function.name, args: parsedArgs };
+        });
 
-        for (const { call, out } of toolResults) {
+        const batchResults = await orchestrator.executeBatch(parsedCalls, {
+          onStart: (c) => emit("tool_start", { name: c.name, args: c.args }),
+          onEnd: (res) =>
+            emit("tool_end", {
+              name: res.call.name,
+              summary: res.output.summary,
+              meta: {
+                ...(res.output.meta ?? {}),
+                cached: res.cached,
+                retried: res.retried,
+                blockedByGuard: res.blockedByGuard,
+              },
+            }),
+        });
+
+        for (const res of batchResults) {
+          const out = res.output;
           toolTrace.push({
-            name: call.function.name,
+            name: res.call.name,
             summary: String(out.summary ?? ""),
           });
           if (out.meta?.signalCards) collectedSignalCards.push(...out.meta.signalCards);
@@ -3197,9 +3287,9 @@ export function createServerApp(env: ServerEnv) {
 
           llmMessages.push({
             role: "tool",
-            tool_call_id: call.id,
-            name: call.function.name,
-            content: JSON.stringify({ summary: out.summary, data: out.data }),
+            tool_call_id: res.call.id,
+            name: res.call.name,
+            content: summarizeToolPayload(out, 16_000),
           });
         }
       }

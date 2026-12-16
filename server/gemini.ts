@@ -33,8 +33,11 @@ export interface ChatCompletionResult {
   }>;
 }
 
+export type GeminiTaskTier = "fast" | "standard" | "deep_research";
+
 export interface ChatCompletionOptions {
   thinkingLevel?: "low" | "medium";
+  taskTier?: GeminiTaskTier;
   timeoutMs?: number;
   onDelta?: (text: string) => void;
 }
@@ -47,11 +50,109 @@ export interface WebSearchHit {
   published?: string;
 }
 
-// Active, non-deprecated Gemini models supported without paid-key prompt
+// Active, non-deprecated Gemini models supported by the platform
+export const APPROVED_GEMINI_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-3.5-flash-lite",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+] as const;
+
+const APPROVED_MODEL_SET = new Set<string>(APPROVED_GEMINI_MODELS);
+
+const DEPRECATED_MODEL_PATTERN = /^(?:gemini-1\.|gemini-2\.|gemini-pro|models\/gemini-1\.|models\/gemini-2\.)/i;
+
+// Default pool uses active non-deprecated free/standard models; paid models are only attempted if explicitly configured via env
 const DEFAULT_MODEL_POOL = [
   "gemini-4-hydrogen",
   "gemini-3.5-flash-lite",
 ];
+
+export function validateGeminiModel(model?: string | null): {
+  valid: boolean;
+  normalized: string | null;
+  reason?: string;
+} {
+  const trimmed = String(model ?? "").trim();
+  if (!trimmed) return { valid: false, normalized: null, reason: "empty model name" };
+  if (DEPRECATED_MODEL_PATTERN.test(trimmed)) {
+    return {
+      valid: false,
+      normalized: null,
+      reason: `Deprecated model "${trimmed}" is disallowed; use active Gemini 3.5/4 models.`,
+    };
+  }
+  if (!APPROVED_MODEL_SET.has(trimmed)) {
+    return {
+      valid: false,
+      normalized: null,
+      reason: `Unrecognized model "${trimmed}" is not in the approved Gemini allowlist.`,
+    };
+  }
+  return { valid: true, normalized: trimmed };
+}
+
+export interface AgentModelConfig {
+  fast: string[];
+  standard: string[];
+  deep_research: string[];
+  rejectedConfiguredModels: Array<{ envVar: string; value: string; reason: string }>;
+}
+
+export function resolveAgentModelConfig(
+  env: Record<string, string | undefined> = process.env,
+): AgentModelConfig {
+  const rejected: AgentModelConfig["rejectedConfiguredModels"] = [];
+  const checkEnv = (envVar: string): string | null => {
+    const raw = env[envVar]?.trim();
+    if (!raw) return null;
+    const res = validateGeminiModel(raw);
+    if (!res.valid) {
+      rejected.push({ envVar, value: raw, reason: res.reason ?? "invalid model" });
+      return null;
+    }
+    return res.normalized;
+  };
+
+  const configuredFast = checkEnv("GEMINI_FAST_MODEL");
+  const configuredMain = checkEnv("GEMINI_MODEL");
+  const configuredResearch = checkEnv("GEMINI_RESEARCH_MODEL");
+
+  const uniq = (list: Array<string | null | undefined>) => {
+    const out: string[] = [];
+    for (const m of list) {
+      if (m && !out.includes(m)) out.push(m);
+    }
+    return out;
+  };
+
+  return {
+    fast: uniq([configuredFast, "gemini-3.5-flash-lite", "gemini-4-hydrogen", ...DEFAULT_MODEL_POOL]),
+    standard: uniq([configuredMain, ...DEFAULT_MODEL_POOL]),
+    deep_research: uniq([configuredResearch, configuredMain, ...DEFAULT_MODEL_POOL]),
+    rejectedConfiguredModels: rejected,
+  };
+}
+
+export function selectModelsForTask(
+  taskTier: GeminiTaskTier = "standard",
+  preferredModel?: string | null,
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const cfg = resolveAgentModelConfig(env);
+  const tierList = cfg[taskTier] ?? cfg.standard;
+  const ordered: string[] = [];
+  const pushValid = (m?: string | null) => {
+    if (!m) return;
+    const v = validateGeminiModel(m);
+    if (v.valid && v.normalized && !ordered.includes(v.normalized)) {
+      ordered.push(v.normalized);
+    }
+  };
+  pushValid(preferredModel);
+  for (const m of tierList) pushValid(m);
+  return ordered.length ? ordered : [...DEFAULT_MODEL_POOL];
+}
 
 const modelCooldownUntil = new Map<string, number>();
 let lastHealthyModel: string | null = null;
@@ -80,18 +181,13 @@ function getClient(): GoogleGenAI {
   });
 }
 
-function getCandidateModels(preferredModel?: string | null): string[] {
-  const envModel = process.env.GEMINI_MODEL?.trim();
-  const ordered: string[] = [];
-  const pushUnique = (m?: string | null) => {
-    if (m && !ordered.includes(m)) ordered.push(m);
-  };
-
-  pushUnique(preferredModel);
-  pushUnique(envModel);
-  pushUnique(lastHealthyModel);
-  for (const m of DEFAULT_MODEL_POOL) {
-    pushUnique(m);
+function getCandidateModels(
+  preferredModel?: string | null,
+  taskTier: GeminiTaskTier = "standard",
+): string[] {
+  const ordered = selectModelsForTask(taskTier, preferredModel);
+  if (lastHealthyModel && !ordered.includes(lastHealthyModel)) {
+    ordered.push(lastHealthyModel);
   }
 
   const now = Date.now();
@@ -142,7 +238,14 @@ function classifyAndCooldownModel(model: string, err: unknown): boolean {
     modelCooldownUntil.set(model, Date.now() + (isDaily ? 30 * 60_000 : 20_000));
     return true;
   }
-  if (status === 404 || msg.includes('"code":404') || msg.includes("NOT_FOUND")) {
+  if (
+    status === 404 ||
+    status === 403 ||
+    msg.includes('"code":404') ||
+    msg.includes('"code":403') ||
+    msg.includes("NOT_FOUND") ||
+    msg.includes("PERMISSION_DENIED")
+  ) {
     modelCooldownUntil.set(model, Date.now() + 60 * 60_000);
     return true;
   }
@@ -501,11 +604,15 @@ export async function geminiChatCompletion(
   const functionDeclarations = convertTools(tools);
   const preferredModel = findPreferredModelForMessages(messages);
   const thinkingLevel = options.thinkingLevel ?? "low";
+  const taskTier = options.taskTier ?? (thinkingLevel === "medium" ? "deep_research" : "standard");
+  const candidateModels = getCandidateModels(preferredModel, taskTier);
   const timeoutMs = options.timeoutMs ?? 32_000;
 
   // Use streaming when caller supplies onDelta so final answers appear incrementally in real time.
   if (options.onDelta) {
-    const { model: usedModel, result } = await runWithModelFailover(preferredModel, async (model) => {
+    const { model: usedModel, result } = await runWithModelFailover(
+      preferredModel,
+      async (model) => {
       const { systemInstruction, contents } = buildContents(messages);
       const stream = await withTimeout(
         ai.models.generateContentStream({
@@ -557,7 +664,7 @@ export async function geminiChatCompletion(
       })();
 
       return withTimeout(consume, timeoutMs, `Gemini response (${model})`);
-    });
+    }, { candidates: candidateModels });
 
     if (result.collectedCalls.length > 0 && result.allParts.length > 0) {
       rawContentByToolCalls.set(result.collectedCalls, {
@@ -596,6 +703,7 @@ export async function geminiChatCompletion(
         `Gemini completion (${model})`,
       );
     },
+    { candidates: candidateModels },
   );
 
   const candidateContent = response.candidates?.[0]?.content;

@@ -22,6 +22,7 @@ import type {
   MacroOverview,
   PaperAccount,
   QuoteData,
+  ResearchMonitoringSummary,
   ScanTask,
   SentimentData,
   Shadow5yLogEntry,
@@ -30,6 +31,7 @@ import type {
   VerifyResult,
 } from '../lib/types';
 import { HistoricalPatternCard } from '../components/HistoricalPatternCard';
+import { ResearchMetricsPanel } from '../components/ResearchMetricsPanel';
 import {
   evaluatePatternAgreementClient,
   Pattern5yBadge,
@@ -173,6 +175,7 @@ export function SignalsView({
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState<string>('all');
   const [ledgerPage, setLedgerPage] = useState(1);
   const [stats, setStats] = useState<SignalStats | null>(null);
+  const [monitoring, setMonitoring] = useState<ResearchMonitoringSummary | null>(null);
   const [verifyingOutcomes, setVerifyingOutcomes] = useState(false);
 
   // Tasks & Paper Auto-Trade state
@@ -243,7 +246,10 @@ export function SignalsView({
   const loadLedger = async (status = ledgerStatusFilter) => {
     setLedgerError('');
     try {
-      const res = await api.listSignals(300, status);
+      const [res, metricsRes] = await Promise.all([
+        api.listSignals(300, status),
+        api.getResearchMetrics().catch(() => null),
+      ]);
       const seen = new Set<string>();
       const unique = (res.signals || []).filter((s) => {
         const key = s.id || `${s.symbol}|${s.timeframe}|${s.direction}|${s.createdAt}`;
@@ -253,6 +259,7 @@ export function SignalsView({
       });
       setSavedSignals(unique);
       setStats(res.stats || null);
+      setMonitoring(metricsRes?.monitoring || null);
       setShadowLogs(res.shadowLogs || []);
       setLedgerPage((prev) => {
         const maxPages = Math.max(1, Math.ceil(unique.length / 25));
@@ -1354,6 +1361,84 @@ export function SignalsView({
                       <Pattern5yBadge compact confirmation={item.pattern5y} />
                     )}
 
+                    {(item.regimeAnalysis || item.mtfAlignment || item.eventRiskGate || (item.rejectionReasons && item.rejectionReasons.length > 0)) && (
+                      <div className="rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2 text-[11px] text-slate-300 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          {item.regimeAnalysis && (
+                            <span>
+                              Regime:{' '}
+                              <strong className="text-slate-100">
+                                {formatRegime(item.regimeAnalysis.regime)}
+                              </strong>
+                              {item.regimeSuitability && item.regimeSuitability.suitability !== 'ideal' && item.regimeSuitability.suitability !== 'acceptable' && (
+                                <span
+                                  className={
+                                    item.regimeSuitability.suitability === 'avoid'
+                                      ? ' text-rose-400'
+                                      : ' text-amber-400'
+                                  }
+                                >
+                                  {' '}
+                                  ({item.regimeSuitability.suitability})
+                                </span>
+                              )}
+                            </span>
+                          )}
+                          {item.mtfAlignment && (
+                            <span>
+                              MTF:{' '}
+                              <strong
+                                className={
+                                  item.mtfAlignment.alignmentState === 'full_alignment'
+                                    ? 'text-emerald-400'
+                                    : item.mtfAlignment.alignmentState === 'partial_alignment'
+                                      ? 'text-sky-400'
+                                      : 'text-amber-400'
+                                }
+                              >
+                                {formatRegime(item.mtfAlignment.alignmentState)} ({item.mtfAlignment.alignmentScore}/100)
+                              </strong>
+                            </span>
+                          )}
+                          {item.eventRiskGate && item.eventRiskGate.level !== 'normal' && (
+                            <span>
+                              Event Gate:{' '}
+                              <strong
+                                className={
+                                  item.eventRiskGate.blocksNewEntry
+                                    ? 'text-rose-400'
+                                    : 'text-amber-400'
+                                }
+                              >
+                                {formatRegime(item.eventRiskGate.level)}
+                              </strong>
+                            </span>
+                          )}
+                          {item.entryQuality && (
+                            <span>
+                              Entry:{' '}
+                              <strong
+                                className={
+                                  item.entryQuality === 'optimal'
+                                    ? 'text-emerald-400'
+                                    : item.entryQuality === 'acceptable'
+                                      ? 'text-slate-200'
+                                      : 'text-amber-400'
+                                }
+                              >
+                                {formatRegime(item.entryQuality)}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                        {item.rejectionReasons && item.rejectionReasons.length > 0 && (
+                          <div className="text-[11px] text-rose-300">
+                            Gates: {item.rejectionReasons.join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {item.rationale && (
                       <div className="space-y-1">
                         <p className="text-xs text-slate-300 leading-relaxed">
@@ -1974,6 +2059,11 @@ export function SignalsView({
                 </span>
               )}
             </div>
+
+            <ResearchMetricsPanel
+              report={stats?.calibrationReport}
+              monitoring={monitoring}
+            />
 
             {stats?.byPattern5y && (() => {
               const p5 = stats.byPattern5y;

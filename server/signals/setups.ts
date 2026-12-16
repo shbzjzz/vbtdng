@@ -16,6 +16,7 @@ import {
   stochastic,
   swingPivots,
 } from "./indicators.ts";
+import { causalRollingMedian } from "./regime.ts";
 
 export const SETUP_LABELS: Record<string, string> = {
   trend_pullback: "Trend pullback (continuation)",
@@ -321,7 +322,7 @@ export function regimeOf(
 
 export function detectMarketRegime(c: SignalContext, i = c.i): MarketRegime {
   const ap = c.atrPct[i];
-  const med = c.atrPctMedian;
+  const med = causalRollingMedian(c.atrPct, i, 100) ?? c.atrPctMedian;
   if (ap != null && med != null && med > 0 && ap > 1.85 * med) {
     return "volatile";
   }
@@ -490,10 +491,11 @@ function meanReversion(c: SignalContext, i: number, dir: 1 | -1): SetupHit | nul
   if (!backInside || !directionOk || (dir === 1 ? closePos < 0.5 : closePos > 0.5)) return null;
 
   const ap = c.atrPct[i];
-  if (ap != null && c.atrPctMedian && ap > 3 * c.atrPctMedian) return null;
+  const causalMed = causalRollingMedian(c.atrPct, i, 100) ?? c.atrPctMedian;
+  if (ap != null && causalMed && ap > 3 * causalMed) return null;
   const pivotNear = c.pivots.some(
     (pv) =>
-      pv.index < i - 1 &&
+      pv.index <= i - 3 &&
       (dir === 1
         ? pv.kind === "low" && Math.abs(pv.price - b.low) <= 0.6 * a
         : pv.kind === "high" && Math.abs(pv.price - b.high) <= 0.6 * a),

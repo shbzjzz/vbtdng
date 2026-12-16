@@ -9,6 +9,7 @@ import {
   fxPair,
   getRiskQuoteProvider,
   quoteCurrencyToUsd,
+  resolveInstrumentConversionToUsd,
   setRiskQuoteProvider,
 } from "../risk/manager.ts";
 import type { MarketKind, ProtectiveOrder } from "../types.ts";
@@ -46,6 +47,34 @@ export function setPaperProviders(opts: {
   if (opts.clock) clockProvider = opts.clock;
 }
 
+export interface MissingConversionIssue {
+  symbol: string;
+  conversionPair: string;
+  reason: string;
+  stage: "order_replay" | "mark_to_market";
+  orderId?: string;
+}
+
+export interface StaleConversionIssue {
+  symbol: string;
+  conversionPair: string;
+  rate: number;
+  source: string | null;
+  ageSec: number | null;
+  reason: string;
+  stage: "order_replay" | "mark_to_market";
+}
+
+export interface AccountValuationSummary {
+  status: "complete" | "stale" | "incomplete";
+  complete: boolean;
+  exact: boolean;
+  stale: boolean;
+  missingConversions: MissingConversionIssue[];
+  staleConversions: StaleConversionIssue[];
+  warnings: string[];
+}
+
 interface PositionAccumulator {
   qty: number;
   avgPrice: number;
@@ -54,6 +83,13 @@ interface PositionAccumulator {
   cashflow: number;
   openedAt: number;
   entryFeesUsd: number;
+  valuationIncomplete: boolean;
+  valuationStale: boolean;
+  missingConversionPair: string | null;
+  missingConversionReason: string | null;
+  staleConversionReason: string | null;
+  lastConversionSource: string | null;
+  lastConversionRate: number | null;
 }
 
 const emptyPosition = (): PositionAccumulator => ({
@@ -64,7 +100,52 @@ const emptyPosition = (): PositionAccumulator => ({
   cashflow: 0,
   openedAt: 0,
   entryFeesUsd: 0,
+  valuationIncomplete: false,
+  valuationStale: false,
+  missingConversionPair: null,
+  missingConversionReason: null,
+  staleConversionReason: null,
+  lastConversionSource: null,
+  lastConversionRate: null,
 });
+
+function applyNativeQuantityOnly(
+  pos: PositionAccumulator,
+  side: "buy" | "sell",
+  qty: number,
+  price: number,
+  fee: number,
+  feeIsUsd: boolean,
+  filledAt: number,
+): void {
+  const signed = side === "buy" ? qty : -qty;
+  const feeUsd = feeIsUsd ? fee : 0;
+  if (pos.qty !== 0 && Math.sign(pos.qty) !== Math.sign(signed)) {
+    const absPos = Math.abs(pos.qty);
+    const closed = Math.min(absPos, qty);
+    if (qty > closed) {
+      pos.avgPrice = price;
+      pos.openedAt = filledAt;
+    }
+    if (feeIsUsd) {
+      pos.cashflow -= feeUsd;
+    }
+  } else {
+    if (pos.qty === 0) pos.openedAt = filledAt;
+    pos.avgPrice = (Math.abs(pos.qty) * pos.avgPrice + qty * price) / (Math.abs(pos.qty) + qty);
+    if (feeIsUsd) {
+      pos.entryFeesUsd += feeUsd;
+      pos.cashflow -= feeUsd;
+    }
+  }
+  pos.qty += signed;
+  if (Math.abs(pos.qty) < 1e-9) {
+    pos.qty = 0;
+    pos.avgPrice = 0;
+    pos.basis = 0;
+    pos.openedAt = 0;
+  }
+}
 
 export function applyFill(
   pos: PositionAccumulator,
@@ -175,68 +256,161 @@ type OrderRow = Awaited<ReturnType<AppRepo["listOrders"]>>[number];
 const byFillTime = (a: OrderRow, b: OrderRow) =>
   (a.filledAt ?? a.createdAt) - (b.filledAt ?? b.createdAt);
 
-export async function computePositions(orders: OrderRow[]) {
+export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
+  positions: Map<string, PositionAccumulator>;
+  missingConversions: MissingConversionIssue[];
+  staleConversions: StaleConversionIssue[];
+}> {
   const positions = new Map<string, PositionAccumulator>();
+  const missingConversions: MissingConversionIssue[] = [];
+  const staleConversions: StaleConversionIssue[] = [];
+
   for (const o of [...orders].sort(byFillTime)) {
     if (o.status !== "filled" || o.filledPrice == null) continue;
     const pos = positions.get(o.symbol) ?? emptyPosition();
     positions.set(o.symbol, pos);
-    const conv = (await quoteCurrencyToUsd(o.symbol, o.filledPrice).catch(() => null)) ?? 1;
+    const convRes = await resolveInstrumentConversionToUsd(o.symbol, o.filledPrice, {
+      allowStale: true,
+    });
+    const usableConv = convRes.exact || (convRes.stale && convRes.conv > 0) ? convRes.conv : null;
+    if (usableConv == null) {
+      // NEVER silently substitute conv = 1. Preserve native qty/avgPrice & flag incomplete valuation.
+      pos.valuationIncomplete = true;
+      const missingPair = !convRes.exact ? convRes.missingPair : `${o.symbol}/USD`;
+      const reason = !convRes.exact ? convRes.reason : "USD conversion unavailable.";
+      pos.missingConversionPair = missingPair;
+      pos.missingConversionReason = reason;
+      missingConversions.push({
+        symbol: o.symbol,
+        conversionPair: missingPair,
+        reason,
+        stage: "order_replay",
+        orderId: o.id,
+      });
+      applyNativeQuantityOnly(
+        pos,
+        o.side,
+        o.filledQty ?? o.qty,
+        o.filledPrice,
+        o.fee,
+        o.feeCurrency === "USD",
+        o.filledAt ?? o.createdAt,
+      );
+      continue;
+    }
+
+    pos.lastConversionRate = usableConv;
+    pos.lastConversionSource = convRes.source ?? null;
+    if (!convRes.exact && convRes.stale) {
+      pos.valuationStale = true;
+      pos.staleConversionReason = convRes.reason;
+      staleConversions.push({
+        symbol: o.symbol,
+        conversionPair: convRes.conversionPair ?? convRes.missingPair,
+        rate: usableConv,
+        source: convRes.source ?? null,
+        ageSec: convRes.ageSec ?? null,
+        reason: convRes.reason,
+        stage: "order_replay",
+      });
+    }
+
     applyFill(
       pos,
       o.side,
       o.filledQty ?? o.qty,
       o.filledPrice,
       o.fee,
-      conv,
+      usableConv,
       fxPair(o.symbol) !== null,
       o.filledAt ?? o.createdAt,
       o.feeCurrency === "USD",
     );
   }
+  return { positions, missingConversions, staleConversions };
+}
+
+export async function computePositions(orders: OrderRow[]) {
+  const { positions } = await computePositionsDetailed(orders);
   return positions;
 }
 
 /**
  * Replays filled orders for an account and returns exact gross/fees/net P&L per closing order ID,
  * used to reconcile legacy Trade Journal rows whose gross_pnl_usd / fees_usd were previously null.
+ * Never fabricates USD P&L using conv=1 when a cross-currency conversion rate is unavailable.
  */
 export async function computeClosedOrderPnlMap(
   orders: OrderRow[],
-): Promise<Map<string, { grossPnlUsd: number; feesUsd: number; netPnlUsd: number }>> {
+): Promise<
+  Map<
+    string,
+    {
+      grossPnlUsd: number;
+      feesUsd: number;
+      netPnlUsd: number;
+      valuationStatus: "exact" | "stale";
+      conversionRate: number;
+    }
+  >
+> {
   const positions = new Map<string, PositionAccumulator>();
-  const map = new Map<string, { grossPnlUsd: number; feesUsd: number; netPnlUsd: number }>();
+  const map = new Map<
+    string,
+    {
+      grossPnlUsd: number;
+      feesUsd: number;
+      netPnlUsd: number;
+      valuationStatus: "exact" | "stale";
+      conversionRate: number;
+    }
+  >();
   for (const o of [...orders].sort(byFillTime)) {
     if (o.status !== "filled" || o.filledPrice == null) continue;
     const pos = positions.get(o.symbol) ?? emptyPosition();
     positions.set(o.symbol, pos);
-    const conv = (await quoteCurrencyToUsd(o.symbol, o.filledPrice).catch(() => null)) ?? 1;
+    const convRes = await resolveInstrumentConversionToUsd(o.symbol, o.filledPrice, {
+      allowStale: true,
+    });
+    const usableConv = convRes.exact || (convRes.stale && convRes.conv > 0) ? convRes.conv : null;
+    if (usableConv == null) {
+      pos.valuationIncomplete = true;
+      applyNativeQuantityOnly(
+        pos,
+        o.side,
+        o.filledQty ?? o.qty,
+        o.filledPrice,
+        o.fee,
+        o.feeCurrency === "USD",
+        o.filledAt ?? o.createdAt,
+      );
+      continue;
+    }
+    const isStale = !convRes.exact && convRes.stale;
+    if (isStale) pos.valuationStale = true;
     const info = applyFill(
       pos,
       o.side,
       o.filledQty ?? o.qty,
       o.filledPrice,
       o.fee,
-      conv,
+      usableConv,
       fxPair(o.symbol) !== null,
       o.filledAt ?? o.createdAt,
       o.feeCurrency === "USD",
     );
-    if (info.closedQty > 0) {
+    if (info.closedQty > 0 && !pos.valuationIncomplete) {
       map.set(o.id, {
         grossPnlUsd: Math.round(info.grossPnlUsd * 10000) / 10000,
         feesUsd: Math.round(info.feesUsd * 10000) / 10000,
         netPnlUsd: Math.round(info.closedRealizedUsd * 10000) / 10000,
+        valuationStatus: pos.valuationStale || isStale ? "stale" : "exact",
+        conversionRate: usableConv,
       });
     }
   }
   return map;
 }
-
-const fallbackConversion = (symbol: string, price: number): number => {
-  const pair = fxPair(symbol);
-  return pair && pair.base === "USD" && price > 0 ? 1 / price : 1;
-};
 
 export async function getActivePaperBroker(
   store: AppRepo,
@@ -284,7 +458,10 @@ export async function snapshotFromAccount(
   brokerProfile?: PaperBrokerProfile,
 ) {
   const profile = brokerProfile ?? getPaperBrokerProfile();
-  const positions = await computePositions(orders);
+  const replay = await computePositionsDetailed(orders);
+  const positions = replay.positions;
+  const missingConversions: MissingConversionIssue[] = [...replay.missingConversions];
+  const staleConversions: StaleConversionIssue[] = [...replay.staleConversions];
   const open = [...positions].filter(([, p]) => p.qty !== 0);
   const live = new Map<string, number>();
   const qp = getRiskQuoteProvider();
@@ -294,7 +471,7 @@ export async function snapshotFromAccount(
       try {
         live.set(symbol, (await qp(symbol, { fresh: true })).price);
       } catch {
-        // fallback to avgPrice
+        // fallback to avgPrice when quote feed is temporarily unreachable
       }
     }),
   );
@@ -306,6 +483,7 @@ export async function snapshotFromAccount(
   let shortNotional = 0;
   let longNonFxNotional = 0;
   let openValue = 0;
+  let unrealizedTotal = 0;
   const outPositions: Array<{
     symbol: string;
     market: string;
@@ -313,10 +491,17 @@ export async function snapshotFromAccount(
     avgCost: number;
     lastPrice: number;
     marketValue: number;
+    marketValueUsd: number | null;
     unrealizedPnl: number;
-    unrealizedPct: number;
+    unrealizedPnlUsd: number | null;
+    unrealizedPct: number | null;
     openEntryFeesUsd: number;
     openedAt: number;
+    valuationStatus: "complete" | "stale" | "incomplete";
+    conversionRate: number | null;
+    conversionSource: string | null;
+    missingConversionPair: string | null;
+    valuationNote: string | null;
   }> = [];
 
   for (const [symbol, pos] of positions) {
@@ -325,20 +510,73 @@ export async function snapshotFromAccount(
     if (!pos.qty) continue;
     openEntryFeesTotal += pos.entryFeesUsd;
     const price = live.get(symbol) ?? pos.avgPrice;
-    const conv =
-      (await quoteCurrencyToUsd(symbol, price).catch(() => null)) ??
-      fallbackConversion(symbol, price);
-    const notional = Math.abs(pos.qty) * price * conv;
+    const convRes = await resolveInstrumentConversionToUsd(symbol, price, { allowStale: true });
+    const usableConv = convRes.exact || (convRes.stale && convRes.conv > 0) ? convRes.conv : null;
+
+    if (usableConv == null || pos.valuationIncomplete) {
+      const missingPair = !convRes.exact
+        ? convRes.missingPair
+        : (pos.missingConversionPair ?? `${symbol}/USD`);
+      const reason = !convRes.exact
+        ? convRes.reason
+        : (pos.missingConversionReason ?? "USD conversion unavailable.");
+      if (usableConv == null) {
+        missingConversions.push({
+          symbol,
+          conversionPair: missingPair,
+          reason,
+          stage: "mark_to_market",
+        });
+      }
+      outPositions.push({
+        symbol,
+        market: detectMarket(symbol).market,
+        qty: pos.qty,
+        avgCost: pos.avgPrice,
+        lastPrice: price,
+        marketValue: 0,
+        marketValueUsd: null,
+        unrealizedPnl: 0,
+        unrealizedPnlUsd: null,
+        unrealizedPct: null,
+        openEntryFeesUsd: pos.entryFeesUsd,
+        openedAt: pos.openedAt,
+        valuationStatus: "incomplete",
+        conversionRate: null,
+        conversionSource: null,
+        missingConversionPair: missingPair,
+        valuationNote: reason,
+      });
+      continue;
+    }
+
+    const isStaleMtm = !convRes.exact && convRes.stale;
+    if (isStaleMtm) {
+      staleConversions.push({
+        symbol,
+        conversionPair: convRes.conversionPair ?? convRes.missingPair,
+        rate: usableConv,
+        source: convRes.source ?? null,
+        ageSec: convRes.ageSec ?? null,
+        reason: convRes.reason,
+        stage: "mark_to_market",
+      });
+    }
+
+    const notional = Math.abs(pos.qty) * price * usableConv;
     const isFx = fxPair(symbol) !== null;
     const isShort = !isFx && pos.qty < 0;
     const isMargined = isFx || isShort;
     const unrealizedPnl = isMargined
-      ? pos.qty * (price - pos.avgPrice) * conv
-      : pos.qty * price * conv - pos.basis;
+      ? pos.qty * (price - pos.avgPrice) * usableConv
+      : pos.qty * price * usableConv - pos.basis;
     openValue += isMargined ? unrealizedPnl : pos.basis + unrealizedPnl;
+    unrealizedTotal += unrealizedPnl;
     if (isFx) forexNotional += notional;
     else if (isShort) shortNotional += notional;
     else longNonFxNotional += notional;
+
+    const posStale = pos.valuationStale || isStaleMtm;
     outPositions.push({
       symbol,
       market: detectMarket(symbol).market,
@@ -346,12 +584,53 @@ export async function snapshotFromAccount(
       avgCost: pos.avgPrice,
       lastPrice: price,
       marketValue: notional,
+      marketValueUsd: notional,
       unrealizedPnl,
+      unrealizedPnlUsd: unrealizedPnl,
       unrealizedPct: notional > 0 ? (unrealizedPnl / notional) * 100 : 0,
       openEntryFeesUsd: pos.entryFeesUsd,
       openedAt: pos.openedAt,
+      valuationStatus: posStale ? "stale" : "complete",
+      conversionRate: usableConv,
+      conversionSource: convRes.source ?? pos.lastConversionSource,
+      missingConversionPair: null,
+      valuationNote: posStale ? (!convRes.exact ? convRes.reason : pos.staleConversionReason) : null,
     });
   }
+
+  // Deduplicate warnings cleanly
+  const dedupMissing = new Map<string, MissingConversionIssue>();
+  for (const m of missingConversions) {
+    const k = `${m.symbol}:${m.conversionPair}:${m.stage}`;
+    if (!dedupMissing.has(k)) dedupMissing.set(k, m);
+  }
+  const dedupStale = new Map<string, StaleConversionIssue>();
+  for (const s of staleConversions) {
+    const k = `${s.symbol}:${s.conversionPair}:${s.stage}`;
+    if (!dedupStale.has(k)) dedupStale.set(k, s);
+  }
+  const uniqueMissing = [...dedupMissing.values()];
+  const uniqueStale = [...dedupStale.values()];
+  const valuationWarnings: string[] = [
+    ...uniqueMissing.map(
+      (m) => `Incomplete USD valuation for ${m.symbol}: missing ${m.conversionPair} (${m.reason})`,
+    ),
+    ...uniqueStale.map(
+      (s) =>
+        `Stale FX conversion for ${s.symbol} (${s.conversionPair}${s.ageSec != null ? `, ${s.ageSec}s old` : ""}): ${s.reason}`,
+    ),
+  ];
+  const valuationStatus: AccountValuationSummary["status"] =
+    uniqueMissing.length > 0 ? "incomplete" : uniqueStale.length > 0 ? "stale" : "complete";
+  const valuation: AccountValuationSummary = {
+    status: valuationStatus,
+    complete: valuationStatus !== "incomplete",
+    exact: valuationStatus === "complete",
+    stale: valuationStatus === "stale",
+    missingConversions: uniqueMissing,
+    staleConversions: uniqueStale,
+    warnings: valuationWarnings,
+  };
 
   const nav = cash + openValue;
   const creditBonus = computeBrokerCreditBonus(account.startingCash, profile);
@@ -364,6 +643,7 @@ export async function snapshotFromAccount(
       : forexNotional / fxLev + shortNotional * 0.5;
   const marginLevelPct = marginUsed > 0 ? (equity / marginUsed) * 100 : null;
   const activeProtective = protectiveOrders.filter((p) => p.status === "active");
+  const expectedNav = account.startingCash + realizedTotal + unrealizedTotal - openEntryFeesTotal;
 
   return {
     id: account.id,
@@ -381,6 +661,9 @@ export async function snapshotFromAccount(
     totalPnlPct: account.startingCash > 0 ? ((nav - account.startingCash) / account.startingCash) * 100 : 0,
     openOrders: orders.filter((o) => o.status === "pending").length,
     realizedPnl: realizedTotal,
+    realizedPnlUsd: valuation.complete ? realizedTotal : null,
+    unrealizedPnlUsd: valuation.complete ? unrealizedTotal : null,
+    exactUsdPnl: valuation.exact,
     openEntryFeesUsd: openEntryFeesTotal,
     forexNotional,
     marginUsed,
@@ -389,6 +672,19 @@ export async function snapshotFromAccount(
     leverage: equity > 0 ? (forexNotional + shortNotional + (profile.cfdLeverage > 1 ? longNonFxNotional : 0)) / equity : null,
     brokerId: profile.id,
     brokerProfile: profile,
+    valuation,
+    reconciliation: {
+      startingCash: account.startingCash,
+      realizedPnl: realizedTotal,
+      unrealizedPnl: unrealizedTotal,
+      openEntryFeesUsd: openEntryFeesTotal,
+      cash,
+      nav,
+      equity,
+      creditBonus,
+      navDiscrepancyUsd: Math.round((nav - expectedNav) * 10_000) / 10_000,
+      exact: valuation.exact,
+    },
   };
 }
 
@@ -452,9 +748,19 @@ async function bookFill(
     exitReason?: string | null;
     protectiveOrderId?: string | null;
     stopLossForJournal?: number | null;
+    allowStaleConversion?: boolean;
   } = {},
 ) {
-  const conv = (await quoteCurrencyToUsd(order.symbol, price).catch(() => null)) ?? 1;
+  const convRes = await resolveInstrumentConversionToUsd(order.symbol, price, {
+    allowStale: Boolean(meta.allowStaleConversion || meta.protectiveOrderId),
+  });
+  const conv =
+    convRes.exact || ((meta.allowStaleConversion || meta.protectiveOrderId) && convRes.stale && convRes.conv > 0)
+      ? convRes.conv
+      : null;
+  if (conv == null || !Number.isFinite(conv) || !(conv > 0)) {
+    return { fee: 0, filled: false, rMultiple: null, closedQty: 0 };
+  }
   const brokerProfile = await getActivePaperBroker(store, order.accountId);
   const notionalUsd = price * order.qty * conv;
   // Always compute and persist commission fees in account base USD using the active broker profile (BUG-26)
@@ -1160,7 +1466,8 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
     let fillPrice: number | null = null;
     let spreadCostUsd = 0;
     let slippageCostUsd = 0;
-    const convEst = (await quoteCurrencyToUsd(order.symbol, price).catch(() => null)) ?? 1;
+    const convEst = await quoteCurrencyToUsd(order.symbol, price).catch(() => null);
+    if (convEst == null || !Number.isFinite(convEst) || !(convEst > 0)) continue;
 
     if (order.type === "limit") {
       const limit = order.limitPrice ?? 0;
@@ -1399,7 +1706,8 @@ export async function evaluateProtectiveOrders(
       source: `protective_${po.kind}`,
     });
 
-    const conv = (await quoteCurrencyToUsd(po.symbol, price).catch(() => null)) ?? 1;
+    const conv = await quoteCurrencyToUsd(po.symbol, price, { allowStale: true }).catch(() => null);
+    if (conv == null || !Number.isFinite(conv) || !(conv > 0)) continue;
     const est = estimateSpreadAndSlippage(
       detectMarket(po.symbol).market,
       po.side,
@@ -1419,6 +1727,7 @@ export async function evaluateProtectiveOrders(
       exitReason: po.kind,
       protectiveOrderId: po.id,
       stopLossForJournal: slSibling?.triggerPrice ?? triggerPrice,
+      allowStaleConversion: true,
     });
 
     if (res.filled) {
@@ -1534,20 +1843,21 @@ export async function navHistory(store: AppRepo, accountId: string, days = 120) 
     return best;
   };
 
-  const fixed = new Map<string, number>();
+  const fixed = new Map<string, number | null>();
   for (const symbol of symbols) {
     const pair = fxPair(symbol);
     if (!pair || (pair.base !== "USD" && pair.quote !== "USD")) {
-      fixed.set(symbol, (await quoteCurrencyToUsd(symbol, 1).catch(() => null)) ?? 1);
+      const rate = await quoteCurrencyToUsd(symbol, 1, { allowStale: true }).catch(() => null);
+      fixed.set(symbol, rate != null && Number.isFinite(rate) && rate > 0 ? rate : null);
     }
   }
 
-  const convAt = (symbol: string, price: number): number => {
+  const convAt = (symbol: string, price: number): number | null => {
     const pair = fxPair(symbol);
-    if (!pair) return fixed.get(symbol) ?? 1;
+    if (!pair) return fixed.get(symbol) ?? null;
     if (pair.quote === "USD") return 1;
-    if (pair.base === "USD") return price > 0 ? 1 / price : 0;
-    return fixed.get(symbol) ?? 1;
+    if (pair.base === "USD") return price > 0 ? 1 / price : null;
+    return fixed.get(symbol) ?? null;
   };
 
   const allDates = new Set<string>();
@@ -1557,11 +1867,12 @@ export async function navHistory(store: AppRepo, accountId: string, days = 120) 
   const dates = [...allDates].sort().filter((d) => d >= createdDate).slice(-days);
   if (!dates.length) dates.push(createdDate);
 
-  const out: Array<{ date: string; nav: number }> = [];
+  const out: Array<{ date: string; nav: number; incomplete?: boolean }> = [];
   const positions = new Map<string, PositionAccumulator>();
   let next = 0;
 
   for (const date of dates) {
+    let dayIncomplete = false;
     while (
       next < filled.length &&
       new Date(filled[next].filledAt ?? filled[next].createdAt)
@@ -1571,13 +1882,27 @@ export async function navHistory(store: AppRepo, accountId: string, days = 120) 
       const o = filled[next++];
       const pos = positions.get(o.symbol) ?? emptyPosition();
       positions.set(o.symbol, pos);
+      const conv = convAt(o.symbol, o.filledPrice as number);
+      if (conv == null) {
+        pos.valuationIncomplete = true;
+        applyNativeQuantityOnly(
+          pos,
+          o.side,
+          o.filledQty ?? o.qty,
+          o.filledPrice as number,
+          o.fee,
+          o.feeCurrency === "USD",
+          o.filledAt ?? o.createdAt,
+        );
+        continue;
+      }
       applyFill(
         pos,
         o.side,
         o.filledQty ?? o.qty,
         o.filledPrice as number,
         o.fee,
-        convAt(o.symbol, o.filledPrice as number),
+        conv,
         fxPair(o.symbol) !== null,
         o.filledAt ?? o.createdAt,
         o.feeCurrency === "USD",
@@ -1589,10 +1914,14 @@ export async function navHistory(store: AppRepo, accountId: string, days = 120) 
       if (!pos.qty) continue;
       const price = priceAt(symbol, date) ?? pos.avgPrice;
       const conv = convAt(symbol, price);
+      if (conv == null || pos.valuationIncomplete) {
+        dayIncomplete = true;
+        continue;
+      }
       const isMargined = fxPair(symbol) !== null || pos.qty < 0;
       nav += isMargined ? pos.qty * (price - pos.avgPrice) * conv : pos.qty * price * conv;
     }
-    out.push({ date, nav });
+    out.push(dayIncomplete ? { date, nav, incomplete: true } : { date, nav });
   }
   return out;
 }

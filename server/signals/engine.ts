@@ -5,7 +5,12 @@ import { verifyPrice } from "../market/verify.ts";
 import type { AppRepo } from "../repo.ts";
 import type { CandleBar, Grade, MarketKind, MarketQuote, MarketRegime } from "../types.ts";
 import { formatCostPct, MAX_COST_R, roundTripCost } from "./costs.ts";
+import {
+  defaultExitStrategyForRegime,
+  type ExitStrategyKind,
+} from "./exits.ts";
 import { findLevels, levelsAround, round } from "./indicators.ts";
+import { evaluateMtfAlignment, type MtfAlignmentReport } from "./mtf.ts";
 import {
   buildTradePlan,
   describeTradePlan,
@@ -21,7 +26,19 @@ import {
   warmPatternVerdicts,
 } from "./pattern-analog.ts";
 import { getPooledStats } from "./pooled.ts";
-import { getSentiment, type SentimentResult } from "./sentiment.ts";
+import {
+  classifyMarketRegime,
+  type DetailedMarketRegime,
+  evaluateSetupSuitabilityInRegime,
+  type RegimeClassification,
+  type RegimeSuitabilityAssessment,
+} from "./regime.ts";
+import {
+  type EventRiskGate,
+  getSentiment,
+  type NewsConflictSummary,
+  type SentimentResult,
+} from "./sentiment.ts";
 import {
   computeContext,
   detectMarketRegime,
@@ -142,6 +159,16 @@ export interface SignalCandidate {
   buzzCount: number;
   upcomingEvents: number;
   eventRisk: string | null;
+  eventRiskGate?: EventRiskGate | null;
+  newsConflict?: NewsConflictSummary | null;
+  regimeAnalysis?: RegimeClassification | null;
+  regimeSuitability?: RegimeSuitabilityAssessment | null;
+  mtfAlignment?: MtfAlignmentReport | null;
+  entryQuality?: "optimal" | "acceptable" | "extended" | null;
+  netRiskReward?: number | null;
+  recommendedExitStrategy?: ExitStrategyKind | null;
+  gateReasons?: string[];
+  rejectionReasons?: string[];
   dataQuality: {
     status: string;
     freshSources: number;
@@ -464,19 +491,26 @@ export interface RealisticLevelsResult {
   slDist: number;
   tpDist: number;
   riskReward: number;
+  netRiskReward: number;
+  meetsMinNetRr: boolean;
   stopAtr: number;
   tpAtr: number;
   costR: number;
   nearestSupport: number | null;
   nearestResistance: number | null;
   recentReach: number | null;
+  entryQuality: "optimal" | "acceptable" | "extended";
+  gapRisk: "low" | "moderate" | "elevated";
+  sessionLiquidity: "high" | "moderate" | "thin";
+  recommendedExitStrategy: ExitStrategyKind;
+  exitRationale: string;
   levelNote: string;
 }
 
 /**
  * Compute realistic, reachable Stop-Loss and Take-Profit levels anchored to
- * local swing structure, key Support/Resistance zones, ATR bounds, and the
- * historical rolling horizon excursion distribution so targets actually close.
+ * local swing structure, key Support/Resistance zones, ATR bounds, volatility regime,
+ * spread/cost impact, and historical rolling excursion distribution.
  */
 export function computeRealisticLevels(args: {
   bars: CandleBar[];
@@ -489,6 +523,9 @@ export function computeRealisticLevels(args: {
   costPct?: number;
   market: MarketKind;
   symbol: string;
+  regime?: DetailedMarketRegime;
+  sessionLabel?: string;
+  minNetRr?: number;
 }): RealisticLevelsResult {
   const { bars, price, dir, market, symbol } = args;
   const atrVal = Math.max(args.atr, price * 0.0005, 1e-9);
@@ -496,6 +533,7 @@ export function computeRealisticLevels(args: {
   const horizonBars = Math.max(8, Math.min(24, args.horizonBars ?? 20));
   const baseRr = Math.max(1.2, Math.min(2.0, args.baseRr ?? 1.55));
   const costPct = Math.max(0, args.costPct ?? 0);
+  const minNetRr = args.minNetRr ?? 1.05;
 
   // Key support & resistance levels around current price
   const recentForSr = bars.slice(-160);
@@ -530,7 +568,21 @@ export function computeRealisticLevels(args: {
   const recentReach =
     favMoves.length >= 12 ? favMoves[Math.floor(favMoves.length * 0.7)] : null;
 
-  // 1) Realistic Stop Loss: tight swing invalidation + 0.15 ATR buffer, bounded [0.75 ATR, 1.45 ATR]
+  // Volatility-adjusted stop bounds based on regime
+  const slFloorMult =
+    args.regime === "volatility_expansion"
+      ? 0.9
+      : args.regime === "volatility_contraction"
+        ? 0.7
+        : 0.75;
+  const slCeilMult =
+    args.regime === "volatility_expansion"
+      ? 1.65
+      : args.regime === "volatility_contraction"
+        ? 1.35
+        : 1.45;
+
+  // 1) Realistic Stop Loss: tight swing invalidation + 0.15 ATR buffer, bounded by volatility regime
   const winBars = bars.slice(-pullbackBars);
   const swingStructural =
     winBars.length > 0
@@ -539,23 +591,23 @@ export function computeRealisticLevels(args: {
         : Math.max(...winBars.map((b) => b.high)) - price + 0.15 * atrVal
       : 1.05 * atrVal;
 
-  let slDist = Math.max(0.75 * atrVal, Math.min(1.45 * atrVal, swingStructural));
+  let slDist = Math.max(slFloorMult * atrVal, Math.min(slCeilMult * atrVal, swingStructural));
 
-  // If a nearby structural S/R invalidation sits cleanly inside [0.75, 1.45] ATR, tuck SL just behind it
+  // If a nearby structural S/R invalidation sits cleanly inside bounds, tuck SL just behind it
   const invLevel = dir === 1 ? nearestSupport : nearestResistance;
   let slAnchoredToSr = false;
   if (invLevel != null) {
     const srStopDist = Math.abs(price - invLevel) + 0.15 * atrVal;
-    if (srStopDist >= 0.75 * atrVal && srStopDist <= 1.45 * atrVal) {
+    if (srStopDist >= slFloorMult * atrVal && srStopDist <= slCeilMult * atrVal) {
       slDist = srStopDist;
       slAnchoredToSr = true;
     }
   }
 
-  // Ensure trading cost doesn't consume an excessive share of stop risk (cap expansion at 1.6 ATR)
+  // Ensure trading cost doesn't consume an excessive share of stop risk (cap expansion at 1.65 ATR)
   let costR = slDist > 0 ? (costPct * price) / slDist : 0;
   if (costR > MAX_COST_R) {
-    slDist = Math.min(1.6 * atrVal, Math.max(slDist, (costPct * price) / MAX_COST_R));
+    slDist = Math.min(1.65 * atrVal, Math.max(slDist, (costPct * price) / MAX_COST_R));
     costR = slDist > 0 ? (costPct * price) / slDist : 0;
   }
 
@@ -587,15 +639,58 @@ export function computeRealisticLevels(args: {
   const actualSlDist = Math.max(1e-9, Math.abs(price - stopLoss));
   const actualTpDist = Math.max(1e-9, Math.abs(takeProfit - price));
   const riskReward = Math.round((actualTpDist / actualSlDist) * 100) / 100;
+  const netRiskReward = Math.max(0, Math.round((riskReward - costR) * 100) / 100);
+  const meetsMinNetRr = netRiskReward >= minNetRr;
   const stopAtr = Math.round((actualSlDist / atrVal) * 100) / 100;
   const tpAtr = Math.round((actualTpDist / atrVal) * 100) / 100;
+
+  // Entry location quality: optimal when anchored near S/R with room before opposing barrier, extended if chasing into barrier
+  const barrierDistAtr = targetBarrier != null ? Math.abs(targetBarrier - price) / atrVal : null;
+  const entryQuality: "optimal" | "acceptable" | "extended" =
+    barrierDistAtr != null && barrierDistAtr < 0.7
+      ? "extended"
+      : slAnchoredToSr && stopAtr <= 1.25 && meetsMinNetRr
+        ? "optimal"
+        : stopAtr > 1.4
+          ? "extended"
+          : "acceptable";
+
+  // Gap risk assessment from recent open-to-prev-close jumps
+  let maxGapAtr = 0;
+  const gapSlice = bars.slice(-30);
+  for (let k = 1; k < gapSlice.length; k++) {
+    const gap = Math.abs(gapSlice[k].open - gapSlice[k - 1].close) / atrVal;
+    if (gap > maxGapAtr) maxGapAtr = gap;
+  }
+  const gapRisk: "low" | "moderate" | "elevated" =
+    market === "us" || market === "hk" || market === "a_share"
+      ? maxGapAtr >= 1.2
+        ? "elevated"
+        : maxGapAtr >= 0.5
+          ? "moderate"
+          : "low"
+      : maxGapAtr >= 1.5
+        ? "elevated"
+        : maxGapAtr >= 0.7
+          ? "moderate"
+          : "low";
+
+  const sessText = (args.sessionLabel ?? "").toLowerCase();
+  const sessionLiquidity: "high" | "moderate" | "thin" =
+    /london|new york|regular|open|us trading/i.test(sessText)
+      ? "high"
+      : /quiet|after|pre-market|closed|off/i.test(sessText)
+        ? "thin"
+        : "moderate";
+
+  const exitRec = defaultExitStrategyForRegime(args.regime ?? "transition");
 
   const slReason = slAnchoredToSr
     ? `SL behind ${dir === 1 ? "support" : "resistance"} (${stopAtr.toFixed(2)} ATR)`
     : `SL at swing invalidation (${stopAtr.toFixed(2)} ATR)`;
   const tpReason = tpSnappedToSr
-    ? `TP front-running ${dir === 1 ? "resistance" : "support"} (${riskReward.toFixed(2)}R / ${tpAtr.toFixed(2)} ATR)`
-    : `TP capped within ${horizonBars}-bar reach (${riskReward.toFixed(2)}R / ${tpAtr.toFixed(2)} ATR)`;
+    ? `TP front-running ${dir === 1 ? "resistance" : "support"} (${riskReward.toFixed(2)}R / ${netRiskReward.toFixed(2)}R net)`
+    : `TP capped within ${horizonBars}-bar reach (${riskReward.toFixed(2)}R / ${netRiskReward.toFixed(2)}R net)`;
 
   return {
     stopLoss,
@@ -603,12 +698,19 @@ export function computeRealisticLevels(args: {
     slDist: actualSlDist,
     tpDist: actualTpDist,
     riskReward,
+    netRiskReward,
+    meetsMinNetRr,
     stopAtr,
     tpAtr,
     costR,
     nearestSupport,
     nearestResistance,
     recentReach,
+    entryQuality,
+    gapRisk,
+    sessionLiquidity,
+    recommendedExitStrategy: exitRec.strategy,
+    exitRationale: exitRec.rationale,
     levelNote: `${slReason} · ${tpReason}`,
   };
 }
@@ -808,6 +910,16 @@ export async function analyzeSymbol(
     buzzCount: sentiment?.buzzCount ?? 0,
     upcomingEvents: sentiment?.upcomingHighImpact.length ?? 0,
     eventRisk: sentiment?.eventRisk ?? null,
+    eventRiskGate: sentiment?.eventRiskGate ?? null,
+    newsConflict: sentiment?.newsConflict ?? null,
+    regimeAnalysis: null,
+    regimeSuitability: null,
+    mtfAlignment: null,
+    entryQuality: null,
+    netRiskReward: null,
+    recommendedExitStrategy: null,
+    gateReasons: [],
+    rejectionReasons: [],
     dataQuality,
     marketOpen: clock.open,
     sessionLabel: clock.label,
@@ -998,6 +1110,21 @@ export async function analyzeSymbol(
     .map((e) => `${(SETUP_LABELS[e.hit.id] ?? e.hit.id).split(" (")[0]} ${e.hit.dir === 1 ? "long" : "short"}`)
     .join(", ");
 
+  const regimeAnalysis = classifyMarketRegime(ctx, best.k);
+  const regimePerf = st?.byRegime?.[regimeAnalysis.regime] ?? null;
+  const regimeSuitability = evaluateSetupSuitabilityInRegime({
+    setupId: hit.id,
+    direction: dir,
+    regime: regimeAnalysis,
+    regimePerformance: regimePerf,
+  });
+  const mtfAlignment = evaluateMtfAlignment({
+    executionTf: timeframe,
+    direction,
+    executionBars: confirmed,
+    cutoffIndex: best.k,
+  });
+
   const levels = computeRealisticLevels({
     bars: confirmed.slice(0, best.k + 1),
     price,
@@ -1009,6 +1136,8 @@ export async function analyzeSymbol(
     costPct,
     market,
     symbol: detected.canonical,
+    regime: regimeAnalysis.regime,
+    sessionLabel: clock.label,
   });
   const dist = levels.slDist;
   const costR = levels.costR;
@@ -1019,7 +1148,12 @@ export async function analyzeSymbol(
   const edge = st?.expectancyR ?? 0;
   const htfVal = ctx.htfTrend[best.k];
   const htfAligned = htfVal === 0 ? 0 : htfVal === dir ? 1 : -1;
-  const rawQualityScore = computeSetupQualityScore({
+  const eventGateBlocks = Boolean(sentiment?.eventRiskGate?.blocksNewEntry);
+  const effectiveHighImpactBlock =
+    highImpactBlock ??
+    (eventGateBlocks ? sentiment?.eventRiskGate?.reasons[0] ?? "High-impact scheduled event blackout" : null);
+
+  const baseQualityScore = computeSetupQualityScore({
     confluence,
     htfAligned,
     sampleTrades: st?.all?.trades ?? 0,
@@ -1027,10 +1161,26 @@ export async function analyzeSymbol(
     oosWinRate: st?.outOfSample?.winRate ?? 0,
     edgeR: edge,
     costR,
-    hasHighImpactBlock: Boolean(highImpactBlock),
+    hasHighImpactBlock: Boolean(effectiveHighImpactBlock),
     verifiedStatus: verify?.status ?? "unknown",
     watchOnly: best.watchOnly,
   });
+  // Apply bounded regime suitability + 3-tier MTF alignment + net R:R adjustments
+  const entryAdj = levels.entryQuality === "extended" ? -5 : levels.entryQuality === "optimal" ? 3 : 0;
+  const rrAdj = !levels.meetsMinNetRr ? -8 : 0;
+  const rawQualityScore = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        baseQualityScore +
+          regimeSuitability.scoreAdjustment * 0.6 +
+          mtfAlignment.scoreAdjustment * 0.6 +
+          entryAdj +
+          rrAdj,
+      ),
+    ),
+  );
 
   // One deterministic grade & quality mapping used everywhere (Scanner, Deep MTF, Agent, Ledger, Notifications).
   const derived = deriveGradeAndQuality({
@@ -1039,12 +1189,33 @@ export async function analyzeSymbol(
     costR,
     maxCostR: MAX_COST_R,
     watchOnly: best.watchOnly,
-    blocked: Boolean(highImpactBlock),
+    blocked: Boolean(effectiveHighImpactBlock),
     stale: isStale,
     marketClosed: !clock.open,
   });
   const grade: Grade = derived.grade;
   const qualityScore = derived.qualityScore;
+
+  const gateReasons: string[] = [];
+  const rejectionReasons: string[] = [];
+  if (regimeSuitability.suitability === "ideal") {
+    gateReasons.push(`Regime fit: ${regimeSuitability.reason}`);
+  } else if (regimeSuitability.suitability === "penalized" || regimeSuitability.suitability === "avoid") {
+    rejectionReasons.push(`Regime penalty: ${regimeSuitability.reason}`);
+  }
+  if (mtfAlignment.alignmentState === "full_alignment") {
+    gateReasons.push(mtfAlignment.summary);
+  } else if (mtfAlignment.conflictWarnings.length) {
+    rejectionReasons.push(...mtfAlignment.conflictWarnings);
+  }
+  if (levels.meetsMinNetRr) {
+    gateReasons.push(`Net R:R ${levels.netRiskReward.toFixed(2)}R after ${costR.toFixed(2)}R costs`);
+  } else {
+    rejectionReasons.push(`Net R:R below minimum (${levels.netRiskReward.toFixed(2)}R after costs)`);
+  }
+  if (effectiveHighImpactBlock) rejectionReasons.push(effectiveHighImpactBlock);
+  if (edge <= 0) rejectionReasons.push(`Non-positive historical expectancy (${edge.toFixed(2)}R)`);
+  if (best.watchOnly) rejectionReasons.push("Watch-only directional bias without primary setup trigger");
 
   let strength = qualityScore;
   if (!clock.open && grade !== "D") strength = Math.min(strength, 68);
@@ -1077,8 +1248,8 @@ export async function analyzeSymbol(
   const top = [...factors]
     .sort((a, b) => Math.abs(b.score) * b.weight - Math.abs(a.score) * a.weight)
     .slice(0, 4);
-  const cautionNote = highImpactBlock
-    ? `Caution — ${highImpactBlock}.`
+  const cautionNote = effectiveHighImpactBlock
+    ? `Caution — ${effectiveHighImpactBlock}.`
     : costR > MAX_COST_R
       ? `Spread/cost drag is elevated (${costR.toFixed(2)}R vs ${MAX_COST_R}R threshold).`
       : best.watchOnly
@@ -1091,11 +1262,12 @@ export async function analyzeSymbol(
   if (cautionNote) dataQuality.note = cautionNote;
 
   const rationale =
-    `${direction === "buy" ? "Long" : "Short"} ${detected.canonical} on ${timeframe} [Grade ${grade}, Quality ${qualityScore}/100, Regime ${regime.replace("_", " ")}] — ${SETUP_LABELS[hit.id]}: ${hit.trigger}. ` +
+    `${direction === "buy" ? "Long" : "Short"} ${detected.canonical} on ${timeframe} [Grade ${grade}, Quality ${qualityScore}/100, Regime ${regimeAnalysis.regime.replace(/_/g, " ")}] — ${SETUP_LABELS[hit.id]}: ${hit.trigger}. ` +
     `${SETUP_DESCRIPTIONS[hit.id]} Validation: ${valText}. ` +
+    `MTF: ${mtfAlignment.summary} ` +
     `Confluence ${pct(confluence)}: ${top.map((t) => `${t.name} (${t.detail})`).join("; ")}. ` +
     `Risk: ${levels.levelNote}, cost ${formatCostPct(costPct)} = ${costR.toFixed(2)}R. ` +
-    (sentiment ? `News ${sentiment.label} (${sentiment.matchedCount} matched headlines). ` : "") +
+    (sentiment ? `News ${sentiment.label} (${sentiment.matchedCount} matched headlines, event gate ${sentiment.eventRiskGate?.level ?? sentiment.eventRisk}). ` : "") +
     (best.k < i ? `Triggered ${i - best.k} bar(s) ago; price remains near entry. ` : "") +
     (setupsFired.includes(",") ? `Other setups fired: ${setupsFired}. ` : "") +
     (cautionNote ? `${cautionNote} ` : "") +
@@ -1129,6 +1301,14 @@ export async function analyzeSymbol(
     strength,
     qualityScore,
     regime: detectMarketRegime(ctx, best.k),
+    regimeAnalysis,
+    regimeSuitability,
+    mtfAlignment,
+    entryQuality: levels.entryQuality,
+    netRiskReward: levels.netRiskReward,
+    recommendedExitStrategy: levels.recommendedExitStrategy,
+    gateReasons,
+    rejectionReasons,
     grade,
     entry: roundPrice(market, detected.canonical, price),
     stopLoss,
@@ -1643,7 +1823,19 @@ export function compact(c: SignalCandidate) {
       matchedNewsCount: c.matchedNewsCount,
       buzzCount: c.buzzCount,
     },
-    events: { upcomingEvents: c.upcomingEvents, eventRisk: c.eventRisk },
+    events: {
+      upcomingEvents: c.upcomingEvents,
+      eventRisk: c.eventRisk,
+      eventRiskGate: c.eventRiskGate ?? null,
+    },
+    regimeAnalysis: c.regimeAnalysis ?? null,
+    regimeSuitability: c.regimeSuitability ?? null,
+    mtfAlignment: c.mtfAlignment ?? null,
+    entryQuality: c.entryQuality ?? null,
+    netRiskReward: c.netRiskReward ?? null,
+    recommendedExitStrategy: c.recommendedExitStrategy ?? null,
+    gateReasons: c.gateReasons ?? [],
+    rejectionReasons: c.rejectionReasons ?? [],
     dataQuality: c.dataQuality,
     session: c.sessionLabel,
     marketOpen: c.marketOpen,

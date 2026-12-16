@@ -11,6 +11,31 @@ export interface CalendarEvent {
   previous?: string;
 }
 
+export type NewsEvidenceType = "confirmed_fact" | "analyst_opinion" | "speculation";
+
+export type EventRiskGateLevel = "normal" | "caution" | "high_risk" | "block_new_entry";
+
+export interface EventRiskGate {
+  level: EventRiskGateLevel;
+  blocksNewEntry: boolean;
+  blocksProtectiveExits: false;
+  nextEventMinutes: number | null;
+  nextEventTitle: string | null;
+  nextEventCurrency: string | null;
+  reasons: string[];
+  relevantDrivers: string[];
+}
+
+export interface NewsConflictSummary {
+  hasConflict: boolean;
+  bullishCount: number;
+  bearishCount: number;
+  factCount: number;
+  opinionCount: number;
+  speculationCount: number;
+  summary: string;
+}
+
 export interface SentimentResult {
   score: number;
   label: "bullish" | "bearish" | "neutral";
@@ -23,6 +48,9 @@ export interface SentimentResult {
   events: CalendarEvent[];
   upcomingHighImpact: CalendarEvent[];
   eventRisk: "high" | "medium" | "low";
+  eventRiskGate: EventRiskGate;
+  newsConflict: NewsConflictSummary;
+  relevantDrivers: string[];
   nextEvent: (CalendarEvent & { minutesTo: number }) | null;
   fearGreed: { value: number; label: string } | null;
   news: Array<{
@@ -34,6 +62,7 @@ export interface SentimentResult {
     matched: boolean;
     weight: number;
     ageHours: number | null;
+    evidenceType: NewsEvidenceType;
   }>;
   sources: string[];
   fetchedAt: string;
@@ -126,10 +155,26 @@ interface ResolvedEntity {
   sector: string[];
   queries: string[];
   currencies: string[];
+  drivers: string[];
   base?: string;
   quote?: string;
   lang: string;
 }
+
+const COMMODITY_DRIVERS: Record<string, { currencies: string[]; drivers: string[] }> = {
+  "GC=F": {
+    currencies: ["USD", "EUR"],
+    drivers: ["US real yields", "Federal Reserve policy", "US CPI / PCE inflation", "USD index (DXY)", "geopolitical risk"],
+  },
+  "SI=F": {
+    currencies: ["USD"],
+    drivers: ["US real yields", "Federal Reserve policy", "industrial metals demand", "USD index"],
+  },
+  "CL=F": {
+    currencies: ["USD", "CAD"],
+    drivers: ["OPEC+ supply decisions", "EIA crude inventories", "global growth outlook", "USD index", "geopolitical supply risk"],
+  },
+};
 
 export function resolveEntity(rawSymbol: string, displayName?: string): ResolvedEntity {
   const d = detectMarket(rawSymbol);
@@ -152,6 +197,11 @@ export function resolveEntity(rawSymbol: string, displayName?: string): Resolved
         `${base.toLowerCase()} ${quote.toLowerCase()}`,
       ]),
     ];
+    const drivers = [
+      `${base}/${quote} rate differential`,
+      ...(b?.economy.slice(0, 2) ?? [`${base} central bank policy`]),
+      ...(q?.economy.slice(0, 2) ?? [`${quote} central bank policy`]),
+    ];
     return {
       market,
       canonical,
@@ -163,6 +213,7 @@ export function resolveEntity(rawSymbol: string, displayName?: string): Resolved
         `${base.toLowerCase()} ${quote.toLowerCase()} outlook`,
       ],
       currencies: [base, quote],
+      drivers,
       base,
       quote,
       lang: "en",
@@ -183,6 +234,7 @@ export function resolveEntity(rawSymbol: string, displayName?: string): Resolved
       sector: generic.filter((g) => !specific.includes(g)),
       queries: [`${specific[0]} news`, `${specific[0]} price analysis`],
       currencies: ["USD"],
+      drivers: ["spot ETF flows", "USD liquidity & Fed rates", "crypto regulatory developments", `${baseSym} network activity`],
       lang: "en",
     };
   }
@@ -200,12 +252,14 @@ export function resolveEntity(rawSymbol: string, displayName?: string): Resolved
       queries: zh
         ? [`${aliases[0]} 新闻`, `${aliases[0]} 股价 走势`]
         : [`${aliases[0]} news`, `${aliases[0]} stock`],
-      currencies: ["CNY", "USD"],
+      currencies: ["CNY", "HKD", "USD"],
+      drivers: ["PBoC policy & China macro", "company earnings & guidance", "HK/Mainland capital flows", "USD/CNH FX"],
       lang: zh ? "zh" : "en",
     };
   }
 
   const key = canonical.toUpperCase();
+  const commodity = COMMODITY_DRIVERS[key];
   const aliases =
     COMPANY_NAMES[key] ??
     (displayName
@@ -217,8 +271,187 @@ export function resolveEntity(rawSymbol: string, displayName?: string): Resolved
     aliases,
     sector: ["wall street", "us stocks", "stock market", "s&p 500", "equity market", "equities", "shares"],
     queries: [`${aliases[0]} news`, `${aliases[0]} stock outlook`],
-    currencies: ["USD"],
+    currencies: commodity ? commodity.currencies : ["USD"],
+    drivers: commodity
+      ? commodity.drivers
+      : [`${canonical} earnings & guidance`, "US Treasury yields & Federal Reserve", "sector valuation & macro CPI/NFP"],
     lang: "en",
+  };
+}
+
+const SPECULATION_PATTERNS = [
+  /\brumou?r/i,
+  /\bspeculat/i,
+  /\bcould\b/i,
+  /\bmight\b/i,
+  /\bmay\s+(?:soon|rise|fall|cut|hike|surge|drop|crash)/i,
+  /\bwhat if\b/i,
+  /\bprediction\b/i,
+  /\bpredicts?\b/i,
+  /\beyeing\b/i,
+  /\bpoised to\b/i,
+  /\bset to\b/i,
+];
+
+const OPINION_PATTERNS = [
+  /\banalysts?\b/i,
+  /\bstrategists?\b/i,
+  /\bprice target\b/i,
+  /\bopinion\b/i,
+  /\bcommentary\b/i,
+  /\boutlook\b/i,
+  /\bforecast\b/i,
+  /\bexpects?\b/i,
+  /\bsees?\s+(?:upside|downside|rally|drop)/i,
+  /\bbull case\b/i,
+  /\bbear case\b/i,
+  /\bbuy rating\b/i,
+  /\bsell rating\b/i,
+  /\bupgrade[ds]?\b/i,
+  /\bdowngrade[ds]?\b/i,
+];
+
+const FACT_PATTERNS = [
+  /\breports?\s+(?:q[1-4]|earnings|revenue|eps|cpi|gdp|payroll|jobs|inflation)/i,
+  /\bannounces?\b/i,
+  /\bapproved?\b/i,
+  /\brejected?\b/i,
+  /\bfiled\b/i,
+  /\bcuts?\s+rates?\b/i,
+  /\bhikes?\s+rates?\b/i,
+  /\bholds?\s+rates?\b/i,
+  /\bsigned\b/i,
+  /\bsec\s+(?:approves|sues|charges|files)\b/i,
+  /\bfed\s+(?:cuts|hikes|holds|leaves)\b/i,
+  /\becb\s+(?:cuts|hikes|holds)\b/i,
+  /\bboe\s+(?:cuts|hikes|holds)\b/i,
+  /\bboj\s+(?:raises|cuts|holds)\b/i,
+  /\bdata\s+shows?\b/i,
+  /\bofficial\b/i,
+  /\breleases?\b/i,
+  /\bbeats?\s+estimates\b/i,
+  /\bmisses?\s+estimates\b/i,
+];
+
+export function classifyNewsEvidence(title: string): NewsEvidenceType {
+  if (FACT_PATTERNS.some((re) => re.test(title))) return "confirmed_fact";
+  if (OPINION_PATTERNS.some((re) => re.test(title))) return "analyst_opinion";
+  if (SPECULATION_PATTERNS.some((re) => re.test(title))) return "speculation";
+  return "analyst_opinion";
+}
+
+export function detectConflictingReports(
+  items: Array<{ sentiment: number; matched: boolean; evidenceType: NewsEvidenceType }>,
+): NewsConflictSummary {
+  const relevant = items.filter((i) => i.matched || Math.abs(i.sentiment) >= 0.2);
+  const bullishCount = relevant.filter((i) => i.sentiment >= 0.2).length;
+  const bearishCount = relevant.filter((i) => i.sentiment <= -0.2).length;
+  const factCount = items.filter((i) => i.evidenceType === "confirmed_fact").length;
+  const opinionCount = items.filter((i) => i.evidenceType === "analyst_opinion").length;
+  const speculationCount = items.filter((i) => i.evidenceType === "speculation").length;
+  const hasConflict = bullishCount >= 1 && bearishCount >= 1;
+  const summary = hasConflict
+    ? `Conflicting coverage detected (${bullishCount} bullish vs ${bearishCount} bearish items; ${factCount} confirmed facts, ${opinionCount} analyst opinions, ${speculationCount} speculative).`
+    : items.length === 0
+      ? "No recent matched news headlines available."
+      : `News flow is directionally consistent (${bullishCount} bullish, ${bearishCount} bearish; ${factCount} confirmed facts, ${opinionCount} opinions, ${speculationCount} speculative).`;
+
+  return {
+    hasConflict,
+    bullishCount,
+    bearishCount,
+    factCount,
+    opinionCount,
+    speculationCount,
+    summary,
+  };
+}
+
+/**
+ * 4-level scheduled event risk gate:
+ * - block_new_entry: relevant High-impact scheduled release within [-15m, +30m]
+ * - high_risk: relevant High-impact release within (30m, 90m] OR active conflicting facts near release
+ * - caution: relevant High-impact release within (90m, 240m] OR relevant Medium-impact release within 45m
+ * - normal: no imminent relevant macro release
+ *
+ * Protective exits (SL / TP / trailing stop / stop-out) are NEVER blocked (`blocksProtectiveExits: false`).
+ */
+export function evaluateEventRiskGate(input: {
+  events: CalendarEvent[];
+  relevantCurrencies: string[];
+  relevantDrivers?: string[];
+  now?: Date;
+  newsConflict?: NewsConflictSummary | null;
+}): EventRiskGate {
+  const nowMs = (input.now ?? new Date()).getTime();
+  const curSet = new Set(input.relevantCurrencies.map((c) => c.toUpperCase()));
+  const relevant = input.events
+    .filter((e) => curSet.has(e.currency.toUpperCase()) && e.time)
+    .map((e) => ({ ...e, ts: new Date(e.time).getTime() }))
+    .filter((e) => !Number.isNaN(e.ts))
+    .sort((a, b) => a.ts - b.ts);
+
+  const highWindow = relevant.find(
+    (e) => e.impact === "High" && e.ts >= nowMs - 15 * 60_000 && e.ts <= nowMs + 24 * 3_600_000,
+  );
+  const medWindow = relevant.find(
+    (e) => e.impact === "Medium" && e.ts >= nowMs - 10 * 60_000 && e.ts <= nowMs + 45 * 60_000,
+  );
+
+  const nextHighMin = highWindow ? Math.round((highWindow.ts - nowMs) / 60_000) : null;
+  const nextMedMin = medWindow ? Math.round((medWindow.ts - nowMs) / 60_000) : null;
+
+  const reasons: string[] = [];
+  let level: EventRiskGateLevel = "normal";
+  let nextEventMinutes: number | null = nextHighMin;
+  let nextEventTitle: string | null = highWindow?.title ?? null;
+  let nextEventCurrency: string | null = highWindow?.currency ?? null;
+
+  if (highWindow && nextHighMin != null && nextHighMin <= 30) {
+    level = "block_new_entry";
+    reasons.push(
+      `High-impact ${highWindow.currency} event "${highWindow.title}" is ${
+        nextHighMin <= 0 ? `active (${Math.abs(nextHighMin)}m ago)` : `in ${nextHighMin}m`
+      } — new entries blocked (protective exits remain active).`,
+    );
+  } else if (highWindow && nextHighMin != null && nextHighMin <= 90) {
+    level = "high_risk";
+    reasons.push(
+      `High-impact ${highWindow.currency} event "${highWindow.title}" in ${nextHighMin}m — elevated gap/slippage risk.`,
+    );
+  } else if (highWindow && nextHighMin != null && nextHighMin <= 240) {
+    level = "caution";
+    reasons.push(
+      `High-impact ${highWindow.currency} event "${highWindow.title}" in ${nextHighMin}m — tighten sizing or avoid chasing entries.`,
+    );
+  } else if (medWindow && nextMedMin != null && nextMedMin <= 45) {
+    level = "caution";
+    nextEventMinutes = nextMedMin;
+    nextEventTitle = medWindow.title;
+    nextEventCurrency = medWindow.currency;
+    reasons.push(
+      `Medium-impact ${medWindow.currency} release "${medWindow.title}" in ${nextMedMin}m.`,
+    );
+  }
+
+  if (input.newsConflict?.hasConflict) {
+    reasons.push(input.newsConflict.summary);
+    if (level === "normal") level = "caution";
+  }
+
+  if (!reasons.length) {
+    reasons.push("No imminent high-impact scheduled events affecting this instrument's currencies/drivers.");
+  }
+
+  return {
+    level,
+    blocksNewEntry: level === "block_new_entry",
+    blocksProtectiveExits: false,
+    nextEventMinutes,
+    nextEventTitle,
+    nextEventCurrency,
+    reasons,
+    relevantDrivers: input.relevantDrivers ?? [],
   };
 }
 
@@ -838,6 +1071,7 @@ export async function getSentiment(
       matched,
       weight: Math.round(w * 1000) / 1000,
       ageHours: ageHours == null ? null : Math.round(ageHours * 10) / 10,
+      evidenceType: classifyNewsEvidence(item.title),
     });
   }
 
@@ -904,10 +1138,18 @@ export async function getSentiment(
         minutesTo: minutesTo ?? 0,
       }
     : null;
+  const newsConflict = detectConflictingReports(news);
+  const eventRiskGate = evaluateEventRiskGate({
+    events,
+    relevantCurrencies: entity.currencies,
+    relevantDrivers: entity.drivers,
+    now,
+    newsConflict,
+  });
   const eventRisk: "high" | "medium" | "low" =
-    nextEvent && minutesTo != null && minutesTo <= 60
+    eventRiskGate.level === "block_new_entry" || eventRiskGate.level === "high_risk"
       ? "high"
-      : nextEvent && minutesTo != null && minutesTo <= 240
+      : eventRiskGate.level === "caution"
         ? "medium"
         : "low";
   const next24h = upcoming
@@ -936,6 +1178,9 @@ export async function getSentiment(
     events: events.slice(0, 80),
     upcomingHighImpact: next24h,
     eventRisk,
+    eventRiskGate,
+    newsConflict,
+    relevantDrivers: entity.drivers,
     nextEvent,
     fearGreed,
     news: news.slice(0, 14),
