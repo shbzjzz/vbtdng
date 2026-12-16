@@ -27,12 +27,20 @@ import type {
 } from '../lib/types';
 import { Pattern5yBadge } from '../components/Pattern5yBadge';
 
+export interface TradePrefillTranche {
+  kind: 'sl' | 'tp' | 'trailing_stop' | 'breakeven';
+  label: string;
+  price: number;
+}
+
 export interface TradePrefill {
   symbol: string;
+  accountId?: string;
   side?: 'buy' | 'sell';
   entry?: number;
   stopLoss?: number;
   takeProfit?: number;
+  tranches?: TradePrefillTranche[];
   note?: string;
 }
 

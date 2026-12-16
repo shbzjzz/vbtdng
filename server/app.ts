@@ -68,6 +68,7 @@ import {
   buildRiskDashboard,
   calculatePositionSize,
   quoteCurrencyToUsd,
+  resolveFxPairConversion,
   setRiskQuoteProvider,
 } from "./risk/manager.ts";
 import {
@@ -109,6 +110,7 @@ import {
 import {
   analyzeHistoricalPattern,
   evaluatePatternAgreement,
+  extractPatternVerdict,
   getCachedPatternVerdict,
   PATTERN_5Y_GATE_VERSION,
   warmPatternVerdicts,
@@ -1095,6 +1097,9 @@ export function createServerApp(env: ServerEnv) {
         getQuote(symbol, { fresh: req.query.fresh === "1" }),
         verifyPrice(symbol).catch(() => null),
       ]);
+      const fxConversion = await resolveFxPairConversion(quote.symbol, quote.price, {
+        allowStale: true,
+      }).catch(() => null);
       const asOf =
         quote.asOf != null
           ? new Date(quote.asOf).toISOString()
@@ -1102,7 +1107,8 @@ export function createServerApp(env: ServerEnv) {
             ? new Date(Date.now() - Math.max(0, quote.lagSec) * 1000).toISOString()
             : new Date().toISOString();
       res.json({
-        quote: { ...quote, asOf },
+        quote: { ...quote, asOf, fxConversion },
+        fxConversion,
         verification,
         asOf,
         marketOpen: clock.open,
@@ -1217,11 +1223,14 @@ export function createServerApp(env: ServerEnv) {
         timeframe: r.timeframe,
         direction: r.direction,
         grade: r.grade ?? null,
+        regime: r.regime ?? null,
+        qualityScore: r.qualityScore ?? null,
+        prob: r.prob ?? null,
         status: r.status,
         rMultiple: r.rMultiple ?? null,
         netR: r.netR ?? null,
         createdAt: r.createdAt,
-        signalTs: r.createdAt,
+        signalTs: r.signalTs ?? r.createdAt,
         exitTs: r.exitTs ?? null,
       })),
       calibrationReport: stats.calibrationReport,
@@ -1250,11 +1259,14 @@ export function createServerApp(env: ServerEnv) {
         timeframe: r.timeframe,
         direction: r.direction,
         grade: r.grade ?? null,
+        regime: r.regime ?? null,
+        qualityScore: r.qualityScore ?? null,
+        prob: r.prob ?? null,
         status: r.status,
         rMultiple: r.rMultiple ?? null,
         netR: r.netR ?? null,
         createdAt: r.createdAt,
-        signalTs: r.createdAt,
+        signalTs: r.signalTs ?? r.createdAt,
         exitTs: r.exitTs ?? null,
       })),
       calibrationReport: stats.calibrationReport,
@@ -1618,18 +1630,34 @@ export function createServerApp(env: ServerEnv) {
       if (!deep.candidates.length) {
         return res.status(404).json({ error: `No market data for ${symbol}` });
       }
-      // Share the EXACT same live quote from Deep MTF with both the 5Y Historical Pattern report
-      // and per-timeframe 5Y confirmation badges so Deep MTF header, cards, and 5Y plan NEVER disagree.
+      // Share the EXACT same live quote AND exact same `patternReport` verdict across Deep MTF
+      // candidate badges and the Deep 5Y panel so Deep MTF header, cards, and 5Y panel NEVER disagree.
       const canonical = detectMarket(deep.symbol).canonical;
       const deepQuotes = new Map<string, MarketQuote | null>([[canonical, deep.quote]]);
       const patternReport = await analyzeHistoricalPattern(deep.symbol, {
         quote: deep.quote,
       }).catch(() => null);
-      const { candidates: enrichedCandidates } = await attachPattern5yConfirmation(deep.candidates, {
-        maxWaitMs: 2500,
-        concurrency: 2,
-        quotesBySymbol: deepQuotes,
-      });
+      let enrichedCandidates = deep.candidates;
+      if (patternReport) {
+        const directVerdict = extractPatternVerdict(patternReport);
+        enrichedCandidates = deep.candidates.map((cand) => ({
+          ...cand,
+          pattern5y: evaluatePatternAgreement({
+            direction: cand.direction,
+            timeframe: cand.timeframe,
+            verdict: directVerdict,
+            signalStale: Boolean(cand.dataQuality?.stale),
+            signalMarketOpen: cand.dataQuality?.marketOpen !== false,
+          }),
+        }));
+      } else {
+        const attached = await attachPattern5yConfirmation(deep.candidates, {
+          maxWaitMs: 2500,
+          concurrency: 2,
+          quotesBySymbol: deepQuotes,
+        });
+        enrichedCandidates = attached.candidates;
+      }
       if (req.body?.save) {
         for (const cand of enrichedCandidates) {
           if (cand.direction !== "neutral") {
@@ -1780,10 +1808,11 @@ export function createServerApp(env: ServerEnv) {
 
   app.get("/api/risk/dashboard", async (_req, res) => {
     const { repo } = authOf(res);
-    const [accounts, limits, rawJournal] = await Promise.all([
+    const [accounts, limits, rawJournal, riskMode] = await Promise.all([
       repo.listAccounts(),
       repo.getRiskLimits(),
       repo.listJournal(300),
+      getPaperRiskMode(repo),
     ]);
     const snaps = (await Promise.all(accounts.map((a) => getAccountSnapshot(repo, a.id)))).filter(
       (s): s is NonNullable<typeof s> => s !== null,
@@ -1794,23 +1823,26 @@ export function createServerApp(env: ServerEnv) {
     const todayRealizedPnlUsd = journal
       .filter((j) => (j.closedAt ?? 0) >= todayStart.getTime())
       .reduce((s, j) => s + (j.pnlUsd ?? 0), 0);
-    const peakNavUsd = snaps.reduce((s, a) => s + Math.max(a.nav, a.startingCash), 0);
+    const peakNavUsd = snaps.reduce((s, a) => s + Math.max(a.equity ?? a.nav, a.startingCash), 0);
     const dashboard = buildRiskDashboard({
       accounts: snaps.map((s) => ({
         id: s.id,
         name: s.name,
         nav: s.nav,
+        equity: s.equity,
         cash: s.cash,
         startingCash: s.startingCash,
         realizedPnl: s.realizedPnl,
         forexNotional: s.forexNotional,
+        fxLeverage: s.brokerProfile?.fxLeverage,
         positions: s.positions,
       })),
       limits,
       todayRealizedPnlUsd,
       peakNavUsd,
+      riskMode,
     });
-    res.json({ dashboard, accounts: snaps });
+    res.json({ dashboard, accounts: snaps, riskMode });
   });
 
   app.post("/api/risk/size", async (req, res) => {
@@ -1825,16 +1857,32 @@ export function createServerApp(env: ServerEnv) {
     if (!symbol || !Number.isFinite(entry) || !Number.isFinite(stopLoss)) {
       return res.status(400).json({ error: "symbol, entry, and stopLoss are required" });
     }
-    const limits = await repo.getRiskLimits();
-    const accounts = await repo.listAccounts();
+    const [limits, accounts, riskMode] = await Promise.all([
+      repo.getRiskLimits(),
+      repo.listAccounts(),
+      getPaperRiskMode(repo),
+    ]);
     const accountId = typeof req.body?.accountId === "string" ? req.body.accountId : accounts[0]?.id;
-    const snap = accountId ? await getAccountSnapshot(repo, accountId) : null;
+    const [snap, brokerProfile] = await Promise.all([
+      accountId ? getAccountSnapshot(repo, accountId) : Promise.resolve(null),
+      getActivePaperBroker(repo, accountId),
+    ]);
     const riskPct =
       req.body?.riskPct != null ? Number(req.body.riskPct) : limits.maxRiskPerTradePct;
     const side = req.body?.side === "sell" ? "sell" : "buy";
-    const canonical = detectMarket(symbol).canonical;
+    const detected = detectMarket(symbol);
+    const canonical = detected.canonical;
+    const isFx = detected.market === "forex";
     const existingPos = snap?.positions.find((p) => p.symbol === canonical);
     const existingNotional = existingPos ? Math.abs(existingPos.marketValue) : 0;
+    const marginLeverage = isFx
+      ? brokerProfile.fxLeverage > 0
+        ? brokerProfile.fxLeverage
+        : 20
+      : brokerProfile.cfdLeverage > 1
+        ? brokerProfile.cfdLeverage
+        : 1;
+    const isStrict = riskMode === "strict";
 
     const sizing = await calculatePositionSize({
       symbol,
@@ -1843,12 +1891,16 @@ export function createServerApp(env: ServerEnv) {
       stopLoss,
       takeProfit,
       riskPct,
-      maxRiskPerTradePct: limits.maxRiskPerTradePct,
-      maxSymbolExposurePct: limits.maxSymbolExposurePct,
+      maxRiskPerTradePct: isStrict ? limits.maxRiskPerTradePct : null,
+      maxSymbolExposurePct: isStrict ? limits.maxSymbolExposurePct : null,
+      advisoryMaxSymbolExposurePct: limits.maxSymbolExposurePct,
+      riskMode,
       existingSymbolNotionalUsd: existingNotional,
-      nav: snap?.nav ?? 100_000,
+      nav: snap?.equity ?? snap?.nav ?? 100_000,
       cash: snap?.freeMargin ?? snap?.cash ?? 100_000,
-      leverageLimit: limits.maxLeverage,
+      marginLeverage,
+      brokerName: brokerProfile.name,
+      leverageLimit: isStrict ? limits.maxLeverage : marginLeverage,
     });
     res.json(sizing);
   });
@@ -2365,12 +2417,13 @@ export function createServerApp(env: ServerEnv) {
 
   app.get("/api/portfolio", async (_req, res) => {
     const { repo } = authOf(res);
-    const [accounts, limits, rawJournal, killSwitch, personalPause] = await Promise.all([
+    const [accounts, limits, rawJournal, killSwitch, personalPause, riskMode] = await Promise.all([
       repo.listAccounts(),
       repo.getRiskLimits(),
       repo.listJournal(300),
       repo.getGlobalKillSwitch(),
       repo.getPersonalPause(),
+      getPaperRiskMode(repo),
     ]);
     const journal = dedupeJournalEntries(rawJournal);
     const snaps = (await Promise.all(accounts.map((a) => getAccountSnapshot(repo, a.id)))).filter(
@@ -2381,25 +2434,29 @@ export function createServerApp(env: ServerEnv) {
     const todayRealizedPnlUsd = journal
       .filter((j) => (j.closedAt ?? 0) >= todayStart.getTime())
       .reduce((s, j) => s + (j.pnlUsd ?? 0), 0);
-    const peakNavUsd = snaps.reduce((s, a) => s + Math.max(a.nav, a.startingCash), 0);
+    const peakNavUsd = snaps.reduce((s, a) => s + Math.max(a.equity ?? a.nav, a.startingCash), 0);
     const risk = buildRiskDashboard({
       accounts: snaps.map((s) => ({
         id: s.id,
         name: s.name,
         nav: s.nav,
+        equity: s.equity,
         cash: s.cash,
         startingCash: s.startingCash,
         realizedPnl: s.realizedPnl,
         forexNotional: s.forexNotional,
+        fxLeverage: s.brokerProfile?.fxLeverage,
         positions: s.positions,
       })),
       limits,
       todayRealizedPnlUsd,
       peakNavUsd,
+      riskMode,
     });
     res.json({
       accounts: snaps,
       risk,
+      riskMode,
       killSwitch,
       personalPause,
       recentJournal: journal.slice(0, 10),
@@ -2451,12 +2508,26 @@ export function createServerApp(env: ServerEnv) {
     const days = Math.min(3650, Math.max(30, Number(req.body?.days ?? 365)));
 
     try {
-      const hist = await getHistory(symbol, {
-        days,
-        interval: timeframe,
-        bars: timeframe === "1d" ? undefined : 900,
-        fresh: true,
-      });
+      const canonical = detectMarket(symbol).canonical;
+      let hist;
+      try {
+        hist = await getHistory(canonical, {
+          days,
+          interval: timeframe,
+          bars: timeframe === "1d" ? undefined : 900,
+          fresh: true,
+        });
+      } catch (freshErr) {
+        // Fallback to cached history if live refresh transiently fails
+        hist = await getHistory(canonical, {
+          days,
+          interval: timeframe,
+          bars: timeframe === "1d" ? undefined : 900,
+          fresh: false,
+        }).catch(() => {
+          throw freshErr;
+        });
+      }
       const params = {
         initialCapital: req.body?.initialCapital != null ? Number(req.body.initialCapital) : 10_000,
         fast: req.body?.fast != null ? Number(req.body.fast) : undefined,

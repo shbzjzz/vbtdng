@@ -613,8 +613,8 @@ export function SettingsView({
               <h3 className="text-sm font-semibold text-slate-100">Paper Execution Risk Mode &amp; Limits</h3>
               <p className="text-xs text-slate-400">
                 {paperRiskMode === 'mt5_free'
-                  ? 'MT5 Free Mode active: trade freely with optional SL/TP (only Free Margin & Kill Switch block orders; limits below act as advisory warnings).'
-                  : 'Strict Mode active: limits below and mandatory SL/TP are hard-enforced before opening any paper order.'}
+                  ? 'MT5 Free Mode active: risk caps below (exposure, daily loss, drawdown) act as advisory warnings — only Free Margin & Kill Switch block orders. Paper Ticket still requires SL/TP by default unless you explicitly confirm the UNPROTECTED paper override.'
+                  : 'Strict Mode active: limits below (including symbol exposure cap) and mandatory SL/TP are hard-blocked before opening any paper order.'}
               </p>
             </div>
             <div className="flex items-center gap-1 rounded-lg bg-[#0A0D12] border border-white/10 p-1 text-xs">
@@ -625,7 +625,7 @@ export function SettingsView({
                     const res = await api.setPaperRiskMode('mt5_free');
                     setPaperRiskMode(res.riskMode);
                     emitPortfolioChanged();
-                    flash('Switched to MT5 Free Mode (optional SL/TP, non-blocking risk advisories).', true);
+                    flash('Switched to MT5 Free Mode (advisory risk caps; Ticket still requires SL/TP unless UNPROTECTED override is confirmed).', true);
                   } catch (err) {
                     flash(err instanceof Error ? err.message : 'Could not update risk mode', false);
                   }
@@ -645,7 +645,7 @@ export function SettingsView({
                     const res = await api.setPaperRiskMode('strict');
                     setPaperRiskMode(res.riskMode);
                     emitPortfolioChanged();
-                    flash('Switched to Strict Risk Mode (server hard-blocks breaches).', true);
+                    flash('Switched to Strict Risk Mode (server hard-blocks exposure/risk breaches & requires SL/TP).', true);
                   } catch (err) {
                     flash(err instanceof Error ? err.message : 'Could not update risk mode', false);
                   }
@@ -668,7 +668,14 @@ export function SettingsView({
                 { label: 'Max Drawdown %', key: 'maxDrawdownPct', step: 1 },
                 { label: 'Max Open Positions', key: 'maxOpenPositions', step: 1 },
                 { label: 'Max Leverage', key: 'maxLeverage', step: 1 },
-                { label: 'Max Symbol Exp %', key: 'maxSymbolExposurePct', step: 5 },
+                {
+                  label:
+                    paperRiskMode === 'strict'
+                      ? 'Max Symbol Exp % (Hard)'
+                      : 'Max Symbol Exp % (Advisory)',
+                  key: 'maxSymbolExposurePct',
+                  step: 5,
+                },
               ].map((f) => (
                 <div key={f.key}>
                   <label className="block text-[11px] text-slate-400 mb-1">{f.label}</label>

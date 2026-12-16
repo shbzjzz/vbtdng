@@ -1,5 +1,77 @@
 import { isFxSymbol } from './api';
-import type { PaperBrokerProfile, QuoteData } from './types';
+import type { FxConversionMeta, PaperBrokerProfile, ProtectiveOrder, QuoteData } from './types';
+import { computeOrderMetricsShared } from '../../shared/fx-math';
+
+export interface ChartLevelTranche {
+  kind: 'sl' | 'tp' | 'trailing_stop' | 'breakeven';
+  label: string;
+  price: number;
+}
+
+export interface PositionChartLevels {
+  entry?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  tranches: ChartLevelTranche[];
+}
+
+/**
+ * Builds chart overlay levels for an open position including Entry and ALL active
+ * protective orders (including split SL/TP tranches). Shared across Home & Positions.
+ */
+export function buildPositionChartLevels(args: {
+  symbol: string;
+  entryPrice?: number | null;
+  protectiveOrders?: ProtectiveOrder[] | null;
+}): PositionChartLevels {
+  const upper = String(args.symbol || '').trim().toUpperCase();
+  const active = (args.protectiveOrders ?? []).filter(
+    (po) =>
+      po.status === 'active' &&
+      po.symbol.toUpperCase() === upper &&
+      Number.isFinite(po.triggerPrice) &&
+      po.triggerPrice > 0,
+  );
+  const slOrders = active.filter(
+    (po) => po.kind === 'sl' || po.kind === 'trailing_stop' || po.kind === 'breakeven',
+  );
+  const tpOrders = active.filter((po) => po.kind === 'tp');
+
+  const tranches: ChartLevelTranche[] = [];
+  slOrders.forEach((po, idx) => {
+    const kind: ChartLevelTranche['kind'] =
+      po.kind === 'trailing_stop'
+        ? 'trailing_stop'
+        : po.kind === 'breakeven'
+          ? 'breakeven'
+          : 'sl';
+    const base =
+      kind === 'trailing_stop' ? 'TRAIL' : kind === 'breakeven' ? 'BE' : 'SL';
+    tranches.push({
+      kind,
+      label: slOrders.length > 1 ? `${base} ${idx + 1}` : base,
+      price: po.triggerPrice,
+    });
+  });
+  tpOrders.forEach((po, idx) => {
+    tranches.push({
+      kind: 'tp',
+      label: tpOrders.length > 1 ? `TP ${idx + 1}` : 'TP',
+      price: po.triggerPrice,
+    });
+  });
+
+  const entry =
+    args.entryPrice != null && Number.isFinite(args.entryPrice) && args.entryPrice > 0
+      ? args.entryPrice
+      : undefined;
+  return {
+    entry,
+    stopLoss: slOrders[0]?.triggerPrice,
+    takeProfit: tpOrders[0]?.triggerPrice,
+    tranches,
+  };
+}
 
 export interface TicketPersistedState {
   symbol: string;
@@ -145,13 +217,20 @@ export interface OrderCostBreakdown {
   entryPrice: number;
   notionalUsd: number;
   notionalPctOfEquity: number | null;
+  priceRiskUsd: number | null;
   riskUsd: number | null;
   riskPctOfEquity: number | null;
   estFeeUsd: number;
   spreadCostUsd: number;
   marginUsd: number;
   leverage: number;
+  leverageSourceLabel: string;
   totalEstCostUsd: number;
+  conversionRateLabel: string;
+  conversionExact: boolean;
+  conversionReason: string | null;
+  quoteToUsd: number;
+  baseToUsd: number;
 }
 
 export function computeOrderCostBreakdown(args: {
@@ -160,11 +239,14 @@ export function computeOrderCostBreakdown(args: {
   qty: number;
   entryPrice: number;
   stopLoss: number | null;
+  takeProfit?: number | null;
   equity: number;
   broker: PaperBrokerProfile | null;
   market?: string;
+  fxConversion?: Partial<FxConversionMeta> | null;
 }): OrderCostBreakdown {
-  const { symbol, qty, entryPrice, stopLoss, equity, broker, market } = args;
+  const { symbol, side, qty, entryPrice, stopLoss, takeProfit, equity, broker, market, fxConversion } =
+    args;
   const fx = isFxSymbol(symbol);
   const upper = symbol.toUpperCase();
   const isMetal =
@@ -175,53 +257,63 @@ export function computeOrderCostBreakdown(args: {
       ? broker.spreadBps.metals
       : (broker.spreadBps[marketKey] ?? broker.spreadBps.global)
     : fx
-      ? 1.2
+      ? 1.0
       : 2.0;
-
-  const isUsdBaseFx = fx && upper.startsWith('USD') && !upper.startsWith('USDUSD');
-  const convToUsd = isUsdBaseFx && entryPrice > 0 ? 1 / entryPrice : 1;
-  const notionalUsd = Math.max(0, qty * entryPrice * convToUsd);
-
-  const spreadCostUsd = notionalUsd * (spreadBps / 20_000);
-  const estFeeUsd = broker
-    ? fx
-      ? broker.commissionPerLotPerSideUsd > 0
-        ? (qty / 100_000) * broker.commissionPerLotPerSideUsd
-        : (notionalUsd * broker.feeBps) / 10_000
-      : (notionalUsd * broker.feeBps) / 10_000
-    : (notionalUsd * 2) / 10_000;
 
   const leverage = broker
     ? fx
-      ? broker.fxLeverage
+      ? broker.fxLeverage > 0
+        ? broker.fxLeverage
+        : 500
       : broker.cfdLeverage > 1
         ? broker.cfdLeverage
         : 1
     : fx
-      ? 50
+      ? 500
       : 1;
-  const marginUsd = leverage > 0 ? notionalUsd / leverage : notionalUsd;
+  const leverageSourceLabel = broker
+    ? `1:${Math.round(leverage)} · ${broker.name}`
+    : `1:${Math.round(leverage)}`;
 
-  const riskUsd =
-    stopLoss != null && Number.isFinite(stopLoss) && stopLoss > 0 && entryPrice > 0
-      ? Math.abs(entryPrice - stopLoss) * qty * convToUsd + estFeeUsd + spreadCostUsd
-      : null;
+  const metrics = computeOrderMetricsShared({
+    symbol,
+    side,
+    qty,
+    entryPrice,
+    stopLoss,
+    takeProfit: takeProfit ?? null,
+    equity,
+    spreadBps,
+    feeBps: broker ? broker.feeBps : fx ? 0 : 5,
+    commissionPerLotPerSideUsd: broker ? broker.commissionPerLotPerSideUsd : 0,
+    leverage,
+    leverageSourceLabel,
+    fxConversion,
+  });
 
   const safeEquity = Number.isFinite(equity) && equity > 0 ? equity : 0;
-  const riskPctOfEquity = riskUsd != null && safeEquity > 0 ? (riskUsd / safeEquity) * 100 : null;
-  const notionalPctOfEquity = safeEquity > 0 ? (notionalUsd / safeEquity) * 100 : null;
+  const notionalPctOfEquity = safeEquity > 0 ? (metrics.notionalUsd / safeEquity) * 100 : null;
 
   return {
     entryPrice,
-    notionalUsd: roundToPrecision(notionalUsd, 2),
-    notionalPctOfEquity: notionalPctOfEquity != null ? roundToPrecision(notionalPctOfEquity, 2) : null,
-    riskUsd: riskUsd != null ? roundToPrecision(riskUsd, 2) : null,
-    riskPctOfEquity: riskPctOfEquity != null ? roundToPrecision(riskPctOfEquity, 2) : null,
-    estFeeUsd: roundToPrecision(estFeeUsd, 2),
-    spreadCostUsd: roundToPrecision(spreadCostUsd, 2),
-    marginUsd: roundToPrecision(marginUsd, 2),
-    leverage,
-    totalEstCostUsd: roundToPrecision(estFeeUsd + spreadCostUsd, 2),
+    notionalUsd: roundToPrecision(metrics.notionalUsd, 2),
+    notionalPctOfEquity:
+      notionalPctOfEquity != null ? roundToPrecision(notionalPctOfEquity, 2) : null,
+    priceRiskUsd: metrics.priceRiskUsd != null ? roundToPrecision(metrics.priceRiskUsd, 2) : null,
+    riskUsd: metrics.estRiskUsd != null ? roundToPrecision(metrics.estRiskUsd, 2) : null,
+    riskPctOfEquity:
+      metrics.riskPctOfEquity != null ? roundToPrecision(metrics.riskPctOfEquity, 2) : null,
+    estFeeUsd: roundToPrecision(metrics.estFeeUsd, 2),
+    spreadCostUsd: roundToPrecision(metrics.spreadCostUsd, 2),
+    marginUsd: roundToPrecision(metrics.marginUsd, 2),
+    leverage: metrics.leverage,
+    leverageSourceLabel: metrics.leverageSourceLabel,
+    totalEstCostUsd: roundToPrecision(metrics.estFeeUsd + metrics.spreadCostUsd, 2),
+    conversionRateLabel: metrics.conversion.conversionRateLabel,
+    conversionExact: metrics.conversion.exact,
+    conversionReason: metrics.conversion.reason ?? null,
+    quoteToUsd: metrics.conversion.quoteToUsd,
+    baseToUsd: metrics.conversion.baseToUsd,
   };
 }
 

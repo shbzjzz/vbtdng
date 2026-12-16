@@ -1,6 +1,7 @@
 import { detectMarket } from "../market/detect.ts";
 import { getQuote } from "../market/gateway.ts";
 import type { RiskLimits } from "../types.ts";
+import { buildFxConversionMeta, type FxConversionMeta } from "../../shared/fx-math.ts";
 
 export const FOREX_LEVERAGE = 20;
 const USD_LIKE = new Set(["USD", "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI"]);
@@ -31,6 +32,8 @@ export interface CachedFxRate {
   source: string;
   fetchedAt: number;
   conversionPair: string;
+  rawPrice?: number | null;
+  rawSymbol?: string | null;
 }
 
 const fxRateCache = new Map<string, CachedFxRate>();
@@ -43,7 +46,14 @@ export function clearFxRateCache(): void {
 
 export function seedFxRateCache(
   currency: string,
-  entry: { rate: number; source: string; fetchedAt: number; conversionPair?: string },
+  entry: {
+    rate: number;
+    source: string;
+    fetchedAt: number;
+    conversionPair?: string;
+    rawPrice?: number | null;
+    rawSymbol?: string | null;
+  },
 ): void {
   const c = currency.trim().toUpperCase();
   if (!c || !Number.isFinite(entry.rate) || !(entry.rate > 0)) return;
@@ -52,6 +62,8 @@ export function seedFxRateCache(
     source: entry.source,
     fetchedAt: entry.fetchedAt,
     conversionPair: entry.conversionPair ?? `${c}/USD`,
+    rawPrice: entry.rawPrice ?? null,
+    rawSymbol: entry.rawSymbol ?? null,
   });
 }
 
@@ -100,6 +112,8 @@ export interface UsdRateLookupResult {
   timestamp: number | null;
   ageSec: number | null;
   conversionPair: string | null;
+  rawPrice?: number | null;
+  rawSymbol?: string | null;
   reason?: string;
 }
 
@@ -118,6 +132,8 @@ export async function usdPerUnitDetailed(
       timestamp: nowMs,
       ageSec: 0,
       conversionPair: null,
+      rawPrice: 1,
+      rawSymbol: null,
     };
   }
   const minor = MINOR_UNITS[c];
@@ -163,7 +179,14 @@ export async function usdPerUnitDetailed(
           const source = q.source ?? "provider";
 
           if (!isStaleQuote) {
-            fxRateCache.set(c, { rate, source, fetchedAt: quoteTs, conversionPair });
+            fxRateCache.set(c, {
+              rate,
+              source,
+              fetchedAt: quoteTs,
+              conversionPair,
+              rawPrice: q.price,
+              rawSymbol: symbol,
+            });
             return {
               ok: true,
               rate,
@@ -172,6 +195,8 @@ export async function usdPerUnitDetailed(
               timestamp: quoteTs,
               ageSec: lagSec,
               conversionPair,
+              rawPrice: q.price,
+              rawSymbol: symbol,
             };
           }
           // Preserve stale quote candidate (do not overwrite fresher cache; only use if allowStale=true)
@@ -184,6 +209,8 @@ export async function usdPerUnitDetailed(
               timestamp: quoteTs,
               ageSec: lagSec,
               conversionPair,
+              rawPrice: q.price,
+              rawSymbol: symbol,
               reason: `Conversion rate ${conversionPair} from ${source} is stale (${lagSec}s old).`,
             };
           }
@@ -208,6 +235,8 @@ export async function usdPerUnitDetailed(
         timestamp: cached.fetchedAt,
         ageSec,
         conversionPair: cached.conversionPair,
+        rawPrice: cached.rawPrice ?? null,
+        rawSymbol: cached.rawSymbol ?? null,
       };
     }
     if (opts.allowStale && ageMs <= fxRateMaxStaleMs) {
@@ -219,6 +248,8 @@ export async function usdPerUnitDetailed(
         timestamp: cached.fetchedAt,
         ageSec,
         conversionPair: cached.conversionPair,
+        rawPrice: cached.rawPrice ?? null,
+        rawSymbol: cached.rawSymbol ?? null,
         reason: `Using stale cached ${cached.conversionPair} rate (${ageSec}s old); live quote unavailable.`,
       };
     }
@@ -236,6 +267,8 @@ export async function usdPerUnitDetailed(
     timestamp: null,
     ageSec: null,
     conversionPair,
+    rawPrice: null,
+    rawSymbol: null,
     reason: staleProviderCandidate
       ? staleProviderCandidate.reason
       : `Required conversion rate ${conversionPair} (${c}USD=X / USD${c}=X) is unavailable.`,
@@ -260,6 +293,8 @@ export type ConversionResolution =
       source: string;
       timestamp: number;
       ageSec: number;
+      rawPrice?: number | null;
+      rawSymbol?: string | null;
     }
   | {
       exact: false;
@@ -271,6 +306,8 @@ export type ConversionResolution =
       source?: string | null;
       timestamp?: number | null;
       ageSec?: number | null;
+      rawPrice?: number | null;
+      rawSymbol?: string | null;
       reason: string;
     };
 
@@ -341,6 +378,8 @@ export async function resolveFxConversionToUsd(
       source: lookup.source,
       timestamp: lookup.timestamp,
       ageSec: lookup.ageSec,
+      rawPrice: lookup.rawPrice ?? null,
+      rawSymbol: lookup.rawSymbol ?? null,
       reason: lookup.reason ?? `Conversion rate ${conversionPair} is stale.`,
     };
   }
@@ -353,6 +392,8 @@ export async function resolveFxConversionToUsd(
     source: lookup.source ?? "provider",
     timestamp: lookup.timestamp ?? nowMs,
     ageSec: lookup.ageSec ?? 0,
+    rawPrice: lookup.rawPrice ?? null,
+    rawSymbol: lookup.rawSymbol ?? null,
   };
 }
 
@@ -427,6 +468,8 @@ export async function resolveInstrumentConversionToUsd(
       source: lookup.source,
       timestamp: lookup.timestamp,
       ageSec: lookup.ageSec,
+      rawPrice: lookup.rawPrice ?? null,
+      rawSymbol: lookup.rawSymbol ?? null,
       reason: lookup.reason ?? `Conversion rate ${currency}/USD is stale.`,
     };
   }
@@ -439,7 +482,88 @@ export async function resolveInstrumentConversionToUsd(
     source: lookup.source ?? "provider",
     timestamp: lookup.timestamp ?? nowMs,
     ageSec: lookup.ageSec ?? 0,
+    rawPrice: lookup.rawPrice ?? null,
+    rawSymbol: lookup.rawSymbol ?? null,
   };
+}
+
+/**
+ * Resolves full USD conversion metadata (BOTH `quoteToUsd` for Risk/P&L and `baseToUsd` for Notional/Margin)
+ * using live cross-currency rates and the shared `buildFxConversionMeta` helper.
+ */
+export async function resolveFxPairConversion(
+  symbol: string,
+  entryPrice: number,
+  opts: { allowStale?: boolean; nowMs?: number } = {},
+): Promise<FxConversionMeta> {
+  const canonical = detectMarket(symbol).canonical;
+  const pair = fxPair(canonical);
+
+  if (!pair) {
+    const conv = await resolveInstrumentConversionToUsd(canonical, entryPrice, opts);
+    const usableQuote =
+      conv.exact || (opts.allowStale && conv.stale && conv.conv > 0) ? conv.conv : null;
+    return buildFxConversionMeta({
+      symbol: canonical,
+      entryPrice,
+      quoteToUsd: usableQuote,
+      quoteRatePair: conv.rawSymbol ?? conv.conversionPair ?? null,
+      quoteRateRaw: conv.rawPrice ?? null,
+      stale: Boolean(conv.stale),
+      reason: conv.exact ? null : conv.reason,
+    });
+  }
+
+  if (pair.quote === "USD" || pair.base === "USD") {
+    return buildFxConversionMeta({
+      symbol: canonical,
+      entryPrice,
+    });
+  }
+
+  // Cross pair (e.g. AUDJPY, EURJPY, EURAUD, GBPCHF): resolve BOTH quote/USD and base/USD in parallel.
+  const [quoteLookup, baseLookup] = await Promise.all([
+    resolveFxConversionToUsd(pair, entryPrice, opts),
+    usdPerUnitDetailed(pair.base, opts).catch(() => null),
+  ]);
+
+  const usableQuote =
+    quoteLookup.exact || (opts.allowStale && quoteLookup.stale && quoteLookup.conv > 0)
+      ? quoteLookup.conv
+      : null;
+  const rawUsableBase =
+    baseLookup &&
+    baseLookup.ok &&
+    baseLookup.rate != null &&
+    baseLookup.rate > 0 &&
+    (!baseLookup.stale || opts.allowStale)
+      ? baseLookup.rate
+      : null;
+  // Cross-pair no-arbitrage check: BASE/USD ≈ (BASE/QUOTE) × (QUOTE/USD).
+  // Use direct base quote when consistent (within 5%), otherwise derive from entry × quoteToUsd.
+  const derivedBase =
+    usableQuote != null && usableQuote > 0 && Number.isFinite(entryPrice) && entryPrice > 0
+      ? entryPrice * usableQuote
+      : null;
+  const baseMatchesTriangulation =
+    rawUsableBase != null &&
+    (derivedBase == null || Math.abs(rawUsableBase - derivedBase) / derivedBase <= 0.05);
+  const usableBase = baseMatchesTriangulation ? rawUsableBase : derivedBase;
+
+  return buildFxConversionMeta({
+    symbol: canonical,
+    entryPrice,
+    quoteToUsd: usableQuote,
+    baseToUsd: usableBase,
+    quoteRatePair: quoteLookup.rawSymbol ?? quoteLookup.conversionPair ?? null,
+    quoteRateRaw: quoteLookup.rawPrice ?? null,
+    baseRatePair: baseMatchesTriangulation
+      ? (baseLookup?.rawSymbol ?? baseLookup?.conversionPair ?? null)
+      : null,
+    baseRateRaw: baseMatchesTriangulation ? (baseLookup?.rawPrice ?? null) : null,
+    stale: Boolean(quoteLookup.stale),
+    reason: quoteLookup.exact ? null : quoteLookup.reason,
+  });
 }
 
 export async function quoteToUsd(
@@ -472,8 +596,17 @@ export interface PositionSizingInput {
   riskPct?: number;
   nav: number;
   cash: number;
+  /** Max leverage cap applied when strict mode / exposure caps are enforced. */
   leverageLimit?: number;
+  /** Actual broker margin leverage (e.g. 500 for 1:500 FX) used for required margin calculation. */
+  marginLeverage?: number;
+  /** Broker profile name shown beside leverage (e.g. "Onys Kapital Standard"). */
+  brokerName?: string;
+  /** Hard per-symbol exposure cap (% of equity). Pass null in MT5 Free (advisory) mode. */
   maxSymbolExposurePct?: number | null;
+  /** Advisory per-symbol exposure threshold (% of equity) used in MT5 Free mode for warning display only. */
+  advisoryMaxSymbolExposurePct?: number | null;
+  riskMode?: "mt5_free" | "strict";
   existingSymbolNotionalUsd?: number | null;
   maxRiskPerTradePct?: number | null;
   side?: "buy" | "sell";
@@ -489,6 +622,14 @@ export interface PositionSizingResult {
   pipsToStop: number | null;
   pipValueUsdPerLot: number | null;
   convToUsd: number;
+  quoteToUsd?: number;
+  baseToUsd?: number;
+  conversionRateLabel?: string;
+  fxConversion?: FxConversionMeta;
+  marginLeverage?: number;
+  leverageSourceLabel?: string;
+  exposureCapMode?: "strict" | "advisory";
+  advisoryExposureExceeded?: boolean;
   exact: boolean;
   qty: number;
   lots: number | null;
@@ -516,6 +657,22 @@ export async function calculatePositionSize(
   const warnings: string[] = [];
   const appliedCaps: string[] = [];
   const existingNotionalUsd = Math.max(0, Number(input.existingSymbolNotionalUsd ?? 0) || 0);
+  const exposureCapMode: "strict" | "advisory" =
+    input.riskMode === "mt5_free" || (input.maxSymbolExposurePct == null && input.advisoryMaxSymbolExposurePct != null)
+      ? "advisory"
+      : "strict";
+
+  const marginLev =
+    input.marginLeverage != null && Number.isFinite(input.marginLeverage) && input.marginLeverage > 0
+      ? input.marginLeverage
+      : input.leverageLimit != null && Number.isFinite(input.leverageLimit) && input.leverageLimit > 0
+        ? input.leverageLimit
+        : pair
+          ? FOREX_LEVERAGE
+          : 1;
+  const leverageSourceLabel = input.brokerName
+    ? `1:${Math.round(marginLev)} · ${input.brokerName}`
+    : `1:${Math.round(marginLev)}`;
 
   if (!(dist > 0) || !(input.entry > 0) || !(input.nav > 0)) {
     return {
@@ -528,6 +685,10 @@ export async function calculatePositionSize(
       pipsToStop: null,
       pipValueUsdPerLot: null,
       convToUsd: 0,
+      marginLeverage: marginLev,
+      leverageSourceLabel,
+      exposureCapMode,
+      advisoryExposureExceeded: false,
       exact: false,
       qty: 0,
       lots: pair ? 0 : null,
@@ -544,16 +705,15 @@ export async function calculatePositionSize(
     };
   }
 
-  const conversion = pair
-    ? await resolveFxConversionToUsd(pair, input.entry)
-    : await resolveInstrumentConversionToUsd(symbol, input.entry);
+  const fxConversion = await resolveFxPairConversion(symbol, input.entry);
 
-  if (!conversion.exact) {
+  if (!fxConversion.exact) {
     const pipsToStop = pair ? Math.round((dist / pipSize) * 10) / 10 : null;
     const rrRatio =
       input.takeProfit != null && Number.isFinite(input.takeProfit)
         ? Math.round((Math.abs(input.takeProfit - input.entry) / dist) * 100) / 100
         : null;
+    const missingPair = pair ? `${pair.quote}/USD` : `${symbol}/USD`;
     return {
       symbol,
       isForex: Boolean(pair),
@@ -564,6 +724,14 @@ export async function calculatePositionSize(
       pipsToStop,
       pipValueUsdPerLot: null,
       convToUsd: 0,
+      quoteToUsd: 0,
+      baseToUsd: 0,
+      conversionRateLabel: fxConversion.conversionRateLabel,
+      fxConversion,
+      marginLeverage: marginLev,
+      leverageSourceLabel,
+      exposureCapMode,
+      advisoryExposureExceeded: false,
       exact: false,
       qty: 0,
       lots: pair ? 0 : null,
@@ -578,13 +746,14 @@ export async function calculatePositionSize(
       rrRatio,
       affordable: false,
       warnings: [
-        `Exact USD conversion unavailable for ${conversion.missingPair} (${conversion.reason}) Position sizing blocked (qty=0).`,
+        `Exact USD conversion unavailable for ${missingPair} (${fxConversion.reason ?? "rate unavailable"}) Position sizing blocked (qty=0).`,
       ],
     };
   }
 
   const exact = true;
-  const conv = conversion.conv;
+  const conv = fxConversion.quoteToUsd;
+  const unitNotionalUsd = pair ? fxConversion.baseToUsd : input.entry * fxConversion.quoteToUsd;
 
   let effectiveRiskPct = riskPctRequested;
   if (
@@ -599,9 +768,8 @@ export async function calculatePositionSize(
 
   const targetRiskUsd = input.nav * (effectiveRiskPct / 100);
   let qty = targetRiskUsd / (dist * conv);
-  const unitNotionalUsd = input.entry * conv;
 
-  // Respect max symbol exposure cap (default 25% of NAV) when provided
+  // Hard per-symbol exposure cap (Strict mode or explicit hard cap parameter)
   if (
     input.maxSymbolExposurePct != null &&
     Number.isFinite(input.maxSymbolExposurePct) &&
@@ -622,17 +790,18 @@ export async function calculatePositionSize(
     }
   }
 
-  // Respect leverage / cash capacity when exposure cap or leverage is active
-  const maxLev = input.leverageLimit ?? FOREX_LEVERAGE;
-  if (input.maxSymbolExposurePct != null && unitNotionalUsd > 0) {
-    const maxNotionalByLev = input.nav * maxLev;
+  // Respect leverage / cash capacity
+  const maxLev = input.leverageLimit ?? marginLev;
+  if (unitNotionalUsd > 0) {
+    const capacityLev = input.maxSymbolExposurePct != null ? maxLev : marginLev;
+    const maxNotionalByLev = input.nav * capacityLev;
     if (qty * unitNotionalUsd > maxNotionalByLev) {
       qty = maxNotionalByLev / unitNotionalUsd;
-      const msg = `Capped to ${maxLev}x max leverage`;
+      const msg = `Capped to ${Math.round(capacityLev)}x max leverage`;
       appliedCaps.push(msg);
       warnings.push(msg);
     }
-    if (!pair && input.side !== "sell" && input.cash > 0) {
+    if (!pair && input.maxSymbolExposurePct != null && input.side !== "sell" && input.cash > 0) {
       // Leave tiny buffer for 4 bps fee+slippage
       const maxQtyByCash = (input.cash / 1.001) / unitNotionalUsd;
       if (qty > maxQtyByCash) {
@@ -662,23 +831,47 @@ export async function calculatePositionSize(
 
   const riskAmountUsd = qty * dist * conv;
   const riskPctActual = input.nav > 0 ? (riskAmountUsd / input.nav) * 100 : 0;
-  const notionalUsd = qty * input.entry * conv;
+  const notionalUsd = qty * unitNotionalUsd;
   const exposurePctAfter =
     input.nav > 0 ? ((existingNotionalUsd + notionalUsd) / input.nav) * 100 : 0;
-  const marginRequiredUsd = pair ? notionalUsd / maxLev : input.side === "sell" ? notionalUsd * 0.5 : notionalUsd;
+  const marginRequiredUsd = pair
+    ? notionalUsd / marginLev
+    : marginLev > 1
+      ? notionalUsd / marginLev
+      : input.side === "sell"
+        ? notionalUsd * 0.5
+        : notionalUsd;
+
+  let advisoryExposureExceeded = false;
+  if (
+    exposureCapMode === "advisory" &&
+    input.advisoryMaxSymbolExposurePct != null &&
+    Number.isFinite(input.advisoryMaxSymbolExposurePct) &&
+    input.advisoryMaxSymbolExposurePct > 0 &&
+    exposurePctAfter > input.advisoryMaxSymbolExposurePct + 0.05
+  ) {
+    advisoryExposureExceeded = true;
+    warnings.push(
+      `Advisory (MT5 Free Mode): projected ${symbol} exposure is ${exposurePctAfter.toFixed(1)}% of equity (vs ${input.advisoryMaxSymbolExposurePct}% advisory cap — not hard-blocked).`,
+    );
+  }
+
+  const effectiveMarginBudget = Math.max(input.cash, input.nav);
   const affordable =
     qty > 0 &&
     (pair
-      ? notionalUsd <= input.nav * maxLev
-      : input.side === "sell"
-        ? notionalUsd <= input.nav * 4
-        : notionalUsd <= input.cash);
+      ? marginRequiredUsd <= effectiveMarginBudget
+      : marginLev > 1
+        ? marginRequiredUsd <= effectiveMarginBudget
+        : input.side === "sell"
+          ? notionalUsd <= input.nav * 4
+          : notionalUsd <= input.cash);
 
   if (!affordable && qty > 0) {
     warnings.push(
-      pair
-        ? `Exceeds ${maxLev}x FX margin capacity (${notionalUsd.toFixed(0)} USD notional).`
-        : `Exceeds available cash (${notionalUsd.toFixed(2)} USD needed vs ${input.cash.toFixed(2)} USD cash).`,
+      pair || marginLev > 1
+        ? `Exceeds ${Math.round(marginLev)}x margin capacity ($${marginRequiredUsd.toFixed(2)} margin needed on $${notionalUsd.toFixed(0)} notional).`
+        : `Exceeds available cash ($${notionalUsd.toFixed(2)} needed vs $${input.cash.toFixed(2)} cash).`,
     );
   }
 
@@ -700,6 +893,14 @@ export async function calculatePositionSize(
     pipValueUsdPerLot:
       pipValueUsdPerLot != null ? Math.round(pipValueUsdPerLot * 100) / 100 : null,
     convToUsd: conv,
+    quoteToUsd: fxConversion.quoteToUsd,
+    baseToUsd: fxConversion.baseToUsd,
+    conversionRateLabel: fxConversion.conversionRateLabel,
+    fxConversion,
+    marginLeverage: marginLev,
+    leverageSourceLabel,
+    exposureCapMode,
+    advisoryExposureExceeded,
     exact,
     qty,
     lots,
@@ -720,10 +921,12 @@ export interface RiskSnapshotAccount {
   id: string;
   name: string;
   nav: number;
+  equity?: number;
   cash: number;
   startingCash: number;
   realizedPnl: number;
   forexNotional: number;
+  fxLeverage?: number;
   positions: Array<{
     symbol: string;
     market: string;
@@ -902,6 +1105,7 @@ export interface RiskDashboardSummary {
     breached: boolean;
   }>;
   limits: RiskLimits;
+  riskMode?: "mt5_free" | "strict";
   breaches: string[];
 }
 
@@ -910,9 +1114,11 @@ export function buildRiskDashboard(input: {
   limits: RiskLimits;
   todayRealizedPnlUsd: number;
   peakNavUsd: number;
+  riskMode?: "mt5_free" | "strict";
 }): RiskDashboardSummary {
-  const { accounts, limits, todayRealizedPnlUsd, peakNavUsd } = input;
-  const totalNav = accounts.reduce((s, a) => s + a.nav, 0);
+  const { accounts, limits, todayRealizedPnlUsd, peakNavUsd, riskMode } = input;
+  // Use consistent account equity (equity ?? nav) everywhere so banners and position rows share ONE denominator.
+  const totalNav = accounts.reduce((s, a) => s + (a.equity ?? a.nav), 0);
   const totalCash = accounts.reduce((s, a) => s + a.cash, 0);
   const totalStartingCash = accounts.reduce((s, a) => s + a.startingCash, 0);
   const totalRealizedPnl = accounts.reduce((s, a) => s + a.realizedPnl, 0);
@@ -929,7 +1135,11 @@ export function buildRiskDashboard(input: {
     .filter((p) => !fxPair(p.symbol) && p.qty < 0)
     .reduce((s, p) => s + p.marketValue, 0);
   const totalExposureUsd = allPositions.reduce((s, p) => s + p.marketValue, 0);
-  const marginUsedUsd = forexNotionalUsd / FOREX_LEVERAGE + shortNotionalUsd * 0.5;
+  const fxMarginUsedUsd = accounts.reduce(
+    (s, a) => s + a.forexNotional / (a.fxLeverage && a.fxLeverage > 0 ? a.fxLeverage : FOREX_LEVERAGE),
+    0,
+  );
+  const marginUsedUsd = fxMarginUsedUsd + shortNotionalUsd * 0.5;
   const freeMarginUsd = Math.max(0, totalNav - marginUsedUsd);
   const marginLevelPct = marginUsedUsd > 0 ? (totalNav / marginUsedUsd) * 100 : null;
   const marginStatus: RiskDashboardSummary["marginStatus"] =
@@ -970,23 +1180,29 @@ export function buildRiskDashboard(input: {
     .sort((a, b) => b.notionalUsd - a.notionalUsd);
 
   const leverage = totalNav > 0 ? totalExposureUsd / totalNav : 0;
+  const modeSuffix =
+    riskMode === "mt5_free"
+      ? " (advisory only — MT5 Free Mode)"
+      : riskMode === "strict"
+        ? " (hard-blocked — Strict Mode)"
+        : "";
   const breaches: string[] = [];
   if (dailyPnlPct <= -limits.maxDailyLossPct) {
-    breaches.push(`Daily loss limit exceeded (${dailyPnlPct.toFixed(2)}%)`);
+    breaches.push(`Daily loss limit exceeded (${dailyPnlPct.toFixed(2)}%)${modeSuffix}`);
   }
   if (drawdownPct >= limits.maxDrawdownPct) {
-    breaches.push(`Max drawdown limit exceeded (${drawdownPct.toFixed(2)}%)`);
+    breaches.push(`Max drawdown limit exceeded (${drawdownPct.toFixed(2)}%)${modeSuffix}`);
   }
   if (allPositions.length > limits.maxOpenPositions) {
-    breaches.push(`Open positions (${allPositions.length}) exceed max (${limits.maxOpenPositions})`);
+    breaches.push(`Open positions (${allPositions.length}) exceed max (${limits.maxOpenPositions})${modeSuffix}`);
   }
   if (leverage > limits.maxLeverage) {
-    breaches.push(`Portfolio leverage (${leverage.toFixed(2)}x) exceeds max (${limits.maxLeverage}x)`);
+    breaches.push(`Portfolio leverage (${leverage.toFixed(2)}x) exceeds max (${limits.maxLeverage}x)${modeSuffix}`);
   }
   for (const sym of symbolExposure) {
     if (sym.breached) {
       breaches.push(
-        `Symbol concentration breach: ${sym.symbol} is ${sym.exposurePct.toFixed(1)}% of equity (notional/NAV) vs ${limits.maxSymbolExposurePct}% max limit`,
+        `Symbol concentration ${riskMode === "mt5_free" ? "advisory" : "breach"}: ${sym.symbol} is ${sym.exposurePct.toFixed(1)}% of equity vs ${limits.maxSymbolExposurePct}% cap${modeSuffix}`,
       );
     }
   }
@@ -1016,6 +1232,7 @@ export function buildRiskDashboard(input: {
     openPositionsCount: allPositions.length,
     symbolExposure,
     limits,
+    riskMode,
     breaches,
   };
 }

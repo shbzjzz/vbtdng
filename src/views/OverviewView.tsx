@@ -24,7 +24,8 @@ import {
   getTimeZoneShortLabel,
 } from '../lib/api';
 import { subscribePortfolioChanged } from '../lib/events';
-import { formatDisplaySymbol } from '../lib/ticket';
+import { buildPositionChartLevels, formatDisplaySymbol } from '../lib/ticket';
+import type { TradePrefill } from './AgentView';
 import type {
   AppView,
   AuthUser,
@@ -40,6 +41,7 @@ interface OverviewViewProps {
   user?: AuthUser | null;
   onNavigate: (view: AppView) => void;
   onOpenTradeSymbol: (symbol: string) => void;
+  onOpenTrade?: (prefill: TradePrefill) => void;
 }
 
 const SELECTED_ACCOUNT_KEY = 'vibe_selected_paper_account';
@@ -63,13 +65,19 @@ function readStoredHomeScope(): string {
   }
 }
 
-export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewViewProps) {
+export function OverviewView({
+  user,
+  onNavigate,
+  onOpenTradeSymbol,
+  onOpenTrade,
+}: OverviewViewProps) {
   const [loading, setLoading] = useState(true);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState('');
   const [accounts, setAccounts] = useState<PaperAccount[]>([]);
   const [selectedScope, setSelectedScope] = useState<string>(() => readStoredHomeScope());
   const [risk, setRisk] = useState<RiskDashboardSummary | null>(null);
+  const [riskMode, setRiskMode] = useState<'mt5_free' | 'strict'>('mt5_free');
   const [killSwitch, setKillSwitch] = useState<GlobalKillSwitchState | null>(null);
   const [personalPause, setPersonalPause] = useState<{ paused: boolean; pausedAt: string | null } | null>(null);
   const [recentJournal, setRecentJournal] = useState<JournalEntry[]>([]);
@@ -109,6 +117,7 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
       const accs = port.accounts || [];
       setAccounts(accs);
       setRisk(port.risk || null);
+      setRiskMode(port.riskMode ?? port.risk?.riskMode ?? 'mt5_free');
       setKillSwitch(port.killSwitch || null);
       setPersonalPause(port.personalPause || null);
       setRecentJournal(port.recentJournal || []);
@@ -244,28 +253,25 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
     [scopedAccounts],
   );
 
-  // Build detailed position rows with direction, qty, entry, SL, TP, exposure %
+  // Build detailed position rows with direction, qty, entry, SL, TP, split tranches, exposure %
   const positionRows = useMemo(() => {
     const maxSymPct = risk?.limits.maxSymbolExposurePct ?? 25;
-    const denomNav =
-      isAggregate
-        ? Math.max(1, risk?.totalNav ?? 1)
-        : Math.max(1, activeAccount?.equity ?? activeAccount?.nav ?? 1);
+    // ONE shared equity denominator for both Home position rows AND Home risk alert banner.
+    const denomNav = Math.max(
+      1,
+      scopedMetrics?.nav ??
+        (isAggregate
+          ? risk?.totalNav ?? 1
+          : activeAccount?.equity ?? activeAccount?.nav ?? 1),
+    );
 
     return scopedAccounts.flatMap((acc) => {
-      const protBySymbol = new Map<string, { sl: number | null; tp: number | null }>();
-      for (const po of acc.protectiveOrders ?? []) {
-        if (po.status !== 'active') continue;
-        const key = po.symbol.toUpperCase();
-        const cur = protBySymbol.get(key) ?? { sl: null, tp: null };
-        if (po.kind === 'sl' || po.kind === 'trailing_stop') cur.sl = po.triggerPrice;
-        if (po.kind === 'tp') cur.tp = po.triggerPrice;
-        protBySymbol.set(key, cur);
-      }
-
       return (acc.positions ?? []).map((p) => {
-        const key = p.symbol.toUpperCase();
-        const prot = protBySymbol.get(key) ?? { sl: null, tp: null };
+        const levels = buildPositionChartLevels({
+          symbol: p.symbol,
+          entryPrice: p.avgCost,
+          protectiveOrders: acc.protectiveOrders,
+        });
         const notional = Math.abs(p.marketValue ?? p.qty * p.lastPrice);
         const exposurePct = denomNav > 0 ? (notional / denomNav) * 100 : 0;
         const side: 'buy' | 'sell' = p.qty >= 0 ? 'buy' : 'sell';
@@ -281,13 +287,63 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
           notionalUsd: notional,
           unrealizedPnl: p.unrealizedPnl,
           exposurePct,
-          breached: exposurePct > maxSymPct,
-          stopLoss: prot.sl,
-          takeProfit: prot.tp,
+          breached: exposurePct > maxSymPct + 0.05,
+          stopLoss: levels.stopLoss ?? null,
+          takeProfit: levels.takeProfit ?? null,
+          tranches: levels.tranches,
         };
       });
     });
-  }, [activeAccount, isAggregate, risk, scopedAccounts]);
+  }, [activeAccount, isAggregate, risk, scopedAccounts, scopedMetrics?.nav]);
+
+  // Compute scoped risk banner alerts using the EXACT same equity denominator as positionRows.
+  const scopedBreaches = useMemo(() => {
+    if (!risk || !scopedMetrics) return [];
+    const maxSymPct = risk.limits.maxSymbolExposurePct ?? 25;
+    const denomNav = Math.max(1, scopedMetrics.nav ?? risk.totalNav ?? 1);
+    const modeTag =
+      riskMode === 'mt5_free'
+        ? 'advisory only — MT5 Free Mode'
+        : 'hard-blocked — Strict Mode';
+    const out: string[] = [];
+
+    if ((scopedMetrics.drawdownPct ?? 0) >= risk.limits.maxDrawdownPct) {
+      out.push(
+        `Max drawdown limit exceeded (${(scopedMetrics.drawdownPct ?? 0).toFixed(2)}% vs ${risk.limits.maxDrawdownPct}% limit · ${modeTag})`,
+      );
+    }
+    if ((scopedMetrics.openPositionsCount ?? 0) > risk.limits.maxOpenPositions) {
+      out.push(
+        `Open positions (${scopedMetrics.openPositionsCount}) exceed max (${risk.limits.maxOpenPositions} · ${modeTag})`,
+      );
+    }
+    if ((scopedMetrics.leverage ?? 0) > risk.limits.maxLeverage) {
+      out.push(
+        `Portfolio leverage (${(scopedMetrics.leverage ?? 0).toFixed(2)}x) exceeds max (${risk.limits.maxLeverage}x · ${modeTag})`,
+      );
+    }
+
+    // Aggregate per-symbol notional within the active scope using the same equity denominator
+    const symNotional = new Map<string, number>();
+    for (const r of positionRows) {
+      symNotional.set(r.symbol, (symNotional.get(r.symbol) ?? 0) + r.notionalUsd);
+    }
+    for (const [sym, notional] of symNotional.entries()) {
+      const pct = denomNav > 0 ? (notional / denomNav) * 100 : 0;
+      if (pct > maxSymPct + 0.05) {
+        out.push(
+          `Symbol exposure ${riskMode === 'mt5_free' ? 'advisory' : 'breach'}: ${formatDisplaySymbol(sym)} is ${pct.toFixed(1)}% of equity vs ${maxSymPct}% cap (${modeTag})`,
+        );
+      }
+    }
+
+    if (scopedMetrics.marginStatus === 'warning') {
+      out.push(`Margin Call warning: margin level ${scopedMetrics.marginLevelPct?.toFixed(1)}% (<100%)`);
+    } else if (scopedMetrics.marginStatus === 'stop_out') {
+      out.push(`Stop-Out threshold breached: margin level ${scopedMetrics.marginLevelPct?.toFixed(1)}% (<50%)`);
+    }
+    return out;
+  }, [positionRows, risk, riskMode, scopedMetrics]);
 
   const unprotectedPositions = useMemo(
     () => positionRows.filter((r) => r.stopLoss == null && r.takeProfit == null),
@@ -301,15 +357,27 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
   }, [activeAccount, isAggregate, recentJournal]);
 
   const nextEvent = calendar[0] ?? null;
-  const openInAccount = (symbol: string, accountId?: string) => {
-    if (accountId) {
+  const openPositionChart = (item: (typeof positionRows)[number]) => {
+    if (item.accountId) {
       try {
-        window.localStorage.setItem(SELECTED_ACCOUNT_KEY, accountId);
+        window.localStorage.setItem(SELECTED_ACCOUNT_KEY, item.accountId);
       } catch {
         // ignore
       }
     }
-    onOpenTradeSymbol(symbol);
+    if (onOpenTrade) {
+      onOpenTrade({
+        symbol: item.symbol,
+        accountId: item.accountId,
+        side: item.side,
+        entry: item.entryPrice,
+        stopLoss: item.stopLoss ?? undefined,
+        takeProfit: item.takeProfit ?? undefined,
+        tranches: item.tranches,
+      });
+    } else {
+      onOpenTradeSymbol(item.symbol);
+    }
   };
 
   const isInitialLoading = loading && !hasLoaded;
@@ -373,14 +441,35 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
         </div>
       )}
 
-      {risk && risk.breaches.length > 0 && (
-        <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-4 py-3 space-y-1">
-          <div className="flex items-center gap-2 text-xs font-semibold text-rose-300">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Risk alerts need attention</span>
+      {scopedBreaches.length > 0 && (
+        <div
+          className={`rounded-xl px-4 py-3 space-y-1 border ${
+            riskMode === 'mt5_free'
+              ? 'bg-amber-500/10 border-amber-500/30'
+              : 'bg-rose-500/10 border-rose-500/30'
+          }`}
+        >
+          <div
+            className={`flex items-center justify-between gap-2 text-xs font-semibold ${
+              riskMode === 'mt5_free' ? 'text-amber-300' : 'text-rose-300'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                {riskMode === 'mt5_free'
+                  ? 'Risk advisories (MT5 Free Mode — non-blocking)'
+                  : 'Risk limits breached (Strict Mode — new risk blocked)'}
+              </span>
+            </span>
           </div>
-          {risk.breaches.map((b, i) => (
-            <div key={i} className="text-xs text-rose-200/90 pl-6">
+          {scopedBreaches.map((b, i) => (
+            <div
+              key={i}
+              className={`text-xs pl-6 ${
+                riskMode === 'mt5_free' ? 'text-amber-200/90' : 'text-rose-200/90'
+              }`}
+            >
               {b}
             </div>
           ))}
@@ -686,7 +775,7 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <button
                             type="button"
-                            onClick={() => openInAccount(item.symbol, item.accountId)}
+                            onClick={() => openPositionChart(item)}
                             title={item.symbol}
                             className="text-sm font-semibold text-slate-100 hover:text-emerald-400 cursor-pointer whitespace-nowrap"
                           >
@@ -713,28 +802,45 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
                           <span className="whitespace-nowrap">
                             Entry {fmtPrice(item.entryPrice, item.symbol)}
                           </span>
-                          <span className="whitespace-nowrap">
-                            SL{' '}
-                            <span className={item.stopLoss != null ? 'text-rose-400' : 'text-amber-300'}>
-                              {item.stopLoss != null ? fmtPrice(item.stopLoss, item.symbol) : 'None'}
-                            </span>
-                          </span>
-                          <span className="whitespace-nowrap">
-                            TP{' '}
-                            <span className={item.takeProfit != null ? 'text-emerald-400' : 'text-slate-500'}>
-                              {item.takeProfit != null ? fmtPrice(item.takeProfit, item.symbol) : 'None'}
-                            </span>
-                          </span>
+                          {item.tranches.length > 2 ? (
+                            item.tranches.map((t, ti) => (
+                              <span key={`${t.label}-${ti}`} className="whitespace-nowrap">
+                                {t.label}{' '}
+                                <span className={t.kind === 'tp' ? 'text-emerald-400' : 'text-rose-400'}>
+                                  {fmtPrice(t.price, item.symbol)}
+                                </span>
+                              </span>
+                            ))
+                          ) : (
+                            <>
+                              <span className="whitespace-nowrap">
+                                SL{' '}
+                                <span className={item.stopLoss != null ? 'text-rose-400' : 'text-amber-300'}>
+                                  {item.stopLoss != null ? fmtPrice(item.stopLoss, item.symbol) : 'None'}
+                                </span>
+                              </span>
+                              <span className="whitespace-nowrap">
+                                TP{' '}
+                                <span className={item.takeProfit != null ? 'text-emerald-400' : 'text-slate-500'}>
+                                  {item.takeProfit != null ? fmtPrice(item.takeProfit, item.symbol) : 'None'}
+                                </span>
+                              </span>
+                            </>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 font-mono-num">
                           <span className="whitespace-nowrap">Size {fmtMoney(item.notionalUsd)}</span>
                           <span className="whitespace-nowrap">
-                            · {item.exposurePct.toFixed(0)}% of account
+                            · {item.exposurePct.toFixed(1)}% of equity
                           </span>
                           {item.breached && (
-                            <span className="font-medium text-rose-400 whitespace-nowrap">
-                              · High exposure
+                            <span
+                              className={`font-medium whitespace-nowrap ${
+                                riskMode === 'mt5_free' ? 'text-amber-400' : 'text-rose-400'
+                              }`}
+                            >
+                              · {riskMode === 'mt5_free' ? 'High exposure (advisory)' : 'Over cap (strict)'}
                             </span>
                           )}
                         </div>
@@ -749,7 +855,7 @@ export function OverviewView({ user, onNavigate, onOpenTradeSymbol }: OverviewVi
                         </div>
                         <button
                           type="button"
-                          onClick={() => openInAccount(item.symbol, item.accountId)}
+                          onClick={() => openPositionChart(item)}
                           className="text-[11px] text-slate-400 hover:text-emerald-300 cursor-pointer mt-0.5"
                         >
                           View chart

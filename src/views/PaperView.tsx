@@ -16,7 +16,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { CandlestickChart } from '../components/CandlestickChart';
+import { CandlestickChart, type OverlayLevels } from '../components/CandlestickChart';
 import {
   api,
   exportCsv,
@@ -29,6 +29,7 @@ import {
   isFxSymbol,
 } from '../lib/api';
 import {
+  buildPositionChartLevels,
   clearPersistedTicketDraft,
   computeDefaultOrderSize,
   computeOrderCostBreakdown,
@@ -47,6 +48,7 @@ import {
 } from '../lib/events';
 import type {
   CandleBar,
+  FxConversionMeta,
   PaperAccount,
   PaperBrokerProfile,
   PaperOrder,
@@ -54,10 +56,12 @@ import type {
   PositionSizingResult,
   ProtectiveOrder,
   QuoteData,
+  RiskLimits,
   SentimentData,
   VerifyResult,
 } from '../lib/types';
 import type { TradePrefill } from './AgentView';
+import { computeOrderMetricsShared } from '../../shared/fx-math';
 
 interface PaperViewProps {
   activeTab: PaperTab;
@@ -108,15 +112,13 @@ export function PaperView({
   >([]);
   const [timeframe, setTimeframe] = useState(initialTicket?.timeframe || '1h');
   const [bars, setBars] = useState<CandleBar[]>([]);
+  const [barsSource, setBarsSource] = useState<string | null>(null);
   const [barsLoading, setBarsLoading] = useState(false);
   const [quote, setQuote] = useState<QuoteData | null>(null);
+  const [fxConversion, setFxConversion] = useState<FxConversionMeta | null>(null);
   const [verify, setVerify] = useState<VerifyResult | null>(null);
   const [sentiment, setSentiment] = useState<SentimentData | null>(null);
-  const [overlayLevels, setOverlayLevels] = useState<{
-    entry?: number;
-    stopLoss?: number;
-    takeProfit?: number;
-  } | null>(null);
+  const [overlayLevels, setOverlayLevels] = useState<OverlayLevels | null>(null);
   const [ticketLevelsTouched, setTicketLevelsTouched] = useState(false);
 
   const [accounts, setAccounts] = useState<PaperAccount[]>([]);
@@ -126,6 +128,7 @@ export function PaperView({
   const [brokerProfiles, setBrokerProfiles] = useState<PaperBrokerProfile[]>([]);
   const [activeBroker, setActiveBroker] = useState<PaperBrokerProfile | null>(null);
   const [riskMode, setRiskMode] = useState<'mt5_free' | 'strict'>('mt5_free');
+  const [riskLimits, setRiskLimits] = useState<RiskLimits | null>(null);
   const [switchingBroker, setSwitchingBroker] = useState(false);
   const [orders, setOrders] = useState<PaperOrder[]>([]);
   const [navSeries, setNavSeries] = useState<Array<{ date: string; nav: number }>>([]);
@@ -219,10 +222,14 @@ export function PaperView({
 
   const loadBrokerProfiles = async (accountId?: string) => {
     try {
-      const res = await api.listPaperBrokers(accountId);
+      const [res, limRes] = await Promise.all([
+        api.listPaperBrokers(accountId),
+        api.getRiskLimits().catch(() => null),
+      ]);
       setBrokerProfiles(res.profiles || []);
       setActiveBroker(res.activeBroker || null);
       setRiskMode(res.riskMode || 'mt5_free');
+      if (limRes?.limits) setRiskLimits(limRes.limits);
     } catch {
       // ignore non-fatal broker catalog failure
     }
@@ -361,18 +368,25 @@ export function PaperView({
       ]);
       if (signal?.aborted) return;
 
-      if (hRes.status === 'fulfilled') setBars(hRes.value.bars || []);
-      else setBars([]);
+      if (hRes.status === 'fulfilled') {
+        setBars(hRes.value.bars || []);
+        setBarsSource(hRes.value.source ?? null);
+      } else {
+        setBars([]);
+        setBarsSource(null);
+      }
 
       if (qRes.status === 'fulfilled') {
         const q = qRes.value.quote;
         setQuote(q);
+        setFxConversion(qRes.value.fxConversion ?? q?.fxConversion ?? null);
         setVerify(qRes.value.verification ?? null);
         if (prefillSymbolRef.current !== targetSym && q?.price != null) {
           setLimitPrice((prev) => prev || fmtInputPrice(q.price, targetSym));
         }
       } else {
         setQuote(null);
+        setFxConversion(null);
         setVerify(null);
       }
 
@@ -395,8 +409,10 @@ export function PaperView({
   useEffect(() => {
     const controller = new AbortController();
     setQuote(null);
+    setFxConversion(null);
     setVerify(null);
     setBars([]);
+    setBarsSource(null);
     setSentiment(null);
     setSizingPreview(null);
     void loadMarketSymbol(symbol, timeframe, controller.signal);
@@ -406,14 +422,34 @@ export function PaperView({
   useEffect(() => {
     if (!prefill) return;
     prefillSymbolRef.current = prefill.symbol;
+    if (prefill.accountId && prefill.accountId !== selectedAccountIdRef.current) {
+      onSelectAccountId(prefill.accountId);
+      void loadAccounts(prefill.accountId);
+      void loadBrokerProfiles(prefill.accountId);
+    }
     setSymbol(prefill.symbol);
     setRestoredDraftAt(null);
-    setTicketLevelsTouched(true);
-    setOverlayLevels({
-      entry: prefill.entry,
-      stopLoss: prefill.stopLoss,
-      takeProfit: prefill.takeProfit,
-    });
+
+    const hasExplicitLevels =
+      (prefill.entry != null && Number.isFinite(prefill.entry) && prefill.entry > 0) ||
+      (prefill.stopLoss != null && Number.isFinite(prefill.stopLoss) && prefill.stopLoss > 0) ||
+      (prefill.takeProfit != null && Number.isFinite(prefill.takeProfit) && prefill.takeProfit > 0) ||
+      (Array.isArray(prefill.tranches) && prefill.tranches.length > 0);
+
+    if (hasExplicitLevels) {
+      setOverlayLevels({
+        entry: prefill.entry,
+        stopLoss: prefill.stopLoss,
+        takeProfit: prefill.takeProfit,
+        tranches: prefill.tranches,
+      });
+      setTicketLevelsTouched(false);
+    } else {
+      // Never lock an empty overlayLevels object — let currentSymbolPosition render its Entry/SL/TP lines.
+      setOverlayLevels(null);
+      setTicketLevelsTouched(false);
+    }
+
     if (prefill.side === 'buy' || prefill.side === 'sell') {
       setOrderSide(prefill.side);
     }
@@ -424,6 +460,9 @@ export function PaperView({
     if (prefill.note) {
       setNote(prefill.note);
       setShowNote(true);
+    } else {
+      setNote('');
+      setShowNote(false);
     }
     setUnitsQtyManual(false);
     setOrderType('market');
@@ -542,7 +581,9 @@ export function PaperView({
     return { sl: sl ?? null, tp: tp ?? null, all: list };
   };
 
-  // Compute live MT5 Bid / Ask prices and estimated costs under the selected broker profile
+  const activeFxConversion = fxConversion ?? quote?.fxConversion ?? sizingPreview?.fxConversion ?? null;
+
+  // Compute live MT5 Bid / Ask prices and estimated USD costs using the ONE shared conversion engine
   const mt5QuoteInfo = useMemo(() => {
     const mid = quote?.price ?? 0;
     if (!(mid > 0)) return null;
@@ -555,42 +596,57 @@ export function PaperView({
         ? effectiveBroker.spreadBps.metals
         : (effectiveBroker.spreadBps[marketKey] ?? effectiveBroker.spreadBps.global)
       : fx
-        ? 1.2
+        ? 1.0
         : 2.0;
     const halfSpread = mid * (spreadBps / 20_000);
     const bid = mid - halfSpread;
     const ask = mid + halfSpread;
-    const notionalEst = computedQty * mid;
-    const estFeeUsd = effectiveBroker
-      ? fx
-        ? effectiveBroker.commissionPerLotPerSideUsd > 0
-          ? (computedQty / 100_000) * effectiveBroker.commissionPerLotPerSideUsd
-          : (notionalEst * effectiveBroker.feeBps) / 10_000
-        : (notionalEst * effectiveBroker.feeBps) / 10_000
-      : (notionalEst * 2) / 10_000;
-    const lev = effectiveBroker
-      ? fx
-        ? effectiveBroker.fxLeverage
-        : effectiveBroker.cfdLeverage > 1
-          ? effectiveBroker.cfdLeverage
-          : 1
-      : fx
-        ? 50
-        : 1;
-    const reqMarginUsd = lev > 0 ? notionalEst / lev : notionalEst;
+    const slNum = stopLoss.trim() ? Number(stopLoss) : null;
+    const tpNum = takeProfit.trim() ? Number(takeProfit) : null;
+    const equity = activeAccount?.equity ?? activeAccount?.nav ?? 0;
+    const breakdown = computeOrderCostBreakdown({
+      symbol,
+      side: orderSide,
+      qty: computedQty,
+      entryPrice: orderSide === 'buy' ? ask : bid,
+      stopLoss: slNum != null && Number.isFinite(slNum) && slNum > 0 ? slNum : null,
+      takeProfit: tpNum != null && Number.isFinite(tpNum) && tpNum > 0 ? tpNum : null,
+      equity,
+      broker: effectiveBroker,
+      market: quote?.market,
+      fxConversion: activeFxConversion,
+    });
     return {
       bid,
       ask,
       spreadBps,
       spreadPrice: ask - bid,
-      estFeeUsd,
-      reqMarginUsd,
-      lev,
+      notionalUsd: breakdown.notionalUsd,
+      estFeeUsd: breakdown.estFeeUsd,
+      spreadCostUsd: breakdown.spreadCostUsd,
+      reqMarginUsd: breakdown.marginUsd,
+      lev: breakdown.leverage,
+      leverageSourceLabel: breakdown.leverageSourceLabel,
+      conversionRateLabel: breakdown.conversionRateLabel,
+      conversionExact: breakdown.conversionExact,
+      breakdown,
     };
-  }, [quote, symbol, fx, effectiveBroker, computedQty]);
+  }, [
+    quote,
+    symbol,
+    fx,
+    effectiveBroker,
+    computedQty,
+    orderSide,
+    stopLoss,
+    takeProfit,
+    activeAccount?.equity,
+    activeAccount?.nav,
+    activeFxConversion,
+  ]);
 
-  // Keep chart Entry / SL / TP lines strictly synchronized with live ticket values (or open position before edits)
-  const effectiveChartLevels = useMemo(() => {
+  // Keep chart Entry / SL / TP lines strictly synchronized with live ticket values (or open position + split tranches before edits)
+  const effectiveChartLevels = useMemo<OverlayLevels | null>(() => {
     const slNum = stopLoss.trim() ? Number(stopLoss) : NaN;
     const tpNum = takeProfit.trim() ? Number(takeProfit) : NaN;
     const limNum = limitPrice.trim() ? Number(limitPrice) : NaN;
@@ -615,6 +671,16 @@ export function PaperView({
       validTp != null ||
       (orderType !== 'market' && ticketEntry != null);
 
+    // If user hasn't manually edited ticket inputs yet and we came from an open position with split tranches, show all position tranches!
+    if (!ticketLevelsTouched && overlayLevels) {
+      const hasAnyOverlay =
+        overlayLevels.entry != null ||
+        overlayLevels.stopLoss != null ||
+        overlayLevels.takeProfit != null ||
+        (Array.isArray(overlayLevels.tranches) && overlayLevels.tranches.length > 0);
+      if (hasAnyOverlay) return overlayLevels;
+    }
+
     if (hasTicketValues) {
       return {
         entry: ticketEntry,
@@ -627,14 +693,17 @@ export function PaperView({
       return null;
     }
 
-    if (overlayLevels) return overlayLevels;
-
     if (currentSymbolPosition) {
-      const prot = getPositionProtection(currentSymbolPosition.symbol);
+      const posLevels = buildPositionChartLevels({
+        symbol: currentSymbolPosition.symbol,
+        entryPrice: currentSymbolPosition.avgCost,
+        protectiveOrders: activeAccount?.protectiveOrders,
+      });
       return {
-        entry: currentSymbolPosition.avgCost,
-        stopLoss: prot.sl?.triggerPrice,
-        takeProfit: prot.tp?.triggerPrice,
+        entry: posLevels.entry,
+        stopLoss: posLevels.stopLoss,
+        takeProfit: posLevels.takeProfit,
+        tranches: posLevels.tranches,
       };
     }
 
@@ -698,6 +767,8 @@ export function PaperView({
     setStopLoss('');
     setTakeProfit('');
     setTrailingStopPct('');
+    setNote('');
+    setShowNote(false);
     setSizingPreview(null);
     setUnitsQtyManual(false);
     clearPersistedTicketDraft(activeAccount?.id || selectedAccountId, {
@@ -831,14 +902,13 @@ export function PaperView({
             ? lp
             : quote?.price ?? null;
 
-    // In strict risk mode only, require SL/TP (or typed UNPROTECTED);
-    // in default MT5 Free mode, SL/TP are optional like MT5 (still direction-validated if provided).
-    if (riskMode === 'strict' && !isReducing && !unprotectedConfirmed) {
+    // Paper Ticket requires SL/TP on opening orders by default (unless explicit UNPROTECTED override is confirmed).
+    if (!isReducing && !unprotectedConfirmed) {
       if (!((sl && sl > 0) || (trail && trail > 0)) || !(tp && tp > 0)) {
         notify(
           allowUnprotected
             ? 'Type UNPROTECTED in the override confirmation box to submit an order without SL and TP.'
-            : 'Stop Loss (or Trail %) and Take Profit are required in Strict Risk Mode, or switch to MT5 Free Mode in Settings.',
+            : 'Stop Loss (or Trail %) and Take Profit are required on opening orders, or confirm the paper-only UNPROTECTED override.',
           false,
         );
         return;
@@ -1501,19 +1571,57 @@ export function PaperView({
                 onTimeframeChange={setTimeframe}
                 livePrice={quote?.price ?? null}
                 changePct={quote?.changePct ?? null}
+                quoteAsOf={quote?.asOf ?? null}
+                marketOpen={quote?.marketOpen}
+                barsSource={barsSource}
               />
 
               {effectiveChartLevels && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 pt-1">
-                  <div className="font-mono-num">
-                    Levels: Entry {effectiveChartLevels.entry != null ? fmtPrice(effectiveChartLevels.entry, symbol) : '—'} · SL{' '}
-                    <span className="text-rose-400">
-                      {effectiveChartLevels.stopLoss != null ? fmtPrice(effectiveChartLevels.stopLoss, symbol) : '—'}
-                    </span>{' '}
-                    · TP{' '}
-                    <span className="text-emerald-400">
-                      {effectiveChartLevels.takeProfit != null ? fmtPrice(effectiveChartLevels.takeProfit, symbol) : '—'}
+                  <div className="font-mono-num flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>
+                      Levels: Entry{' '}
+                      {effectiveChartLevels.entry != null
+                        ? fmtPrice(effectiveChartLevels.entry, symbol)
+                        : '—'}
                     </span>
+                    {effectiveChartLevels.tranches && effectiveChartLevels.tranches.length > 0 ? (
+                      effectiveChartLevels.tranches.map((t, ti) => (
+                        <span key={`${t.label}-${ti}`}>
+                          · {t.label}{' '}
+                          <span
+                            className={
+                              t.kind === 'tp'
+                                ? 'text-emerald-400'
+                                : t.kind === 'breakeven'
+                                  ? 'text-amber-300'
+                                  : 'text-rose-400'
+                            }
+                          >
+                            {fmtPrice(t.price, symbol)}
+                          </span>
+                        </span>
+                      ))
+                    ) : (
+                      <>
+                        <span>
+                          · SL{' '}
+                          <span className="text-rose-400">
+                            {effectiveChartLevels.stopLoss != null
+                              ? fmtPrice(effectiveChartLevels.stopLoss, symbol)
+                              : '—'}
+                          </span>
+                        </span>
+                        <span>
+                          · TP{' '}
+                          <span className="text-emerald-400">
+                            {effectiveChartLevels.takeProfit != null
+                              ? fmtPrice(effectiveChartLevels.takeProfit, symbol)
+                              : '—'}
+                          </span>
+                        </span>
+                      </>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -1914,9 +2022,25 @@ export function PaperView({
                       </button>
                     </div>
                     {mt5QuoteInfo && (
-                      <div className="flex items-center justify-between text-[11px] font-mono-num text-slate-400 px-0.5">
-                        <span>Margin {fmtMoney(mt5QuoteInfo.reqMarginUsd)} (1:{mt5QuoteInfo.lev})</span>
-                        <span>Spread {mt5QuoteInfo.spreadBps.toFixed(1)}bp · Fee {fmtMoney(mt5QuoteInfo.estFeeUsd)}</span>
+                      <div className="space-y-0.5 text-[11px] font-mono-num text-slate-400 px-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>
+                            Margin{' '}
+                            {mt5QuoteInfo.conversionExact
+                              ? fmtMoney(mt5QuoteInfo.reqMarginUsd)
+                              : '—'}{' '}
+                            ({mt5QuoteInfo.leverageSourceLabel})
+                          </span>
+                          <span>
+                            Spread {mt5QuoteInfo.spreadBps.toFixed(1)}bp · Fee{' '}
+                            {mt5QuoteInfo.conversionExact ? fmtMoney(mt5QuoteInfo.estFeeUsd) : '—'}
+                          </span>
+                        </div>
+                        {fx && (
+                          <div className="text-[10px] text-slate-500">
+                            FX Rate: {mt5QuoteInfo.conversionRateLabel}
+                          </div>
+                        )}
                       </div>
                     )}
                     {!ticketValidation.ready && ticketValidation.reason && (
@@ -1983,6 +2107,17 @@ export function PaperView({
                                   {fmtMoney(sizingPreview.riskAmountUsd)} / {fmtMoney(sizingPreview.marginRequiredUsd)}
                                 </span>
                               </div>
+                              <div className="flex justify-between">
+                                <span>Notional / Leverage:</span>
+                                <span className="text-slate-300">
+                                  {fmtMoney(sizingPreview.notionalUsd)} ({sizingPreview.leverageSourceLabel ?? `1:${sizingPreview.marginLeverage ?? effectiveBroker?.fxLeverage ?? 500}`})
+                                </span>
+                              </div>
+                              {sizingPreview.conversionRateLabel && (
+                                <div className="text-[10px] text-slate-500">
+                                  Conv: {sizingPreview.conversionRateLabel}
+                                </div>
+                              )}
                               {sizingPreview.rrRatio != null && (
                                 <div className="flex justify-between">
                                   <span>Reward : Risk:</span>
@@ -2651,11 +2786,16 @@ export function PaperView({
                               onClick={() => {
                                 prefillSymbolRef.current = p.symbol;
                                 setSymbol(p.symbol);
-                                setOverlayLevels({
-                                  entry: p.avgCost,
-                                  stopLoss: prot.sl?.triggerPrice,
-                                  takeProfit: prot.tp?.triggerPrice,
-                                });
+                                setNote('');
+                                setShowNote(false);
+                                setTicketLevelsTouched(false);
+                                setOverlayLevels(
+                                  buildPositionChartLevels({
+                                    symbol: p.symbol,
+                                    entryPrice: p.avgCost,
+                                    protectiveOrders: activeAccount?.protectiveOrders,
+                                  }),
+                                );
                                 onChangeTab('charts');
                               }}
                               className="px-3 py-1.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-slate-100 font-medium cursor-pointer inline-flex items-center gap-1"
@@ -2799,11 +2939,16 @@ export function PaperView({
                                       onClick={() => {
                                         prefillSymbolRef.current = p.symbol;
                                         setSymbol(p.symbol);
-                                        setOverlayLevels({
-                                          entry: p.avgCost,
-                                          stopLoss: prot.sl?.triggerPrice,
-                                          takeProfit: prot.tp?.triggerPrice,
-                                        });
+                                        setNote('');
+                                        setShowNote(false);
+                                        setTicketLevelsTouched(false);
+                                        setOverlayLevels(
+                                          buildPositionChartLevels({
+                                            symbol: p.symbol,
+                                            entryPrice: p.avgCost,
+                                            protectiveOrders: activeAccount?.protectiveOrders,
+                                          }),
+                                        );
                                         onChangeTab('charts');
                                       }}
                                       className="px-2.5 py-1.5 rounded-lg bg-[#171E27] text-slate-200 hover:bg-white/10 cursor-pointer"
@@ -2984,13 +3129,31 @@ export function PaperView({
                       {pendingOrders.map((o) => {
                         const isEditing = editingPendingId === o.id;
                         const entryRef = o.limitPrice ?? o.stopPrice ?? null;
-                        const plannedRiskUsd =
-                          entryRef != null && o.attachedStopLoss != null
-                            ? Math.abs(entryRef - o.attachedStopLoss) * o.qty
+                        const matchingQuoteConv =
+                          o.symbol.toUpperCase() === symbol.toUpperCase()
+                            ? activeFxConversion
                             : null;
+                        const pendingMetrics =
+                          entryRef != null && o.attachedStopLoss != null
+                            ? computeOrderMetricsShared({
+                                symbol: o.symbol,
+                                side: o.side,
+                                qty: o.qty,
+                                entryPrice: entryRef,
+                                stopLoss: o.attachedStopLoss,
+                                equity: activeAccount?.equity ?? activeAccount?.nav ?? 0,
+                                leverage: isFxSymbol(o.symbol)
+                                  ? effectiveBroker?.fxLeverage ?? 500
+                                  : 1,
+                                fxConversion: matchingQuoteConv,
+                              })
+                            : null;
+                        const plannedRiskUsd = pendingMetrics?.priceRiskUsd ?? null;
                         const plannedRiskPct =
-                          plannedRiskUsd != null && activeAccount && activeAccount.nav > 0
-                            ? (plannedRiskUsd / activeAccount.nav) * 100
+                          plannedRiskUsd != null &&
+                          activeAccount &&
+                          (activeAccount.equity ?? activeAccount.nav) > 0
+                            ? (plannedRiskUsd / (activeAccount.equity ?? activeAccount.nav)) * 100
                             : null;
                         return (
                           <tr key={o.id}>
@@ -3280,16 +3443,38 @@ export function PaperView({
           quote?.price ??
           0;
         const equity = activeAccount?.equity ?? activeAccount?.nav ?? 0;
+        const confirmFxConv =
+          pendingConfirm.symbol.toUpperCase() === symbol.toUpperCase()
+            ? activeFxConversion
+            : null;
         const breakdown = computeOrderCostBreakdown({
           symbol: pendingConfirm.symbol,
           side: pendingConfirm.side,
           qty: pendingConfirm.qty,
           entryPrice: entryEst,
           stopLoss: pendingConfirm.stopLoss,
+          takeProfit: pendingConfirm.takeProfit,
           equity,
           broker: effectiveBroker,
           market: quote?.market,
+          fxConversion: confirmFxConv,
         });
+        const existingPosForSym = (activeAccount?.positions ?? []).find(
+          (p) => p.symbol.toUpperCase() === pendingConfirm.symbol.toUpperCase(),
+        );
+        const existingQty = existingPosForSym?.qty ?? 0;
+        const signedOrderQty =
+          pendingConfirm.side === 'buy' ? pendingConfirm.qty : -pendingConfirm.qty;
+        const isReducingOrder =
+          existingQty !== 0 &&
+          Math.abs(existingQty + signedOrderQty) <= Math.abs(existingQty) + 1e-8;
+        const existingNotionalUsd = Math.abs(existingPosForSym?.marketValue ?? 0);
+        const projectedExposurePct =
+          equity > 0 ? ((existingNotionalUsd + breakdown.notionalUsd) / equity) * 100 : 0;
+        const maxSymCapPct = riskLimits?.maxSymbolExposurePct ?? 25;
+        const exceedsExposureCap = !isReducingOrder && projectedExposurePct > maxSymCapPct + 0.05;
+        const strictExposureBlocked = riskMode === 'strict' && exceedsExposureCap;
+        const missingFxRateBlocked = isFxSymbol(pendingConfirm.symbol) && !breakdown.conversionExact;
         return (
         <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-[#11161D] border border-white/12 p-5 space-y-4">
@@ -3310,7 +3495,7 @@ export function PaperView({
               </div>
               {effectiveBroker && (
                 <span className="text-[11px] font-mono-num text-slate-300">
-                  {effectiveBroker.name}
+                  {effectiveBroker.name} · 1:{breakdown.leverage}
                 </span>
               )}
             </div>
@@ -3367,42 +3552,61 @@ export function PaperView({
 
             {/* Risk, Margin & Cost Breakdown */}
             <div className="rounded-xl bg-[#0A0D12] border border-white/8 p-3 space-y-1.5 text-xs font-mono-num">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-sans font-semibold mb-1">
-                Risk &amp; Cost Breakdown
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-sans">Est. Notional</span>
-                <span className="text-slate-100">
-                  {fmtMoney(breakdown.notionalUsd)}
-                  {breakdown.notionalPctOfEquity != null
-                    ? ` (${breakdown.notionalPctOfEquity.toFixed(1)}% eq.)`
-                    : ''}
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400 font-sans font-semibold">
+                  Risk &amp; Cost Breakdown (USD)
                 </span>
+                <span className="text-[10px] text-slate-500">{breakdown.conversionRateLabel}</span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-sans">Est. Risk ($ / % Equity)</span>
-                <span className={breakdown.riskUsd != null ? 'text-rose-300 font-semibold' : 'text-amber-300'}>
-                  {breakdown.riskUsd != null
-                    ? `${fmtMoney(breakdown.riskUsd)}${
-                        breakdown.riskPctOfEquity != null
-                          ? ` (${breakdown.riskPctOfEquity.toFixed(2)}% eq.)`
-                          : ''
-                      }`
-                    : 'Uncapped (no SL)'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-sans">Required Margin (1:{breakdown.leverage})</span>
-                <span className="text-slate-200">{fmtMoney(breakdown.marginUsd)}</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-sans">Broker Fee</span>
-                <span className="text-slate-200">{fmtMoney(breakdown.estFeeUsd)}</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 font-sans">Est. Spread Cost</span>
-                <span className="text-slate-200">{fmtMoney(breakdown.spreadCostUsd)}</span>
-              </div>
+              {missingFxRateBlocked ? (
+                <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-2.5 py-2 text-[11px] font-sans text-rose-200">
+                  {breakdown.conversionReason || 'Live FX conversion rate unavailable — refresh quote before submitting.'}
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-sans">Est. Notional</span>
+                    <span className="text-slate-100">
+                      {fmtMoney(breakdown.notionalUsd)}
+                      {breakdown.notionalPctOfEquity != null
+                        ? ` (${breakdown.notionalPctOfEquity.toFixed(1)}% eq.)`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-sans">Est. Risk ($ / % Equity)</span>
+                    <span className={breakdown.riskUsd != null ? 'text-rose-300 font-semibold' : 'text-amber-300'}>
+                      {breakdown.riskUsd != null
+                        ? `${fmtMoney(breakdown.riskUsd)}${
+                            breakdown.riskPctOfEquity != null
+                              ? ` (${breakdown.riskPctOfEquity.toFixed(2)}% eq.)`
+                              : ''
+                          }`
+                        : 'Uncapped (no SL)'}
+                    </span>
+                  </div>
+                  {breakdown.priceRiskUsd != null && (
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span className="font-sans">SL Move Risk (excl. spread/fee)</span>
+                      <span>{fmtMoney(breakdown.priceRiskUsd)}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-sans">
+                      Required Margin ({breakdown.leverageSourceLabel})
+                    </span>
+                    <span className="text-slate-200">{fmtMoney(breakdown.marginUsd)}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-sans">Broker Fee</span>
+                    <span className="text-slate-200">{fmtMoney(breakdown.estFeeUsd)}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-sans">Est. Spread Cost</span>
+                    <span className="text-slate-200">{fmtMoney(breakdown.spreadCostUsd)}</span>
+                  </div>
+                </>
+              )}
               {pendingConfirm.type !== 'market' && (
                 <div className="flex items-center justify-between border-t border-white/8 pt-1.5">
                   <span className="text-slate-400 font-sans">Time in Force</span>
@@ -3410,6 +3614,20 @@ export function PaperView({
                 </div>
               )}
             </div>
+
+            {exceedsExposureCap && (
+              <div
+                className={`rounded-xl px-3 py-2 text-xs font-sans border ${
+                  strictExposureBlocked
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                }`}
+              >
+                {strictExposureBlocked
+                  ? `Hard-blocked (Strict Mode): projected ${formatDisplaySymbol(pendingConfirm.symbol)} exposure is ${projectedExposurePct.toFixed(1)}% of equity vs ${maxSymCapPct}% cap.`
+                  : `Advisory only (MT5 Free Mode): projected ${formatDisplaySymbol(pendingConfirm.symbol)} exposure is ${projectedExposurePct.toFixed(1)}% of equity vs ${maxSymCapPct}% advisory cap. Order is still allowed.`}
+              </div>
+            )}
 
             <div className="flex justify-end gap-2">
               <button
@@ -3421,9 +3639,9 @@ export function PaperView({
               </button>
               <button
                 type="button"
-                disabled={submittingOrder}
+                disabled={submittingOrder || strictExposureBlocked || missingFxRateBlocked}
                 onClick={() => void executeConfirmedOrder()}
-                className={`h-9 px-4 rounded-lg text-xs font-semibold cursor-pointer ${
+                className={`h-9 px-4 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   pendingConfirm.side === 'buy'
                     ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                     : 'bg-rose-600 hover:bg-rose-500 text-white'

@@ -230,10 +230,13 @@ export default function App() {
 
   const handleOpenTrade = useCallback(
     (prefill: TradePrefill) => {
+      if (prefill.accountId) {
+        handleSelectPaperAccount(prefill.accountId);
+      }
       setTradePrefill(prefill);
       navigate('paper', 'charts');
     },
-    [navigate],
+    [handleSelectPaperAccount, navigate],
   );
 
   const handleOpenDeep = useCallback(
@@ -405,6 +408,7 @@ export default function App() {
               user={auth.user}
               onNavigate={(v) => navigate(v)}
               onOpenTradeSymbol={(sym) => handleOpenTrade({ symbol: sym })}
+              onOpenTrade={handleOpenTrade}
             />
           )}
           {view === 'agent' && (

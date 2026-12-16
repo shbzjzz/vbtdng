@@ -21,6 +21,7 @@ import type {
   HistoricalPatternReport,
   MacroOverview,
   PaperAccount,
+  Pattern5yVerdict,
   QuoteData,
   ResearchMonitoringSummary,
   ScanTask,
@@ -97,11 +98,90 @@ function isWatchlistOnly(s: SignalCandidate): boolean {
   );
 }
 
+const SCANNER_CACHE_KEY = 'vibe_last_scanner_snapshot_v1';
+
+interface CachedScannerSnapshot {
+  byGrade: Record<Grade, SignalCandidate[]>;
+  scannedAt: string | null;
+  universe: string;
+  timeframe: string;
+  pendingPatternSymbols: string[];
+}
+
+function readScannerCache(): CachedScannerSnapshot | null {
+  try {
+    const raw = window.sessionStorage.getItem(SCANNER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedScannerSnapshot>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.byGrade) return null;
+    const g = parsed.byGrade;
+    const total =
+      (g.A?.length || 0) + (g.B?.length || 0) + (g.C?.length || 0) + (g.D?.length || 0);
+    if (total === 0 && !parsed.scannedAt) return null;
+    return {
+      byGrade: {
+        A: Array.isArray(g.A) ? g.A : [],
+        B: Array.isArray(g.B) ? g.B : [],
+        C: Array.isArray(g.C) ? g.C : [],
+        D: Array.isArray(g.D) ? g.D : [],
+      },
+      scannedAt: parsed.scannedAt ?? null,
+      universe: parsed.universe || 'all',
+      timeframe: parsed.timeframe || 'multi',
+      pendingPatternSymbols: Array.isArray(parsed.pendingPatternSymbols)
+        ? parsed.pendingPatternSymbols
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeScannerCache(snapshot: CachedScannerSnapshot): void {
+  try {
+    window.sessionStorage.setItem(SCANNER_CACHE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function extractPatternVerdictFromReport(
+  report: HistoricalPatternReport,
+): Pattern5yVerdict {
+  const f = report.forecast;
+  const fg = report.freshnessGate;
+  const stale = fg ? fg.stale : Boolean(report.stale || report.marketOpen === false);
+  const marketOpen = fg ? fg.marketOpen : report.marketOpen !== false;
+  return {
+    symbol: report.symbol,
+    bias: f.bias,
+    bullishPct: f.bullishProbPct,
+    bearishPct: f.bearishProbPct,
+    sidewaysPct: f.sidewaysProbPct,
+    expectedReturnPct: f.expectedReturnPct,
+    k: report.matches.length,
+    yearsCovered: report.history.yearsCovered,
+    barsAnalyzed: report.history.barsAnalyzed,
+    isShortHistory: Boolean(report.history.isShortHistory),
+    quoteAsOf: fg?.quoteAsOf ?? report.quoteAsOf ?? null,
+    quoteAgeSec: fg?.quoteAgeSec ?? report.quoteAgeSec ?? null,
+    quoteSource: report.quoteSource || 'live',
+    stale,
+    marketOpen,
+    staleReason: fg?.reason ?? report.staleReason ?? null,
+    freshnessGate: fg ?? undefined,
+    computedAt: report.quoteAsOf || new Date().toISOString(),
+    cacheAgeSec: 0,
+    cached: false,
+  };
+}
+
 export function SignalsView({
   initialDeepSymbol,
   onClearInitialDeep,
   onOpenTrade,
 }: SignalsViewProps) {
+  const initialScannerCache = useMemo(() => readScannerCache(), []);
   const [subTab, setSubTab] = useState<SignalSubTab>('scanner');
   const [macro, setMacro] = useState<MacroOverview | null>(null);
   const [macroLoaded, setMacroLoaded] = useState(false);
@@ -109,28 +189,32 @@ export function SignalsView({
   const [calCurrency, setCalCurrency] = useState('');
   const [calImpact, setCalImpact] = useState('');
 
-  // Scanner state (explicitly triggered by user — never auto-scanned on mount)
-  const [universe, setUniverse] = useState('all');
-  const [timeframe, setTimeframe] = useState('multi');
+  // Scanner state (explicitly triggered by user — hydrated from session cache across navigation)
+  const [universe, setUniverse] = useState(initialScannerCache?.universe || 'all');
+  const [timeframe, setTimeframe] = useState(initialScannerCache?.timeframe || 'multi');
   const [customSymbols, setCustomSymbols] = useState('');
   const [includeSentiment, setIncludeSentiment] = useState(true);
   const [minQuality, setMinQuality] = useState(0);
   const [showScanOptions, setShowScanOptions] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [hasScanned, setHasScanned] = useState(false);
-  const [scannedAt, setScannedAt] = useState<string | null>(null);
+  const [hasScanned, setHasScanned] = useState(Boolean(initialScannerCache));
+  const [scannedAt, setScannedAt] = useState<string | null>(initialScannerCache?.scannedAt ?? null);
   const [scanError, setScanError] = useState('');
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
   const [gradeFilter, setGradeFilter] = useState<'ALL' | Grade>('ALL');
   const [dirFilter, setDirFilter] = useState<'ALL' | 'buy' | 'sell'>('ALL');
   const [marketFilter, setMarketFilter] = useState<string>('ALL');
-  const [byGrade, setByGrade] = useState<Record<Grade, SignalCandidate[]>>({
-    A: [],
-    B: [],
-    C: [],
-    D: [],
-  });
-  const [pendingPatternSymbols, setPendingPatternSymbols] = useState<string[]>([]);
+  const [byGrade, setByGrade] = useState<Record<Grade, SignalCandidate[]>>(
+    initialScannerCache?.byGrade || {
+      A: [],
+      B: [],
+      C: [],
+      D: [],
+    },
+  );
+  const [pendingPatternSymbols, setPendingPatternSymbols] = useState<string[]>(
+    initialScannerCache?.pendingPatternSymbols || [],
+  );
 
   const flashToast = (text: string, ok = true) => {
     setToast({ text, ok });
@@ -310,13 +394,27 @@ export function SignalsView({
     try {
       const res = await api.latestScan();
       if (res.snapshot?.byGrade) {
-        setByGrade(res.snapshot.byGrade);
-        setScannedAt(res.snapshot.scannedAt || null);
-        setHasScanned(true);
-        setPendingPatternSymbols(res.snapshot.pendingPatternSymbols || []);
+        const snap = res.snapshot;
+        const serverTs = snap.scannedAt ? new Date(snap.scannedAt).getTime() : 0;
+        const localCache = readScannerCache();
+        const localTs = localCache?.scannedAt ? new Date(localCache.scannedAt).getTime() : 0;
+        // Prefer the newer snapshot so navigating back never overwrites a fresher scan
+        if (!localCache || serverTs >= localTs) {
+          setByGrade(snap.byGrade);
+          setScannedAt(snap.scannedAt || null);
+          setHasScanned(true);
+          setPendingPatternSymbols(snap.pendingPatternSymbols || []);
+          writeScannerCache({
+            byGrade: snap.byGrade,
+            scannedAt: snap.scannedAt || null,
+            universe,
+            timeframe,
+            pendingPatternSymbols: snap.pendingPatternSymbols || [],
+          });
+        }
       }
     } catch {
-      // ignore
+      // keep local session cache on transient error
     }
   };
 
@@ -349,16 +447,24 @@ export function SignalsView({
           throw firstErr;
         }
       }
-      setByGrade(
-        res.byGrade || {
-          A: [],
-          B: [],
-          C: [],
-          D: [],
-        },
-      );
-      setScannedAt(res.scannedAt || new Date().toISOString());
-      setPendingPatternSymbols(res.pendingPatternSymbols || []);
+      const nextByGrade = res.byGrade || {
+        A: [],
+        B: [],
+        C: [],
+        D: [],
+      };
+      const nextScannedAt = res.scannedAt || new Date().toISOString();
+      const nextPending = res.pendingPatternSymbols || [];
+      setByGrade(nextByGrade);
+      setScannedAt(nextScannedAt);
+      setPendingPatternSymbols(nextPending);
+      writeScannerCache({
+        byGrade: nextByGrade,
+        scannedAt: nextScannedAt,
+        universe,
+        timeframe,
+        pendingPatternSymbols: nextPending,
+      });
       if (res.error) setScanError(res.error);
       void loadLedger();
     } catch (err) {
@@ -380,7 +486,24 @@ export function SignalsView({
     try {
       const res = await api.analyzeHistoricalPattern(target, { forceRefresh });
       if (reqId !== patternReqIdRef.current) return;
-      setPatternReport(res.analysis || null);
+      const report = res.analysis || null;
+      setPatternReport(report);
+      // Sync refreshed 5Y report into Deep MTF cards so header badge and 5Y panel never diverge
+      if (report) {
+        const verdict = extractPatternVerdictFromReport(report);
+        setDeepAnalyses((prev) =>
+          prev.map((sig) => ({
+            ...sig,
+            pattern5y: evaluatePatternAgreementClient({
+              direction: sig.direction,
+              timeframe: sig.timeframe,
+              verdict,
+              signalStale: isSignalStale(sig),
+              signalMarketOpen: sig.dataQuality?.marketOpen !== false,
+            }),
+          })),
+        );
+      }
     } catch (err) {
       if (reqId !== patternReqIdRef.current) return;
       setPatternReport(null);
@@ -497,12 +620,20 @@ export function SignalsView({
                   }),
                 };
               });
-            return {
+            const next = {
               A: updateList(prev.A || []),
               B: updateList(prev.B || []),
               C: updateList(prev.C || []),
               D: updateList(prev.D || []),
             };
+            writeScannerCache({
+              byGrade: next,
+              scannedAt,
+              universe,
+              timeframe,
+              pendingPatternSymbols: res.pending || [],
+            });
+            return next;
           });
         }
         const stillPending = res.pending || [];
@@ -1411,6 +1542,9 @@ export function SignalsView({
                                 }
                               >
                                 {formatRegime(item.eventRiskGate.level)}
+                                {item.eventRiskGate.blocksNewEntry
+                                  ? ' (blocking)'
+                                  : ' (warning — non-blocking)'}
                               </strong>
                             </span>
                           )}
@@ -1427,6 +1561,9 @@ export function SignalsView({
                                 }
                               >
                                 {formatRegime(item.entryQuality)}
+                                {item.entryQuality === 'extended'
+                                  ? ' (-5Q penalty — non-blocking)'
+                                  : ''}
                               </strong>
                             </span>
                           )}
@@ -2140,7 +2277,9 @@ export function SignalsView({
                     {rows.map((row) => {
                       const b = buckets[row.key];
                       if (!b) return null;
-                      const netVal = b.totalNetR ?? b.netR;
+                      const avgNetR =
+                        b.netR ?? (b.totalNetR != null && b.n > 0 ? b.totalNetR / b.n : null);
+                      const totalNetR = b.totalNetR ?? (avgNetR != null ? avgNetR * b.n : null);
                       return (
                         <div
                           key={row.key}
@@ -2164,35 +2303,35 @@ export function SignalsView({
                               </div>
                             </div>
                             <div>
-                              <div className="text-[10px] text-slate-500 font-sans">Avg R</div>
+                              <div className="text-[10px] text-slate-500 font-sans">Avg Net R</div>
                               <div
                                 className={
-                                  b.avgR == null
+                                  avgNetR == null
                                     ? 'text-slate-400'
-                                    : b.avgR > 0
+                                    : avgNetR > 0
                                       ? 'text-emerald-400'
-                                      : b.avgR < 0
+                                      : avgNetR < 0
                                         ? 'text-rose-400'
                                         : 'text-slate-300'
                                 }
                               >
-                                {b.avgR != null ? `${b.avgR >= 0 ? '+' : ''}${b.avgR.toFixed(2)}R` : '—'}
+                                {avgNetR != null ? `${avgNetR >= 0 ? '+' : ''}${avgNetR.toFixed(2)}R` : '—'}
                               </div>
                             </div>
                             <div>
-                              <div className="text-[10px] text-slate-500 font-sans">Net R</div>
+                              <div className="text-[10px] text-slate-500 font-sans">Total Net R</div>
                               <div
                                 className={
-                                  netVal == null
+                                  totalNetR == null
                                     ? 'text-slate-400'
-                                    : netVal > 0
+                                    : totalNetR > 0
                                       ? 'text-emerald-400'
-                                      : netVal < 0
+                                      : totalNetR < 0
                                         ? 'text-rose-400'
                                         : 'text-slate-300'
                                 }
                               >
-                                {netVal != null ? `${netVal >= 0 ? '+' : ''}${netVal.toFixed(2)}R` : '—'}
+                                {totalNetR != null ? `${totalNetR >= 0 ? '+' : ''}${totalNetR.toFixed(2)}R` : '—'}
                               </div>
                             </div>
                             <div>
@@ -2216,8 +2355,8 @@ export function SignalsView({
                           <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Resolved (n)</th>
                           <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">W / L / Exp</th>
                           <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Win Rate</th>
-                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Avg R</th>
-                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Net R</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap" title="Average net R per resolved signal (Total Net R / n)">Avg Net R</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap" title="Cumulative net R across resolved signals in this bucket">Total Net R</th>
                           <th className="py-2 pl-2.5 font-medium text-right whitespace-nowrap">Profit Factor</th>
                         </tr>
                       </thead>
@@ -2225,6 +2364,9 @@ export function SignalsView({
                         {rows.map((row) => {
                           const b = buckets[row.key];
                           if (!b) return null;
+                          const avgNetR =
+                            b.netR ?? (b.totalNetR != null && b.n > 0 ? b.totalNetR / b.n : null);
+                          const totalNetR = b.totalNetR ?? (avgNetR != null ? avgNetR * b.n : null);
                           return (
                             <tr key={row.key}>
                               <td className={`py-2 pr-3 font-sans font-medium sticky left-0 bg-[#11161D] z-10 whitespace-nowrap ${row.tone}`}>
@@ -2241,30 +2383,30 @@ export function SignalsView({
                               </td>
                               <td
                                 className={`py-2 px-2.5 text-right whitespace-nowrap ${
-                                  b.avgR == null
+                                  avgNetR == null
                                     ? 'text-slate-400'
-                                    : b.avgR > 0
+                                    : avgNetR > 0
                                       ? 'text-emerald-400'
-                                      : b.avgR < 0
+                                      : avgNetR < 0
                                         ? 'text-rose-400'
                                         : 'text-slate-300'
                                 }`}
                               >
-                                {b.avgR != null ? `${b.avgR >= 0 ? '+' : ''}${b.avgR.toFixed(2)}R` : '—'}
+                                {avgNetR != null ? `${avgNetR >= 0 ? '+' : ''}${avgNetR.toFixed(2)}R` : '—'}
                               </td>
                               <td
                                 className={`py-2 px-2.5 text-right whitespace-nowrap ${
-                                  (b.totalNetR ?? b.netR) == null
+                                  totalNetR == null
                                     ? 'text-slate-400'
-                                    : (b.totalNetR ?? b.netR)! > 0
+                                    : totalNetR > 0
                                       ? 'text-emerald-400'
-                                      : (b.totalNetR ?? b.netR)! < 0
+                                      : totalNetR < 0
                                         ? 'text-rose-400'
                                         : 'text-slate-300'
                                 }`}
                               >
-                                {(b.totalNetR ?? b.netR) != null
-                                  ? `${(b.totalNetR ?? b.netR)! >= 0 ? '+' : ''}${(b.totalNetR ?? b.netR)!.toFixed(2)}R`
+                                {totalNetR != null
+                                  ? `${totalNetR >= 0 ? '+' : ''}${totalNetR.toFixed(2)}R`
                                   : '—'}
                               </td>
                               <td className="py-2 pl-2.5 text-right text-slate-200">

@@ -9,9 +9,11 @@ import {
   fxPair,
   getRiskQuoteProvider,
   quoteCurrencyToUsd,
+  resolveFxPairConversion,
   resolveInstrumentConversionToUsd,
   setRiskQuoteProvider,
 } from "../risk/manager.ts";
+import { computePnlUsdShared } from "../../shared/fx-math.ts";
 import type { MarketKind, ProtectiveOrder } from "../types.ts";
 import { dispatchNotification } from "../alerts/service.ts";
 import {
@@ -594,12 +596,23 @@ export async function snapshotFromAccount(
       });
     }
 
-    const notional = Math.abs(pos.qty) * price * usableConv;
     const isFx = fxPair(symbol) !== null;
+    const fxMeta = isFx
+      ? await resolveFxPairConversion(symbol, price, { allowStale: true }).catch(() => null)
+      : null;
+    const notional =
+      isFx && fxMeta && fxMeta.baseToUsd > 0
+        ? Math.abs(pos.qty) * fxMeta.baseToUsd
+        : Math.abs(pos.qty) * price * usableConv;
     const isShort = !isFx && pos.qty < 0;
     const isMargined = isFx || isShort;
     const unrealizedPnl = isMargined
-      ? pos.qty * (price - pos.avgPrice) * usableConv
+      ? computePnlUsdShared({
+          signedQty: pos.qty,
+          entryPrice: pos.avgPrice,
+          exitOrMarkPrice: price,
+          quoteToUsd: usableConv,
+        })
       : pos.qty * price * usableConv - pos.basis;
     openValue += isMargined ? unrealizedPnl : pos.basis + unrealizedPnl;
     unrealizedTotal += unrealizedPnl;
@@ -1221,8 +1234,11 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
   const equityForMargin = Math.max(snapshot.equity, 0);
 
   if (pair) {
-    const after = Math.abs(held + signedQty) * refPrice * conv;
-    const exposure = snapshot.forexNotional - Math.abs(held) * refPrice * conv + after;
+    const fxMeta = await resolveFxPairConversion(symbol, refPrice, { allowStale: true }).catch(() => null);
+    const unitNotional =
+      fxMeta && fxMeta.baseToUsd > 0 ? fxMeta.baseToUsd : refPrice * conv;
+    const after = Math.abs(held + signedQty) * unitNotional;
+    const exposure = snapshot.forexNotional - Math.abs(held) * unitNotional + after;
     const maximum = equityForMargin * effectiveFxLev;
     if (exposure > maximum + 1e-6) {
       return {

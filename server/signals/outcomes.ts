@@ -212,8 +212,12 @@ function wilsonLower2(wins: number, n: number, z = 1.96): number | null {
 
 type ResolvedSignalRow = Omit<
   Awaited<ReturnType<AppRepo["resolvedSignals"]>>[number],
-  "pattern5y"
+  "pattern5y" | "regime" | "qualityScore" | "prob" | "signalTs"
 > & {
+  regime?: string | null;
+  qualityScore?: number | null;
+  prob?: number | null;
+  signalTs?: number | null;
   pattern5y?: { state?: string; timeframeEligible?: boolean; gateVersion?: string | null } | null;
 };
 
@@ -232,6 +236,10 @@ function bucketStats(rows: ResolvedSignalRow[]) {
   const grossLoss = unique.reduce((a, r) => a + Math.max(0, -netROf(r)), 0);
   const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const sum = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) : null);
+  const rawTotalNetR = sum(unique.map(netROf));
+  const totalNetR = rawTotalNetR == null ? null : Math.round(rawTotalNetR * 1000) / 1000;
+  const avgNetR =
+    totalNetR != null && unique.length > 0 ? totalNetR / unique.length : null;
   return {
     n: unique.length,
     wins: wins.length,
@@ -240,11 +248,8 @@ function bucketStats(rows: ResolvedSignalRow[]) {
     winRate: decided.length ? (wins.length / decided.length) * 100 : null,
     wilsonLower: wilsonLower2(wins.length, decided.length),
     avgR: avg(unique.map(grossROf)),
-    netR: avg(unique.map(netROf)),
-    totalNetR: (() => {
-      const s = sum(unique.map(netROf));
-      return s == null ? null : Math.round(s * 1000) / 1000;
-    })(),
+    netR: avgNetR,
+    totalNetR,
     profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
     avgWinR: avg(wins.map(netROf)),
     avgLossR: avg(losses.map(netROf)),

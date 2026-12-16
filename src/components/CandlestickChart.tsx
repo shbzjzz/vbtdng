@@ -23,10 +23,17 @@ import {
 import { fmtChartTime, fmtPrice, getTimeZoneShortLabel } from '../lib/api';
 import type { CandleBar } from '../lib/types';
 
+export interface OverlayLevelTranche {
+  kind: 'sl' | 'tp' | 'trailing_stop' | 'breakeven';
+  label: string;
+  price: number;
+}
+
 export interface OverlayLevels {
   entry?: number | null;
   stopLoss?: number | null;
   takeProfit?: number | null;
+  tranches?: OverlayLevelTranche[];
 }
 
 type DrawTool = 'cursor' | 'hline' | 'trendline' | 'fib';
@@ -46,6 +53,59 @@ interface CandlestickChartProps {
   onTimeframeChange?: (tf: string) => void;
   livePrice?: number | null;
   changePct?: number | null;
+  quoteAsOf?: string | null;
+  marketOpen?: boolean;
+  barsSource?: string | null;
+}
+
+function timeframeToMs(tf: string | undefined): number {
+  const s = String(tf || '1h').trim().toLowerCase();
+  if (s === '1m') return 60_000;
+  if (s === '5m') return 5 * 60_000;
+  if (s === '15m') return 15 * 60_000;
+  if (s === '30m') return 30 * 60_000;
+  if (s === '1h') return 60 * 60_000;
+  if (s === '4h') return 4 * 60 * 60_000;
+  if (s === '1d') return 24 * 60 * 60_000;
+  return 60 * 60_000;
+}
+
+export function evaluateCandleFreshness(args: {
+  bars: CandleBar[];
+  timeframe?: string;
+  quoteAsOf?: string | null;
+  marketOpen?: boolean;
+  nowMs?: number;
+}): {
+  latestCandleMs: number | null;
+  candleLagSec: number | null;
+  stale: boolean;
+  reason: string | null;
+} {
+  const last = args.bars.length > 0 ? args.bars[args.bars.length - 1] : null;
+  if (!last) return { latestCandleMs: null, candleLagSec: null, stale: false, reason: null };
+  const rawTs = last.ts ?? Date.parse(String(last.date ?? ''));
+  if (!Number.isFinite(rawTs)) return { latestCandleMs: null, candleLagSec: null, stale: false, reason: null };
+  const latestCandleMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+  const parsedQuoteMs = args.quoteAsOf ? Date.parse(args.quoteAsOf) : NaN;
+  const refMs = Number.isFinite(parsedQuoteMs) ? parsedQuoteMs : (args.nowMs ?? Date.now());
+  const lagMs = Math.max(0, refMs - latestCandleMs);
+  const candleLagSec = Math.round(lagMs / 1000);
+  const tfMs = timeframeToMs(args.timeframe);
+  // Intraday candles lagging live open-market quote by > max(2.5x bar interval, 2.5h) or daily > 36h are stale.
+  const thresholdMs =
+    tfMs >= 24 * 60 * 60_000 ? 36 * 60 * 60_000 : Math.max(tfMs * 2.5, 2.5 * 60 * 60_000);
+  const isMarketOpen = args.marketOpen !== false;
+  const stale = isMarketOpen && lagMs > thresholdMs;
+  const lagHours = Math.round((candleLagSec / 3600) * 10) / 10;
+  return {
+    latestCandleMs,
+    candleLagSec,
+    stale,
+    reason: stale
+      ? `Latest ${args.timeframe || '1h'} candle is ~${lagHours >= 1 ? `${lagHours}h` : `${Math.round(candleLagSec / 60)}m`} behind live quote`
+      : null,
+  };
 }
 
 function calcEma(values: number[], period: number): Array<number | null> {
@@ -139,6 +199,9 @@ export function CandlestickChart({
   onTimeframeChange,
   livePrice,
   changePct,
+  quoteAsOf,
+  marketOpen,
+  barsSource,
 }: CandlestickChartProps) {
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -343,6 +406,14 @@ export function CandlestickChart({
     if (levels?.takeProfit != null && Number.isFinite(levels.takeProfit)) {
       minP = Math.min(minP, levels.takeProfit);
       maxP = Math.max(maxP, levels.takeProfit);
+    }
+    if (Array.isArray(levels?.tranches)) {
+      for (const t of levels.tranches) {
+        if (t && Number.isFinite(t.price) && t.price > 0) {
+          minP = Math.min(minP, t.price);
+          maxP = Math.max(maxP, t.price);
+        }
+      }
     }
     const span = Math.max(maxP - minP, minP * 0.0005 || 1e-6);
     return { minP: minP - span * 0.08, maxP: maxP + span * 0.08 };
@@ -590,8 +661,21 @@ export function CandlestickChart({
       ctx.restore();
     };
     drawLevel(levels?.entry, 'ENTRY', '#38BDF8', [6, 3]);
-    drawLevel(levels?.stopLoss, 'SL', '#F43F5E', [5, 3]);
-    drawLevel(levels?.takeProfit, 'TP', '#10B981', [5, 3]);
+    const hasTranches = Array.isArray(levels?.tranches) && levels.tranches.length > 0;
+    if (hasTranches) {
+      for (const tranche of levels!.tranches!) {
+        const color =
+          tranche.kind === 'tp'
+            ? '#10B981'
+            : tranche.kind === 'breakeven'
+              ? '#F59E0B'
+              : '#F43F5E';
+        drawLevel(tranche.price, tranche.label, color, [5, 3]);
+      }
+    } else {
+      drawLevel(levels?.stopLoss, 'SL', '#F43F5E', [5, 3]);
+      drawLevel(levels?.takeProfit, 'TP', '#10B981', [5, 3]);
+    }
 
     // Live price reference line on right edge
     const lastBar = visibleBars[visibleBars.length - 1];
@@ -1050,16 +1134,38 @@ export function CandlestickChart({
       </div>
 
       {/* Active Position / Signal Level Summary Strip */}
-      {(levels?.entry != null || levels?.stopLoss != null || levels?.takeProfit != null) && (
+      {(levels?.entry != null ||
+        levels?.stopLoss != null ||
+        levels?.takeProfit != null ||
+        (levels?.tranches && levels.tranches.length > 0)) && (
         <div className="flex flex-wrap items-center gap-3 px-1 text-[11px] font-mono-num shrink-0">
           {levels?.entry != null && (
             <span className="text-sky-300">Entry {fmtPrice(levels.entry, symbol)}</span>
           )}
-          {levels?.stopLoss != null && (
-            <span className="text-rose-400">SL {fmtPrice(levels.stopLoss, symbol)}</span>
-          )}
-          {levels?.takeProfit != null && (
-            <span className="text-emerald-400">TP {fmtPrice(levels.takeProfit, symbol)}</span>
+          {levels?.tranches && levels.tranches.length > 0 ? (
+            levels.tranches.map((t, i) => (
+              <span
+                key={`${t.label}-${t.price}-${i}`}
+                className={
+                  t.kind === 'tp'
+                    ? 'text-emerald-400'
+                    : t.kind === 'breakeven'
+                      ? 'text-amber-300'
+                      : 'text-rose-400'
+                }
+              >
+                {t.label} {fmtPrice(t.price, symbol)}
+              </span>
+            ))
+          ) : (
+            <>
+              {levels?.stopLoss != null && (
+                <span className="text-rose-400">SL {fmtPrice(levels.stopLoss, symbol)}</span>
+              )}
+              {levels?.takeProfit != null && (
+                <span className="text-emerald-400">TP {fmtPrice(levels.takeProfit, symbol)}</span>
+              )}
+            </>
           )}
         </div>
       )}
@@ -1070,36 +1176,60 @@ export function CandlestickChart({
         </div>
       )}
 
-      {/* OHLC + Indicator Legend Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs shrink-0">
-        <div className="flex flex-wrap items-center gap-2.5 font-mono-num text-slate-300">
-          {activeBar ? (
-            <>
-              <span className="text-slate-400">
-                {fmtChartTime(activeBar.ts ?? activeBar.date, timeframe)} {getTimeZoneShortLabel()}
-              </span>
-              <span>O {fmtPrice(activeBar.open, symbol)}</span>
-              <span>H {fmtPrice(activeBar.high, symbol)}</span>
-              <span>L {fmtPrice(activeBar.low, symbol)}</span>
-              <span className={activeBar.close >= activeBar.open ? 'text-emerald-400' : 'text-rose-400'}>
-                C {fmtPrice(activeBar.close, symbol)}
-              </span>
-            </>
-          ) : (
-            <span className="text-slate-500">Waiting for market history</span>
-          )}
-        </div>
-        <div className="flex items-center gap-2.5 text-[11px] text-slate-400">
-          <span className="text-slate-500 hidden sm:inline">Drag to scroll · Pinch/Wheel to zoom</span>
-          {showEma && (
-            <>
-              <span className="text-sky-400">EMA 20</span>
-              <span className="text-amber-400">EMA 50</span>
-            </>
-          )}
-          {showSma && <span className="text-violet-400">SMA 20</span>}
-        </div>
-      </div>
+      {/* OHLC + Candle Freshness + Indicator Legend Header */}
+      {(() => {
+        const freshness = evaluateCandleFreshness({
+          bars,
+          timeframe,
+          quoteAsOf,
+          marketOpen,
+        });
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5 font-mono-num text-slate-300">
+              {activeBar ? (
+                <>
+                  <span className="text-slate-400">
+                    {fmtChartTime(activeBar.ts ?? activeBar.date, timeframe)} {getTimeZoneShortLabel()}
+                  </span>
+                  <span>O {fmtPrice(activeBar.open, symbol)}</span>
+                  <span>H {fmtPrice(activeBar.high, symbol)}</span>
+                  <span>L {fmtPrice(activeBar.low, symbol)}</span>
+                  <span className={activeBar.close >= activeBar.open ? 'text-emerald-400' : 'text-rose-400'}>
+                    C {fmtPrice(activeBar.close, symbol)}
+                  </span>
+                  {freshness.latestCandleMs != null && (
+                    <span className="text-[10px] text-slate-500">
+                      Candles as of {fmtChartTime(freshness.latestCandleMs, timeframe)}
+                      {barsSource ? ` · ${barsSource}` : ''}
+                    </span>
+                  )}
+                  {freshness.stale && (
+                    <span
+                      title={freshness.reason ?? 'Chart candles lag the live quote'}
+                      className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-sans font-medium"
+                    >
+                      Stale Candles{freshness.reason ? ` · ${freshness.reason}` : ''}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="text-slate-500">Waiting for market history</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2.5 text-[11px] text-slate-400">
+              <span className="text-slate-500 hidden sm:inline">Drag to scroll · Pinch/Wheel to zoom</span>
+              {showEma && (
+                <>
+                  <span className="text-sky-400">EMA 20</span>
+                  <span className="text-amber-400">EMA 50</span>
+                </>
+              )}
+              {showSma && <span className="text-violet-400">SMA 20</span>}
+            </div>
+          </div>
+        );
+      })()}
 
       <div
         ref={canvasHostRef}

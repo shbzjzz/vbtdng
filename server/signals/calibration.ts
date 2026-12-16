@@ -799,12 +799,12 @@ export function buildCalibrationReport(
   let disclaimer: string;
   if (status === "calibrated") {
     disclaimer =
-      `Calibrated via ${chosenMethod} (selected on ${valSlice.length}-trade validation slice; ` +
-      `trained on ${effectiveTrainCount} purged prior trades, ${purgedTrainCount + purgedBeforeTestCount} overlapping exits purged with ${Math.round(embargoMs / 60_000)}m embargo) ` +
-      `and verified on ${testSlice.length} independent OOS trades (OOS Brier ${oosBrierScore?.toFixed(4)} vs raw ${oosRawBrierScore?.toFixed(4)}, ECE ${oosEce?.toFixed(4)}).`;
+      `Calibrated via ${chosenMethod} (selected on ${valSlice.length} decided W/L validation trades; ` +
+      `trained on ${effectiveTrainCount} purged prior decided trades, ${purgedTrainCount + purgedBeforeTestCount} overlapping exits purged with ${Math.round(embargoMs / 60_000)}m embargo) ` +
+      `and verified on ${testSlice.length} independent OOS decided W/L trades (excl. expired; OOS Brier ${oosBrierScore?.toFixed(4)} vs raw ${oosRawBrierScore?.toFixed(4)}, ECE ${oosEce?.toFixed(4)}).`;
   } else if (status === "degraded") {
     disclaimer =
-      `Calibration degraded vs raw baseline on independent OOS test set (${testSlice.length} trades): ` +
+      `Calibration degraded vs raw baseline on independent OOS decided W/L test set (${testSlice.length} decided trades, excl. expired): ` +
       `${chosenMethod} Brier ${oosBrierScore?.toFixed(4)} > raw Brier ${oosRawBrierScore?.toFixed(4)} (+${brierDeltaVsRaw?.toFixed(4)}). ` +
       `Calibrated probability output is suppressed until OOS calibration beats raw baseline.`;
   } else {

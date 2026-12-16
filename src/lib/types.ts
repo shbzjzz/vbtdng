@@ -1,3 +1,6 @@
+import type { FxConversionMeta } from '../../shared/fx-math';
+export type { FxConversionMeta };
+
 export type Grade = 'A' | 'B' | 'C' | 'D';
 
 export type MarketRegime =
@@ -127,6 +130,7 @@ export interface QuoteData {
   staleReason?: string | null;
   cached?: boolean;
   fetchedAt?: string;
+  fxConversion?: FxConversionMeta | null;
 }
 
 export interface VerifyResult {
@@ -762,6 +766,7 @@ export interface RiskDashboardSummary {
     breached?: boolean;
   }>;
   limits: RiskLimits;
+  riskMode?: 'mt5_free' | 'strict';
   breaches: string[];
 }
 
@@ -775,6 +780,14 @@ export interface PositionSizingResult {
   pipsToStop: number | null;
   pipValueUsdPerLot: number | null;
   convToUsd: number;
+  quoteToUsd?: number;
+  baseToUsd?: number;
+  conversionRateLabel?: string;
+  fxConversion?: FxConversionMeta;
+  marginLeverage?: number;
+  leverageSourceLabel?: string;
+  exposureCapMode?: 'strict' | 'advisory';
+  advisoryExposureExceeded?: boolean;
   exact: boolean;
   qty: number;
   lots: number | null;

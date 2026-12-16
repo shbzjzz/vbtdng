@@ -440,7 +440,14 @@ export const api = {
 
   // --- Market & Macro ---
   quoteBundle: (symbol: string, fresh = true, signal?: AbortSignal) =>
-    request<{ quote: QuoteData; verification: VerifyResult | null }>(
+    request<{
+      quote: QuoteData;
+      fxConversion?: import('./types').FxConversionMeta | null;
+      verification: VerifyResult | null;
+      asOf?: string;
+      marketOpen?: boolean;
+      sessionLabel?: string;
+    }>(
       `/api/market/quote?symbol=${encodeURIComponent(symbol)}&fresh=${fresh ? '1' : '0'}`,
       { signal },
     ),
@@ -656,7 +663,11 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   riskDashboard: () =>
-    request<{ dashboard: RiskDashboardSummary; accounts: PaperAccount[] }>('/api/risk/dashboard'),
+    request<{
+      dashboard: RiskDashboardSummary;
+      accounts: PaperAccount[];
+      riskMode?: 'mt5_free' | 'strict';
+    }>('/api/risk/dashboard'),
   riskSize: (payload: {
     symbol: string;
     side?: 'buy' | 'sell';
@@ -676,6 +687,7 @@ export const api = {
     request<{
       accounts: PaperAccount[];
       risk: RiskDashboardSummary;
+      riskMode?: 'mt5_free' | 'strict';
       killSwitch: GlobalKillSwitchState;
       personalPause: { paused: boolean; pausedAt: string | null };
       recentJournal: JournalEntry[];

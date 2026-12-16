@@ -29,16 +29,22 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
   const wilson = overall.wilsonInterval;
   const oos = overall.oosMetrics;
 
+  const regimeKeys = Object.keys(report.segments.byRegime || {});
+  const hasRealRegimes = regimeKeys.some((k) => k.toLowerCase() !== 'unknown');
+  const effectiveTab: BreakdownTab = tab === 'regime' && !hasRealRegimes ? 'setup' : tab;
+
   const activeSegments: Record<string, SegmentResearchMetrics> =
-    tab === 'setup'
+    effectiveTab === 'setup'
       ? report.segments.bySetup
-      : tab === 'regime'
+      : effectiveTab === 'regime'
         ? report.segments.byRegime
         : report.segments.bySymbol;
 
-  const segmentEntries = Object.entries(activeSegments)
-    .sort((a, b) => b[1].resolvedTrades - a[1].resolvedTrades)
-    .slice(0, 12);
+  // Include ALL segment rows (never silently drop via .slice(0, 12)) so sum(row.n) ALWAYS === report.resolvedEvaluated!
+  const segmentEntries = Object.entries(activeSegments).sort(
+    (a, b) => b[1].resolvedTrades - a[1].resolvedTrades,
+  );
+  const segmentTotalN = segmentEntries.reduce((sum, [, seg]) => sum + seg.resolvedTrades, 0);
 
   const monitorBadge =
     monitoring?.status === 'degraded'
@@ -79,6 +85,12 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
                 ? 'Calibration Degraded (Suppressed)'
                 : 'Uncalibrated (Low Sample)'}
           </span>
+          <span className="font-mono-num text-[10px] text-slate-400">
+            n={report.resolvedEvaluated} cleaned
+            {report.overlappingRemoved > 0 || report.duplicatesRemoved > 0
+              ? ` (${report.duplicatesRemoved + report.overlappingRemoved} dup/overlap removed)`
+              : ''}
+          </span>
         </div>
         {monitoring && (
           <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${monitorBadge}`}>
@@ -98,7 +110,7 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
               </div>
               <div className="font-mono-num text-[10px] text-slate-400">
                 {wilson
-                  ? `[${wilson.lower.toFixed(1)}% – ${wilson.upper.toFixed(1)}%]`
+                  ? `[${wilson.lower.toFixed(1)}% – ${wilson.upper.toFixed(1)}%] · n=${overall.resolvedTrades}`
                   : `n=${overall.resolvedTrades}`}
               </div>
             </div>
@@ -111,7 +123,7 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
                 <span className="text-rose-400">{fmtSignedR(overall.avgLossR)}</span>
               </div>
               <div className="font-mono-num text-[10px] text-slate-400">
-                Net Exp: {fmtSignedR(overall.netExpectancyR)}
+                Avg Net: {fmtSignedR(overall.netExpectancyR)}
               </div>
             </div>
 
@@ -126,7 +138,7 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
             </div>
 
             <div className="rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2">
-              <div className="text-[10px] text-slate-500">Out-of-Sample (30% Split)</div>
+              <div className="text-[10px] text-slate-500">OOS (30% All Resolved)</div>
               <div
                 className={`font-mono-num text-sm font-semibold ${
                   oos?.netExpectancyR == null
@@ -140,7 +152,7 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
               </div>
               <div className="font-mono-num text-[10px] text-slate-400">
                 {oos
-                  ? `n=${oos.resolvedTrades} · WR ${oos.winRate != null ? `${oos.winRate.toFixed(1)}%` : '—'}`
+                  ? `n=${oos.resolvedTrades} (incl. exp) · WR ${oos.winRate != null ? `${oos.winRate.toFixed(1)}%` : '—'}`
                   : 'Needs ≥10 resolved'}
               </div>
             </div>
@@ -205,18 +217,18 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
           {/* Segmented Performance Table */}
           {segmentEntries.length > 0 && (
             <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-medium text-slate-400">
-                  Segmented Performance Breakdown
+                  Segmented Performance Breakdown (Σn = {segmentTotalN} / {report.resolvedEvaluated} cleaned)
                 </span>
                 <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0A0D12] border border-white/8 text-[11px]">
-                  {(['setup', 'regime', 'symbol'] as const).map((k) => (
+                  {(['setup', ...(hasRealRegimes ? ['regime'] : []), 'symbol'] as BreakdownTab[]).map((k) => (
                     <button
                       key={k}
                       type="button"
                       onClick={() => setTab(k)}
                       className={`px-2 py-0.5 rounded font-medium capitalize cursor-pointer ${
-                        tab === k
+                        effectiveTab === k
                           ? 'bg-[#171E27] text-emerald-400'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
@@ -227,57 +239,101 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto max-h-72 overflow-y-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/8 text-slate-400">
+                  <thead className="border-b border-white/8 text-slate-400 sticky top-0 bg-[#11161D]">
                     <tr>
-                      <th className="py-1.5 pr-3 font-medium capitalize">{tab}</th>
+                      <th className="py-1.5 pr-3 font-medium capitalize">{effectiveTab}</th>
                       <th className="py-1.5 px-2 font-medium text-right">n</th>
                       <th className="py-1.5 px-2 font-medium text-right">Win Rate</th>
                       <th className="py-1.5 px-2 font-medium text-right">Wilson 95%</th>
-                      <th className="py-1.5 px-2 font-medium text-right">Net Exp</th>
+                      <th className="py-1.5 px-2 font-medium text-right">Avg Net R</th>
+                      <th className="py-1.5 px-2 font-medium text-right">Total Net R</th>
                       <th className="py-1.5 px-2 font-medium text-right">PF</th>
                       <th className="py-1.5 pl-2 font-medium text-right">Max DD</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/6 font-mono-num">
-                    {segmentEntries.map(([name, seg]) => (
-                      <tr key={name}>
-                        <td className="py-1.5 pr-3 font-sans text-slate-200 whitespace-nowrap">
-                          {name.replace(/_/g, ' ')}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-300">
-                          {seg.resolvedTrades}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-200">
-                          {seg.winRate != null ? `${seg.winRate.toFixed(1)}%` : '—'}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-400 whitespace-nowrap">
-                          {seg.wilsonInterval
-                            ? `${seg.wilsonInterval.lower.toFixed(0)}–${seg.wilsonInterval.upper.toFixed(0)}%`
-                            : '—'}
-                        </td>
-                        <td
-                          className={`py-1.5 px-2 text-right ${
-                            seg.netExpectancyR == null
-                              ? 'text-slate-400'
-                              : seg.netExpectancyR > 0
-                                ? 'text-emerald-400'
-                                : seg.netExpectancyR < 0
-                                  ? 'text-rose-400'
-                                  : 'text-slate-300'
-                          }`}
-                        >
-                          {fmtSignedR(seg.netExpectancyR)}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-200">
-                          {seg.profitFactor != null ? seg.profitFactor.toFixed(2) : '—'}
-                        </td>
-                        <td className="py-1.5 pl-2 text-right text-rose-300">
-                          -{seg.maxDrawdownR.toFixed(2)}R
-                        </td>
-                      </tr>
-                    ))}
+                    {segmentEntries.map(([name, seg]) => {
+                      const totalNetR =
+                        seg.netExpectancyR != null ? seg.netExpectancyR * seg.resolvedTrades : null;
+                      return (
+                        <tr key={name}>
+                          <td className="py-1.5 pr-3 font-sans text-slate-200 whitespace-nowrap">
+                            {name.replace(/_/g, ' ')}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-300">
+                            {seg.resolvedTrades}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-200">
+                            {seg.winRate != null ? `${seg.winRate.toFixed(1)}%` : '—'}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-400 whitespace-nowrap">
+                            {seg.wilsonInterval
+                              ? `${seg.wilsonInterval.lower.toFixed(0)}–${seg.wilsonInterval.upper.toFixed(0)}%`
+                              : '—'}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2 text-right ${
+                              seg.netExpectancyR == null
+                                ? 'text-slate-400'
+                                : seg.netExpectancyR > 0
+                                  ? 'text-emerald-400'
+                                  : seg.netExpectancyR < 0
+                                    ? 'text-rose-400'
+                                    : 'text-slate-300'
+                            }`}
+                          >
+                            {fmtSignedR(seg.netExpectancyR)}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2 text-right ${
+                              totalNetR == null
+                                ? 'text-slate-400'
+                                : totalNetR > 0
+                                  ? 'text-emerald-400'
+                                  : totalNetR < 0
+                                    ? 'text-rose-400'
+                                    : 'text-slate-300'
+                            }`}
+                          >
+                            {fmtSignedR(totalNetR)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-200">
+                            {seg.profitFactor != null ? seg.profitFactor.toFixed(2) : '—'}
+                          </td>
+                          <td className="py-1.5 pl-2 text-right text-rose-300">
+                            -{seg.maxDrawdownR.toFixed(2)}R
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    <tr className="border-t border-white/15 bg-white/[0.02] font-semibold">
+                      <td className="py-1.5 pr-3 font-sans text-slate-200">Total (cleaned)</td>
+                      <td className="py-1.5 px-2 text-right text-slate-100">{segmentTotalN}</td>
+                      <td className="py-1.5 px-2 text-right text-slate-200">
+                        {overall.winRate != null ? `${overall.winRate.toFixed(1)}%` : '—'}
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-slate-400">
+                        {wilson ? `${wilson.lower.toFixed(0)}–${wilson.upper.toFixed(0)}%` : '—'}
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-slate-200">
+                        {fmtSignedR(overall.netExpectancyR)}
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-slate-200">
+                        {fmtSignedR(
+                          overall.netExpectancyR != null
+                            ? overall.netExpectancyR * overall.resolvedTrades
+                            : null,
+                        )}
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-slate-200">
+                        {overall.profitFactor != null ? overall.profitFactor.toFixed(2) : '—'}
+                      </td>
+                      <td className="py-1.5 pl-2 text-right text-rose-300">
+                        -{overall.maxDrawdownR.toFixed(2)}R
+                      </td>
+                    </tr>
                   </tbody>
                 </table>
               </div>
