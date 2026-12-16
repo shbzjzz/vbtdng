@@ -114,29 +114,26 @@ function applyNativeQuantityOnly(
   side: "buy" | "sell",
   qty: number,
   price: number,
-  fee: number,
-  feeIsUsd: boolean,
   filledAt: number,
 ): void {
+  // Never fabricate or contaminate USD realized/cashflow/basis while conversion is incomplete.
+  pos.realized = 0;
+  pos.cashflow = 0;
+  pos.basis = 0;
+  pos.entryFeesUsd = 0;
+
   const signed = side === "buy" ? qty : -qty;
-  const feeUsd = feeIsUsd ? fee : 0;
   if (pos.qty !== 0 && Math.sign(pos.qty) !== Math.sign(signed)) {
     const absPos = Math.abs(pos.qty);
     const closed = Math.min(absPos, qty);
     if (qty > closed) {
+      // Position reversal: remaining native quantity opens at the reversal fill price
       pos.avgPrice = price;
       pos.openedAt = filledAt;
-    }
-    if (feeIsUsd) {
-      pos.cashflow -= feeUsd;
     }
   } else {
     if (pos.qty === 0) pos.openedAt = filledAt;
     pos.avgPrice = (Math.abs(pos.qty) * pos.avgPrice + qty * price) / (Math.abs(pos.qty) + qty);
-    if (feeIsUsd) {
-      pos.entryFeesUsd += feeUsd;
-      pos.cashflow -= feeUsd;
-    }
   }
   pos.qty += signed;
   if (Math.abs(pos.qty) < 1e-9) {
@@ -269,6 +266,30 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
     if (o.status !== "filled" || o.filledPrice == null) continue;
     const pos = positions.get(o.symbol) ?? emptyPosition();
     positions.set(o.symbol, pos);
+
+    // If an earlier fill for this symbol lacked USD conversion, keep the symbol in pure
+    // native-quantity mode for the rest of this replay so later partial closes / reversals
+    // NEVER compute contaminated realized P&L, cashflow, or basis from a broken starting basis.
+    if (pos.valuationIncomplete) {
+      missingConversions.push({
+        symbol: o.symbol,
+        conversionPair: pos.missingConversionPair ?? `${o.symbol}/USD`,
+        reason:
+          pos.missingConversionReason ??
+          "Prior fill for this symbol lacked USD conversion; USD basis/P&L deferred until full conversion recovers.",
+        stage: "order_replay",
+        orderId: o.id,
+      });
+      applyNativeQuantityOnly(
+        pos,
+        o.side,
+        o.filledQty ?? o.qty,
+        o.filledPrice,
+        o.filledAt ?? o.createdAt,
+      );
+      continue;
+    }
+
     const convRes = await resolveInstrumentConversionToUsd(o.symbol, o.filledPrice, {
       allowStale: true,
     });
@@ -292,8 +313,6 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
         o.side,
         o.filledQty ?? o.qty,
         o.filledPrice,
-        o.fee,
-        o.feeCurrency === "USD",
         o.filledAt ?? o.createdAt,
       );
       continue;
@@ -369,6 +388,16 @@ export async function computeClosedOrderPnlMap(
     if (o.status !== "filled" || o.filledPrice == null) continue;
     const pos = positions.get(o.symbol) ?? emptyPosition();
     positions.set(o.symbol, pos);
+    if (pos.valuationIncomplete) {
+      applyNativeQuantityOnly(
+        pos,
+        o.side,
+        o.filledQty ?? o.qty,
+        o.filledPrice,
+        o.filledAt ?? o.createdAt,
+      );
+      continue;
+    }
     const convRes = await resolveInstrumentConversionToUsd(o.symbol, o.filledPrice, {
       allowStale: true,
     });
@@ -380,8 +409,6 @@ export async function computeClosedOrderPnlMap(
         o.side,
         o.filledQty ?? o.qty,
         o.filledPrice,
-        o.fee,
-        o.feeCurrency === "USD",
         o.filledAt ?? o.createdAt,
       );
       continue;
@@ -505,10 +532,14 @@ export async function snapshotFromAccount(
   }> = [];
 
   for (const [symbol, pos] of positions) {
-    realizedTotal += pos.realized;
-    cash += pos.cashflow;
+    if (!pos.valuationIncomplete) {
+      realizedTotal += pos.realized;
+      cash += pos.cashflow;
+    }
     if (!pos.qty) continue;
-    openEntryFeesTotal += pos.entryFeesUsd;
+    if (!pos.valuationIncomplete) {
+      openEntryFeesTotal += pos.entryFeesUsd;
+    }
     const price = live.get(symbol) ?? pos.avgPrice;
     const convRes = await resolveInstrumentConversionToUsd(symbol, price, { allowStale: true });
     const usableConv = convRes.exact || (convRes.stale && convRes.conv > 0) ? convRes.conv : null;
@@ -539,7 +570,7 @@ export async function snapshotFromAccount(
         unrealizedPnl: 0,
         unrealizedPnlUsd: null,
         unrealizedPct: null,
-        openEntryFeesUsd: pos.entryFeesUsd,
+        openEntryFeesUsd: pos.valuationIncomplete ? 0 : pos.entryFeesUsd,
         openedAt: pos.openedAt,
         valuationStatus: "incomplete",
         conversionRate: null,
@@ -641,9 +672,16 @@ export async function snapshotFromAccount(
     profile.cfdLeverage > 1
       ? forexNotional / fxLev + (shortNotional + longNonFxNotional) / profile.cfdLeverage
       : forexNotional / fxLev + shortNotional * 0.5;
-  const marginLevelPct = marginUsed > 0 ? (equity / marginUsed) * 100 : null;
+  const freeMarginVal = Math.max(0, equity - marginUsed);
+  const totalExposure =
+    forexNotional + shortNotional + (profile.cfdLeverage > 1 ? longNonFxNotional : 0);
+  const rawMarginLevelPct = marginUsed > 0 ? (equity / marginUsed) * 100 : null;
+  const rawLeverage = equity > 0 ? totalExposure / equity : null;
+  const totalPnlVal = nav - account.startingCash;
+  const totalPnlPctVal = account.startingCash > 0 ? (totalPnlVal / account.startingCash) * 100 : 0;
   const activeProtective = protectiveOrders.filter((p) => p.status === "active");
   const expectedNav = account.startingCash + realizedTotal + unrealizedTotal - openEntryFeesTotal;
+  const exactComplete = valuation.complete;
 
   return {
     id: account.id,
@@ -657,33 +695,46 @@ export async function snapshotFromAccount(
     positions: outPositions.sort((a, b) => b.marketValue - a.marketValue),
     protectiveOrders: activeProtective,
     nav,
-    totalPnl: nav - account.startingCash,
-    totalPnlPct: account.startingCash > 0 ? ((nav - account.startingCash) / account.startingCash) * 100 : 0,
+    totalPnl: totalPnlVal,
+    totalPnlPct: totalPnlPctVal,
+    // Exact USD totals are explicitly null whenever valuation is incomplete so callers
+    // never mistake a partial account valuation for exact USD NAV / equity / P&L / margin.
+    partialValuation: !exactComplete,
+    navUsd: exactComplete ? nav : null,
+    equityUsd: exactComplete ? equity : null,
+    totalPnlUsd: exactComplete ? totalPnlVal : null,
+    totalPnlPctExact: exactComplete ? totalPnlPctVal : null,
     openOrders: orders.filter((o) => o.status === "pending").length,
     realizedPnl: realizedTotal,
-    realizedPnlUsd: valuation.complete ? realizedTotal : null,
-    unrealizedPnlUsd: valuation.complete ? unrealizedTotal : null,
+    realizedPnlUsd: exactComplete ? realizedTotal : null,
+    unrealizedPnlUsd: exactComplete ? unrealizedTotal : null,
     exactUsdPnl: valuation.exact,
     openEntryFeesUsd: openEntryFeesTotal,
     forexNotional,
+    exposureUsd: exactComplete ? totalExposure : null,
     marginUsed,
-    freeMargin: Math.max(0, equity - marginUsed),
-    marginLevelPct,
-    leverage: equity > 0 ? (forexNotional + shortNotional + (profile.cfdLeverage > 1 ? longNonFxNotional : 0)) / equity : null,
+    marginUsedUsd: exactComplete ? marginUsed : null,
+    freeMargin: freeMarginVal,
+    freeMarginUsd: exactComplete ? freeMarginVal : null,
+    marginLevelPct: exactComplete ? rawMarginLevelPct : null,
+    leverage: exactComplete ? rawLeverage : null,
+    valuationNote: valuationWarnings.length > 0 ? valuationWarnings.join(" | ") : null,
     brokerId: profile.id,
     brokerProfile: profile,
     valuation,
     reconciliation: {
-      startingCash: account.startingCash,
-      realizedPnl: realizedTotal,
-      unrealizedPnl: unrealizedTotal,
-      openEntryFeesUsd: openEntryFeesTotal,
-      cash,
-      nav,
-      equity,
-      creditBonus,
-      navDiscrepancyUsd: Math.round((nav - expectedNav) * 10_000) / 10_000,
+      status: valuationStatus,
+      complete: exactComplete,
       exact: valuation.exact,
+      startingCash: account.startingCash,
+      realizedPnl: exactComplete ? realizedTotal : null,
+      unrealizedPnl: exactComplete ? unrealizedTotal : null,
+      openEntryFeesUsd: exactComplete ? openEntryFeesTotal : null,
+      cash: exactComplete ? cash : null,
+      nav: exactComplete ? nav : null,
+      equity: exactComplete ? equity : null,
+      creditBonus,
+      navDiscrepancyUsd: exactComplete ? Math.round((nav - expectedNav) * 10_000) / 10_000 : null,
     },
   };
 }
@@ -1882,16 +1933,15 @@ export async function navHistory(store: AppRepo, accountId: string, days = 120) 
       const o = filled[next++];
       const pos = positions.get(o.symbol) ?? emptyPosition();
       positions.set(o.symbol, pos);
-      const conv = convAt(o.symbol, o.filledPrice as number);
-      if (conv == null) {
+      const conv = pos.valuationIncomplete ? null : convAt(o.symbol, o.filledPrice as number);
+      if (conv == null || pos.valuationIncomplete) {
         pos.valuationIncomplete = true;
+        dayIncomplete = true;
         applyNativeQuantityOnly(
           pos,
           o.side,
           o.filledQty ?? o.qty,
           o.filledPrice as number,
-          o.fee,
-          o.feeCurrency === "USD",
           o.filledAt ?? o.createdAt,
         );
         continue;
@@ -1910,7 +1960,11 @@ export async function navHistory(store: AppRepo, accountId: string, days = 120) 
     }
     let nav = account.startingCash;
     for (const [symbol, pos] of positions) {
-      nav += pos.cashflow;
+      if (!pos.valuationIncomplete) {
+        nav += pos.cashflow;
+      } else {
+        dayIncomplete = true;
+      }
       if (!pos.qty) continue;
       const price = priceAt(symbol, date) ?? pos.avgPrice;
       const conv = convAt(symbol, price);

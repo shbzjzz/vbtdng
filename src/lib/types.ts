@@ -517,12 +517,19 @@ export interface CalibrationReportSummary {
     byEntryQuality: Record<string, SegmentResearchMetrics>;
   };
   calibration: {
-    status: 'calibrated' | 'insufficient_evidence';
+    status: 'calibrated' | 'degraded' | 'insufficient_evidence';
     method: 'isotonic' | 'logistic' | 'none';
+    selectionMethodSource?: 'validation_slice' | 'none';
     trainCount: number;
+    purgedTrainCount?: number;
+    valCount?: number;
+    purgedBeforeTestCount?: number;
     testCount: number;
+    embargoMs?: number;
     oosBrierScore: number | null;
     oosRawBrierScore: number | null;
+    brierDeltaVsRaw?: number | null;
+    degradedVsRaw?: boolean;
     oosEce: number | null;
     disclaimer: string;
   };
@@ -532,12 +539,15 @@ export interface ResearchMonitoringSummary {
   evaluatedAt: string;
   status: 'healthy' | 'degraded' | 'warning';
   resolvedSampleSize: number;
+  rollingSampleSize?: number;
+  baselineSampleSize?: number;
   rollingExpectancyR: number | null;
   baselineExpectancyR: number | null;
   oosExpectancyR: number | null;
   maxDrawdownR: number;
   calibrationEce: number | null;
   calibrationBrier: number | null;
+  calibrationDegradedVsRaw?: boolean;
   dataQualityScorePct: number | null;
   warnings: Array<{
     code: string;
@@ -655,14 +665,26 @@ export interface PaperAccount {
   nav: number;
   totalPnl: number;
   totalPnlPct: number;
+  partialValuation?: boolean;
+  navUsd?: number | null;
+  equityUsd?: number | null;
+  totalPnlUsd?: number | null;
+  totalPnlPctExact?: number | null;
   openOrders: number;
   realizedPnl: number;
+  realizedPnlUsd?: number | null;
+  unrealizedPnlUsd?: number | null;
+  exactUsdPnl?: boolean;
   openEntryFeesUsd?: number;
   forexNotional: number;
+  exposureUsd?: number | null;
   marginUsed?: number;
+  marginUsedUsd?: number | null;
   freeMargin?: number;
+  freeMarginUsd?: number | null;
   marginLevelPct?: number | null;
   leverage: number | null;
+  valuationNote?: string | null;
   brokerId?: string;
   brokerProfile?: PaperBrokerProfile;
 }

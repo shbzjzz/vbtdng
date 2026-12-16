@@ -1600,9 +1600,11 @@ export async function executeTool(
         repo,
       });
       return {
-        summary: `${report.symbol} (${report.timeframe}): verdict ${report.verdict.toUpperCase()} (${report.verdictDirection}) · regime ${
-          report.marketRegime?.regime ?? "unknown"
-        } · MTF ${report.mtfAlignment?.alignmentState ?? "unknown"} (${report.mtfAlignment?.alignmentScore ?? 0}/100) · event gate ${
+        summary: `${report.symbol} (${report.requestedTimeframe}): decision ${report.decision.verdict} (${report.verdictDirection}) · failed gates ${
+          report.decision.failedGates.length
+        } · regime ${report.marketRegime?.regime ?? "unknown"} · MTF ${
+          report.mtfAlignment?.alignmentState ?? "unknown"
+        } (${report.mtfAlignment?.alignmentScore ?? 0}/100) · event gate ${
           report.eventRisk.gate?.level ?? "unknown"
         }`,
         data: report,

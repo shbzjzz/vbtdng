@@ -68,12 +68,16 @@ export function ResearchMetricsPanel({ report, monitoring }: ResearchMetricsPane
             className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
               cal.status === 'calibrated'
                 ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                : cal.status === 'degraded'
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                  : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
             }`}
           >
             {cal.status === 'calibrated'
               ? `Calibrated (${cal.method})`
-              : 'Uncalibrated (Low Sample)'}
+              : cal.status === 'degraded'
+                ? 'Calibration Degraded (Suppressed)'
+                : 'Uncalibrated (Low Sample)'}
           </span>
         </div>
         {monitoring && (

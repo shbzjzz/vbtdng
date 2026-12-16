@@ -138,6 +138,7 @@ import {
   generateJournalCoachReview,
 } from "./journal/coach.ts";
 import {
+  diagnoseConfiguredGeminiModels,
   geminiChatCompletion,
   geminiWebSearch,
   type ChatImagePart,
@@ -2854,7 +2855,13 @@ export function createServerApp(env: ServerEnv) {
     res.json({ ok: true });
   });
 
-  // --- Agent Sessions, Attachments, Memory & Chat ---
+  // --- Agent Sessions, Attachments, Memory, Diagnostics & Chat ---
+  app.get("/api/agent/model-diagnostics", async (_req, res) => {
+    authOf(res);
+    const diagnostics = await diagnoseConfiguredGeminiModels({ timeoutMs: 10_000 });
+    res.json({ diagnostics });
+  });
+
   app.get("/api/agent/sessions", async (_req, res) => {
     const { repo } = authOf(res);
     res.json({ sessions: await repo.listSessions() });
@@ -3263,9 +3270,12 @@ export function createServerApp(env: ServerEnv) {
           onEnd: (res) =>
             emit("tool_end", {
               name: res.call.name,
+              ok: res.ok,
+              ...(res.error ? { error: res.error } : {}),
               summary: res.output.summary,
               meta: {
                 ...(res.output.meta ?? {}),
+                ok: res.ok,
                 cached: res.cached,
                 retried: res.retried,
                 blockedByGuard: res.blockedByGuard,

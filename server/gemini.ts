@@ -56,6 +56,7 @@ export const APPROVED_GEMINI_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-4-neon",
   "gemini-4-carbon",
+  "gemini-4-argon",
 ] as const;
 
 const APPROVED_MODEL_SET = new Set<string>(APPROVED_GEMINI_MODELS);
@@ -295,7 +296,27 @@ export async function runWithModelFailover<T>(
   invoke: (model: string) => Promise<T>,
   opts?: { candidates?: string[]; baseDelayMs?: number },
 ): Promise<{ model: string; result: T }> {
-  const candidates = opts?.candidates ?? getCandidateModels(preferredModel);
+  let candidates: string[];
+  if (opts?.candidates) {
+    const valid: string[] = [];
+    const rejected: string[] = [];
+    for (const raw of opts.candidates) {
+      const check = validateGeminiModel(raw);
+      if (check.valid && check.normalized) {
+        if (!valid.includes(check.normalized)) valid.push(check.normalized);
+      } else {
+        rejected.push(`${raw} (${check.reason ?? "unapproved"})`);
+      }
+    }
+    if (!valid.length) {
+      throw new Error(
+        `No approved Gemini models in failover candidate list. Rejected: ${rejected.join(", ") || "none"}`,
+      );
+    }
+    candidates = valid;
+  } else {
+    candidates = getCandidateModels(preferredModel);
+  }
   const baseDelayMs = opts?.baseDelayMs ?? 500;
   let lastErr: unknown;
 
@@ -845,7 +866,11 @@ export async function geminiWebSearch(query: string, num = 8): Promise<WebSearch
     if (Date.now() > searchGroundingCooldownUntil && process.env.GEMINI_API_KEY?.trim()) {
       try {
         const ai = getClient();
-        const searchModel = process.env.GEMINI_MODEL?.trim() || lastHealthyModel || "gemini-4-hydrogen";
+        const envModelCheck = validateGeminiModel(process.env.GEMINI_MODEL?.trim());
+        const searchModel =
+          (envModelCheck.valid && envModelCheck.normalized) ||
+          lastHealthyModel ||
+          selectModelsForTask("standard")[0];
         const response = await withTimeout(
           ai.models.generateContent({
             model: searchModel,
@@ -972,4 +997,199 @@ export async function geminiAnalyzeImage(dataUrl: string, prompt: string): Promi
     throw new Error("vision model returned no content");
   }
   return content;
+}
+
+export interface GeminiModelDiagnosticItem {
+  model: string;
+  tiers: GeminiTaskTier[];
+  approved: boolean;
+  status: "available" | "quota_limited" | "unavailable" | "not_configured" | "error";
+  latencyMs: number | null;
+  statusCode: number | null;
+  detail: string;
+}
+
+export interface GeminiModelDiagnosticsReport {
+  checkedAt: string;
+  apiKeyConfigured: boolean;
+  liveProbeExecuted: boolean;
+  models: GeminiModelDiagnosticItem[];
+  rejectedConfiguredModels: Array<{ envVar: string; value: string; reason: string }>;
+}
+
+export function sanitizeDiagnosticError(raw: unknown, secretKey?: string | null): string {
+  let msg = raw instanceof Error ? raw.message : String(raw ?? "unknown error");
+  if (secretKey && secretKey.trim().length >= 6) {
+    msg = msg.split(secretKey.trim()).join("[REDACTED]");
+  }
+  msg = msg
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED_KEY]")
+    .replace(/([?&]key=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[REDACTED]");
+  return msg.slice(0, 260);
+}
+
+/**
+ * Live model availability diagnostic that tests actual API access to each configured
+ * approved Gemini model without ever exposing GEMINI_API_KEY or secret credentials.
+ */
+export async function diagnoseConfiguredGeminiModels(opts?: {
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
+  probe?: (
+    model: string,
+  ) => Promise<{ ok: boolean; statusCode?: number; detail?: string; error?: string }>;
+}): Promise<GeminiModelDiagnosticsReport> {
+  const env = opts?.env ?? process.env;
+  const apiKey = env.GEMINI_API_KEY?.trim() ?? "";
+  const apiKeyConfigured = apiKey.length > 0;
+  const timeoutMs = opts?.timeoutMs ?? 10_000;
+  const cfg = resolveAgentModelConfig(env);
+
+  const tierMap = new Map<string, Set<GeminiTaskTier>>();
+  const addTier = (tier: GeminiTaskTier, list: string[]) => {
+    for (const m of list) {
+      const set = tierMap.get(m) ?? new Set<GeminiTaskTier>();
+      set.add(tier);
+      tierMap.set(m, set);
+    }
+  };
+  addTier("fast", cfg.fast);
+  addTier("standard", cfg.standard);
+  addTier("deep_research", cfg.deep_research);
+
+  const uniqueModels = [...tierMap.keys()];
+  const checkedAt = new Date().toISOString();
+
+  if (!apiKeyConfigured && !opts?.probe) {
+    return {
+      checkedAt,
+      apiKeyConfigured: false,
+      liveProbeExecuted: false,
+      models: uniqueModels.map((model) => ({
+        model,
+        tiers: [...(tierMap.get(model) ?? [])],
+        approved: validateGeminiModel(model).valid,
+        status: "not_configured",
+        latencyMs: null,
+        statusCode: null,
+        detail: "GEMINI_API_KEY is not configured in environment.",
+      })),
+      rejectedConfiguredModels: cfg.rejectedConfiguredModels,
+    };
+  }
+
+  const ai = !opts?.probe
+    ? new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: { "User-Agent": "aistudio-build" },
+        },
+      })
+    : null;
+
+  const models: GeminiModelDiagnosticItem[] = await Promise.all(
+    uniqueModels.map(async (model): Promise<GeminiModelDiagnosticItem> => {
+      const tiers = [...(tierMap.get(model) ?? [])];
+      const check = validateGeminiModel(model);
+      if (!check.valid) {
+        return {
+          model,
+          tiers,
+          approved: false,
+          status: "unavailable",
+          latencyMs: 0,
+          statusCode: null,
+          detail: check.reason ?? "Model rejected by allowlist",
+        };
+      }
+
+      const t0 = Date.now();
+      try {
+        if (opts?.probe) {
+          const r = await withTimeout(opts.probe(model), timeoutMs, `Model probe (${model})`);
+          const latencyMs = Date.now() - t0;
+          if (r.ok) {
+            return {
+              model,
+              tiers,
+              approved: true,
+              status: "available",
+              latencyMs,
+              statusCode: r.statusCode ?? 200,
+              detail: sanitizeDiagnosticError(r.detail ?? "Model responded cleanly.", apiKey),
+            };
+          }
+          const code = r.statusCode ?? null;
+          const status: GeminiModelDiagnosticItem["status"] =
+            code === 429
+              ? "quota_limited"
+              : code === 404 || code === 403 || code === 503
+                ? "unavailable"
+                : "error";
+          return {
+            model,
+            tiers,
+            approved: true,
+            status,
+            latencyMs,
+            statusCode: code,
+            detail: sanitizeDiagnosticError(r.error ?? r.detail ?? "Probe returned non-ok status.", apiKey),
+          };
+        }
+
+        const resp = await withTimeout(
+          (ai as GoogleGenAI).models.generateContent({
+            model,
+            contents: "Reply with OK.",
+            config: {
+              maxOutputTokens: 8,
+              ...resolveThinkingConfig(model, "low"),
+            },
+          }),
+          timeoutMs,
+          `Gemini diagnostic (${model})`,
+        );
+        const latencyMs = Date.now() - t0;
+        const okText = (resp.text ?? "").trim();
+        return {
+          model,
+          tiers,
+          approved: true,
+          status: "available",
+          latencyMs,
+          statusCode: 200,
+          detail: okText ? `Live API access verified (${latencyMs}ms).` : `Live API responded (${latencyMs}ms).`,
+        };
+      } catch (err) {
+        const latencyMs = Date.now() - t0;
+        const statusCode =
+          typeof (err as { status?: number })?.status === "number"
+            ? ((err as { status?: number }).status as number)
+            : null;
+        const status: GeminiModelDiagnosticItem["status"] = isRateLimitError(err)
+          ? "quota_limited"
+          : statusCode === 404 || statusCode === 403 || isHighDemandError(err)
+            ? "unavailable"
+            : "error";
+        return {
+          model,
+          tiers,
+          approved: true,
+          status,
+          latencyMs,
+          statusCode,
+          detail: sanitizeDiagnosticError(err, apiKey),
+        };
+      }
+    }),
+  );
+
+  return {
+    checkedAt,
+    apiKeyConfigured: apiKeyConfigured || Boolean(opts?.probe),
+    liveProbeExecuted: true,
+    models,
+    rejectedConfiguredModels: cfg.rejectedConfiguredModels,
+  };
 }

@@ -186,6 +186,7 @@ test("M1: FX & HKD cross-currency conversions reconcile exact USD P&L without si
   assert.equal(openSnap.positions.length, 1);
   assert.equal(openSnap.positions[0].valuationStatus, "complete");
   assert.ok(openSnap.positions[0].unrealizedPnl > 110 && openSnap.positions[0].unrealizedPnl < 135);
+  assert.ok(openSnap.reconciliation.navDiscrepancyUsd != null);
   assert.ok(Math.abs(openSnap.reconciliation.navDiscrepancyUsd) < 0.05);
 
   // Close position and verify realized P&L + NAV reconciliation
@@ -203,6 +204,7 @@ test("M1: FX & HKD cross-currency conversions reconcile exact USD P&L without si
   assert.equal(closedSnap.positions.length, 0);
   assert.equal(closedSnap.valuation.status, "complete");
   assert.ok(closedSnap.realizedPnl > 110 && closedSnap.realizedPnl < 135);
+  assert.ok(closedSnap.reconciliation.navDiscrepancyUsd != null);
   assert.ok(Math.abs(closedSnap.reconciliation.navDiscrepancyUsd) < 0.05);
   assert.ok(Math.abs(closedSnap.nav - (100_000 + closedSnap.realizedPnl)) < 0.05);
 

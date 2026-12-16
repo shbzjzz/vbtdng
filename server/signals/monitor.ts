@@ -1,5 +1,10 @@
 import type { CalibrationReport, CalibrationSignalSample } from "./calibration.ts";
-import { buildCalibrationReport, computeSegmentMetrics } from "./calibration.ts";
+import {
+  buildCalibrationReport,
+  computeSegmentMetrics,
+  prepareCalibrationDataset,
+  resolvedTimestampOf,
+} from "./calibration.ts";
 
 export type MonitoringWarningSeverity = "info" | "warning" | "critical";
 
@@ -35,12 +40,15 @@ export interface ResearchMonitoringReport {
   evaluatedAt: string;
   status: "healthy" | "degraded" | "warning";
   resolvedSampleSize: number;
+  rollingSampleSize: number;
+  baselineSampleSize: number;
   rollingExpectancyR: number | null;
   baselineExpectancyR: number | null;
   oosExpectancyR: number | null;
   maxDrawdownR: number;
   calibrationEce: number | null;
   calibrationBrier: number | null;
+  calibrationDegradedVsRaw: boolean;
   dataQualityScorePct: number | null;
   warnings: ResearchMonitoringWarning[];
   shadowProposals: ShadowThresholdProposal[];
@@ -58,14 +66,20 @@ export interface EvaluateResearchHealthInput {
   costTelemetry?: {
     baselineCostR: number;
     recentCostR: number;
+    sampleSize?: number;
   };
   now?: Date;
 }
 
+export const MIN_MONITOR_DATA_QUALITY_CHECKS = 5;
+export const MIN_MONITOR_DRAWDOWN_SAMPLE = 5;
+export const MIN_MONITOR_COST_DRIFT_SAMPLE = 8;
+export const MIN_MONITOR_PRIOR_BASELINE_SAMPLE = 10;
+
 /**
- * Periodically evaluates live/paper signal performance, rolling expectancy,
- * OOS decay, drawdown limits, calibration error (ECE / Brier), market-data
- * reliability, and cost drift.
+ * Periodically evaluates live/paper signal performance, rolling expectancy against
+ * a strictly non-overlapping prior baseline, OOS decay, drawdown limits, calibration
+ * error (ECE / Brier / degradation vs raw baseline), market-data reliability, and cost drift.
  *
  * IMPORTANT: Never auto-mutates production trading thresholds — any suggested
  * adjustments are emitted strictly in `mode: "shadow"` (`appliedToProduction: false`)
@@ -80,20 +94,28 @@ export function evaluateResearchHealth(
   const warnings: ResearchMonitoringWarning[] = [];
   const shadowProposals: ShadowThresholdProposal[] = [];
 
-  const resolved = input.resolvedSignals
-    .filter((r) => r.status === "win" || r.status === "loss" || r.status === "expired")
-    .sort((a, b) => (a.exitTs ?? a.createdAt) - (b.exitTs ?? b.createdAt));
+  // Deduplicate and strip overlapping/unresolved signals using the exact same cleaner as calibration
+  const { clean } = prepareCalibrationDataset(input.resolvedSignals);
+  const resolved = [...clean].sort(
+    (a, b) => resolvedTimestampOf(a) - resolvedTimestampOf(b),
+  );
 
   const n = report.overall.resolvedTrades;
-  const baselineExp = report.overall.netExpectancyR;
   const oosExp = report.overall.oosMetrics?.netExpectancyR ?? null;
   const maxDdR = report.overall.maxDrawdownR;
   const historicalDdLimit = input.historicalMaxDrawdownRangeR ?? 6.0;
 
-  // Rolling recent window (last 20 resolved trades)
+  // Rolling recent window (last 20 cleaned resolved trades) compared against
+  // the strictly preceding non-overlapping baseline window (never overlapping itself).
   const recentWindow = resolved.slice(-20);
+  const priorBaselineWindow = resolved.slice(0, Math.max(0, resolved.length - recentWindow.length));
   const recentMetrics = recentWindow.length ? computeSegmentMetrics(recentWindow, 10, false) : null;
+  const priorMetrics =
+    priorBaselineWindow.length >= MIN_MONITOR_PRIOR_BASELINE_SAMPLE
+      ? computeSegmentMetrics(priorBaselineWindow, MIN_MONITOR_PRIOR_BASELINE_SAMPLE, false)
+      : null;
   const rollingExp = recentMetrics?.netExpectancyR ?? null;
+  const baselineExp = priorMetrics?.netExpectancyR ?? report.overall.netExpectancyR;
 
   // 1. Low sample disclosure
   if (n < report.minimumSampleSize) {
@@ -134,7 +156,7 @@ export function evaluateResearchHealth(
     });
   }
 
-  // 3. Setup-level deterioration check (recent vs baseline or persistently negative)
+  // 3. Setup-level deterioration check (persistently negative across adequate setup sample)
   for (const [setupName, seg] of Object.entries(report.segments.bySetup)) {
     if (seg.resolvedTrades >= 8 && seg.netExpectancyR != null && seg.netExpectancyR < -0.1) {
       warnings.push({
@@ -158,40 +180,52 @@ export function evaluateResearchHealth(
     }
   }
 
-  // 4. Rolling expectancy drop vs baseline
+  // 4. Rolling expectancy drop vs strictly prior non-overlapping baseline
   if (
     recentWindow.length >= 12 &&
+    priorMetrics != null &&
     rollingExp != null &&
-    baselineExp != null &&
-    rollingExp < baselineExp - 0.25 &&
+    priorMetrics.netExpectancyR != null &&
+    rollingExp < priorMetrics.netExpectancyR - 0.25 &&
     rollingExp < 0
   ) {
     warnings.push({
       code: "regime_shift",
       severity: "warning",
       scope: "rolling_20",
-      message: `Recent 20-trade rolling expectancy (${rollingExp.toFixed(2)}R) fell sharply below baseline (${baselineExp.toFixed(2)}R) — possible regime shift.`,
+      message: `Recent ${recentWindow.length}-trade rolling expectancy (${rollingExp.toFixed(2)}R) fell sharply below strictly prior ${priorBaselineWindow.length}-trade baseline (${priorMetrics.netExpectancyR.toFixed(2)}R) — possible regime shift.`,
       observed: rollingExp,
-      threshold: baselineExp - 0.25,
+      threshold: priorMetrics.netExpectancyR - 0.25,
     });
   }
 
-  // 5. Drawdown exceeding historical tested range
-  if (maxDdR > historicalDdLimit) {
+  // 5. Drawdown exceeding historical tested range (requires minimum sample size)
+  if (n >= MIN_MONITOR_DRAWDOWN_SAMPLE && maxDdR > historicalDdLimit) {
     warnings.push({
       code: "drawdown_exceeded",
       severity: "critical",
       scope: "overall",
-      message: `Observed cumulative drawdown (${maxDdR.toFixed(2)}R) exceeds historical tested range (${historicalDdLimit.toFixed(2)}R).`,
+      message: `Observed cumulative drawdown (${maxDdR.toFixed(2)}R across ${n} trades) exceeds historical tested range (${historicalDdLimit.toFixed(2)}R).`,
       observed: maxDdR,
       threshold: historicalDdLimit,
     });
   }
 
-  // 6. Calibration degradation (ECE > 0.12 or Brier > 0.26)
+  // 6. Calibration degradation (degraded vs raw baseline, ECE > 0.12, or Brier > 0.26)
   const ece = report.calibration.oosEce;
   const brier = report.calibration.oosBrierScore;
-  if (ece != null && ece > 0.12) {
+  const rawBrier = report.calibration.oosRawBrierScore;
+  const degradedVsRaw = Boolean(report.calibration.degradedVsRaw);
+  if (degradedVsRaw) {
+    warnings.push({
+      code: "calibration_drift",
+      severity: "critical",
+      scope: "calibration",
+      message: `Calibrated OOS Brier (${brier?.toFixed(4) ?? "n/a"}) is worse than raw score baseline (${rawBrier?.toFixed(4) ?? "n/a"}) — calibrated probability output is suppressed.`,
+      observed: brier,
+      threshold: rawBrier,
+    });
+  } else if (ece != null && ece > 0.12) {
     warnings.push({
       code: "calibration_drift",
       severity: ece > 0.18 ? "critical" : "warning",
@@ -200,29 +234,43 @@ export function evaluateResearchHealth(
       observed: ece,
       threshold: 0.12,
     });
+  } else if (brier != null && brier > 0.26) {
+    warnings.push({
+      code: "calibration_drift",
+      severity: brier > 0.30 ? "critical" : "warning",
+      scope: "calibration",
+      message: `Out-of-sample Brier score (${brier.toFixed(3)}) exceeds 0.26 (worse than uninformative 0.25 baseline).`,
+      observed: brier,
+      threshold: 0.26,
+    });
   }
 
-  // 7. Market-data quality degradation
+  // 7. Market-data quality degradation (requires minimum check sample size to prevent 1-check false alarms)
   let dataQualityScorePct: number | null = null;
   if (input.marketDataQuality && input.marketDataQuality.totalChecks > 0) {
     const staleRate =
       input.marketDataQuality.staleOrFailedChecks / input.marketDataQuality.totalChecks;
     dataQualityScorePct = Math.round((1 - staleRate) * 1000) / 10;
-    if (staleRate >= 0.2) {
+    if (
+      input.marketDataQuality.totalChecks >= MIN_MONITOR_DATA_QUALITY_CHECKS &&
+      staleRate >= 0.2
+    ) {
       warnings.push({
         code: "data_quality_degradation",
         severity: staleRate >= 0.4 ? "critical" : "warning",
         scope: "market_data",
-        message: `Market-data freshness degraded: ${(staleRate * 100).toFixed(1)}% of recent checks were stale or failed.`,
+        message: `Market-data freshness degraded: ${(staleRate * 100).toFixed(1)}% of ${input.marketDataQuality.totalChecks} checks were stale or failed.`,
         observed: Math.round(staleRate * 1000) / 10,
         threshold: 20,
       });
     }
   }
 
-  // 8. Cost drift
+  // 8. Cost drift (requires minimum sample size)
+  const costSampleSize = input.costTelemetry?.sampleSize ?? n;
   if (
     input.costTelemetry &&
+    costSampleSize >= MIN_MONITOR_COST_DRIFT_SAMPLE &&
     input.costTelemetry.baselineCostR > 0 &&
     input.costTelemetry.recentCostR > input.costTelemetry.baselineCostR * 1.4
   ) {
@@ -230,7 +278,7 @@ export function evaluateResearchHealth(
       code: "cost_drift",
       severity: "warning",
       scope: "execution_costs",
-      message: `Realized cost drag (${input.costTelemetry.recentCostR.toFixed(3)}R) rose >40% above baseline (${input.costTelemetry.baselineCostR.toFixed(3)}R).`,
+      message: `Realized cost drag (${input.costTelemetry.recentCostR.toFixed(3)}R across ${costSampleSize} trades) rose >40% above baseline (${input.costTelemetry.baselineCostR.toFixed(3)}R).`,
       observed: input.costTelemetry.recentCostR,
       threshold: input.costTelemetry.baselineCostR * 1.4,
     });
@@ -248,12 +296,15 @@ export function evaluateResearchHealth(
     evaluatedAt: now.toISOString(),
     status,
     resolvedSampleSize: n,
+    rollingSampleSize: recentWindow.length,
+    baselineSampleSize: priorBaselineWindow.length,
     rollingExpectancyR: rollingExp,
     baselineExpectancyR: baselineExp,
     oosExpectancyR: oosExp,
     maxDrawdownR: maxDdR,
     calibrationEce: ece,
     calibrationBrier: brier,
+    calibrationDegradedVsRaw: degradedVsRaw,
     dataQualityScorePct,
     warnings,
     shadowProposals,
