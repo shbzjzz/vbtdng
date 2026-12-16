@@ -294,6 +294,14 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
     created_at BIGINT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, read, created_at)`,
+  `CREATE TABLE IF NOT EXISTS notification_dedup (
+    dedup_key TEXT PRIMARY KEY,
+    user_id TEXT,
+    category TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    created_at BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_notification_dedup_exp ON notification_dedup(expires_at)`,
   `CREATE TABLE IF NOT EXISTS notification_preferences (
     user_id TEXT PRIMARY KEY,
     min_grade TEXT NOT NULL DEFAULT 'C',

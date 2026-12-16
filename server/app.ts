@@ -55,6 +55,7 @@ import { PostgresD1Shim } from "./postgres-db.ts";
 import {
   gatewayStatus,
   getHistory,
+  getMarketDataHealth,
   getQuote,
   getQuotesBatch,
   setChainOverrides,
@@ -319,17 +320,137 @@ export function createServerApp(env: ServerEnv) {
   app.use(express.json({ limit: "15mb" }));
   app.use(securityMiddleware(env.ALLOWED_ORIGINS));
 
-  // Ensure Postgres schema initialized before serving /api/*
+  const startedAtMs = Date.now();
+  const runtimeEnv = (env.NODE_ENV ?? process.env.NODE_ENV ?? "development").trim().toLowerCase();
+
+  const probeDatabase = async (): Promise<{
+    connected: boolean;
+    type: "postgres" | "sqlite";
+    ready: boolean;
+    latencyMs: number | null;
+  }> => {
+    const dbType = env.DB.engine;
+    const t0 = Date.now();
+    try {
+      const probe = env.DB.ping
+        ? env.DB.ping()
+        : env.DB
+            .prepare("SELECT 1 AS ok")
+            .first()
+            .then(() => ({ ok: true, latencyMs: Date.now() - t0 }));
+      const timeout = new Promise<{ ok: false; latencyMs: number }>((resolve) =>
+        setTimeout(() => resolve({ ok: false, latencyMs: Date.now() - t0 }), 3_000),
+      );
+      const res = await Promise.race([probe, timeout]);
+      const connected = Boolean(res.ok);
+      const schemaReady =
+        env.DB instanceof PostgresD1Shim
+          ? env.DB.ready
+          : env.DB.ready !== false;
+      const prodEngineOk = runtimeEnv !== "production" || dbType === "postgres";
+      return {
+        connected,
+        type: dbType,
+        ready: connected && schemaReady && prodEngineOk,
+        latencyMs: Number.isFinite(res.latencyMs) ? Math.max(0, Math.round(res.latencyMs)) : null,
+      };
+    } catch {
+      return {
+        connected: false,
+        type: dbType,
+        ready: false,
+        latencyMs: Date.now() - t0,
+      };
+    }
+  };
+
+  const buildReadinessPayload = async () => {
+    const dbStatus = await probeDatabase();
+    const vault = getVaultState();
+    const marketData = getMarketDataHealth();
+    const sched = env.SCHEDULER_STATE;
+    const schedulerStatus: "running" | "idle" | "degraded" | "disabled" = !sched
+      ? "disabled"
+      : !sched.enabled
+        ? "disabled"
+        : sched.running
+          ? "running"
+          : sched.lastErrorAt && (!sched.lastSuccessAt || sched.lastErrorAt > sched.lastSuccessAt)
+            ? "degraded"
+            : "idle";
+
+    const ready = dbStatus.connected && dbStatus.ready;
+    const status: "ok" | "degraded" | "unhealthy" = !ready
+      ? "unhealthy"
+      : !vault.ready || marketData.status === "degraded" || schedulerStatus === "degraded"
+        ? "degraded"
+        : "ok";
+
+    return {
+      status,
+      ready,
+      environment: runtimeEnv,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+      timestamp: new Date().toISOString(),
+      database: dbStatus,
+      vault: {
+        status: vault.status,
+        ready: vault.ready,
+      },
+      marketData: {
+        status: marketData.status,
+        providers: marketData.providers,
+        degradedProviders: marketData.degradedProviders,
+      },
+      scheduler: {
+        status: schedulerStatus,
+        enabled: Boolean(sched?.enabled),
+        intervalMs: sched?.intervalMs ?? null,
+        startedAt: sched?.startedAt ?? null,
+        lastRunAt: sched?.lastRunAt ?? null,
+        lastSuccessAt: sched?.lastSuccessAt ?? null,
+        runCount: sched?.runCount ?? 0,
+      },
+    };
+  };
+
+  const handleLiveness = (_req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json({
+      status: "ok",
+      alive: true,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+      timestamp: new Date().toISOString(),
+    });
+  };
+
+  const handleReadiness = async (_req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    const report = await buildReadinessPayload();
+    res.status(report.ready ? 200 : 503).json(report);
+  };
+
+  // --- Liveness & Readiness Health Probes (public, zero secrets, mounted before DB/auth gates) ---
+  app.get("/health", handleLiveness);
+  app.get("/api/health/live", handleLiveness);
+  app.get("/ready", handleReadiness);
+  app.get("/api/ready", handleReadiness);
+  app.get("/api/health", handleReadiness);
+
+  // Ensure Postgres schema initialized and DB ready before serving remaining /api/*
   app.use("/api", async (_req, res, next) => {
     if (env.DB instanceof PostgresD1Shim) {
       try {
         await env.DB.ensureReady();
-      } catch (err) {
+      } catch {
         return res.status(503).json({
-          error: "Database unavailable. Check DATABASE_URL and TLS configuration.",
-          detail: err instanceof Error ? err.message : "init failed",
+          error: "Database unavailable.",
         });
       }
+    } else if (env.DB.ready === false) {
+      return res.status(503).json({
+        error: "Database unavailable.",
+      });
     }
     return next();
   });

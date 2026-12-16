@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AppRepo } from "../repo.ts";
 import { decryptValue } from "../security/vault.ts";
 import type { Grade } from "../types.ts";
@@ -104,8 +105,7 @@ export function extractNotificationTradeSetup(input: {
   };
 }
 
-const dedupCache = new Map<string, number>();
-const DEDUP_WINDOW_MS = 15 * 60_000;
+export const DEDUP_WINDOW_MS = 15 * 60_000;
 
 export async function dispatchNotification(
   repo: AppRepo,
@@ -117,6 +117,7 @@ export async function dispatchNotification(
     refId?: string | null;
     grade?: Grade | null;
     force?: boolean;
+    dedupWindowMs?: number;
   },
 ): Promise<{ sent: boolean; skippedReason?: string; telegramDelivered?: boolean }> {
   const prefs = await repo.getNotificationPreferences(input.userId);
@@ -139,16 +140,18 @@ export async function dispatchNotification(
     }
   }
 
-  const dedupKey = `${prefs.userId}:${input.category}:${input.refId ?? ""}:${input.title}`;
-  const lastAt = dedupCache.get(dedupKey);
-  if (!critical && lastAt != null && Date.now() - lastAt < DEDUP_WINDOW_MS) {
-    return { sent: false, skippedReason: "deduplicated" };
-  }
-  dedupCache.set(dedupKey, Date.now());
-  if (dedupCache.size > 1000) {
-    const cutoff = Date.now() - DEDUP_WINDOW_MS;
-    for (const [k, t] of dedupCache) {
-      if (t < cutoff) dedupCache.delete(k);
+  if (!critical) {
+    const dedupKey = createHash("sha256")
+      .update(`${prefs.userId}:${input.category}:${input.refId ?? ""}:${input.title}`, "utf8")
+      .digest("hex");
+    const claimed = await repo.claimNotificationDedup({
+      dedupKey,
+      userId: prefs.userId,
+      category: input.category,
+      windowMs: input.dedupWindowMs ?? DEDUP_WINDOW_MS,
+    });
+    if (!claimed) {
+      return { sent: false, skippedReason: "deduplicated" };
     }
   }
 

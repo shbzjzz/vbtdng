@@ -668,12 +668,16 @@ export interface PlacePaperOrderInput {
   bypassRiskCheck?: boolean;
   /** MT5-style relaxed paper execution: optional SL/TP, non-blocking risk advisories, broker leverage & bonus margin */
   relaxedRisk?: boolean;
+  /** Internal-only flag allowing risk-reducing protective exits & emergency margin stop-out liquidation during a kill-switch halt */
+  internalProtectiveExit?: boolean;
 }
 
 export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInput) {
-  const blocked = await store.isTradingBlocked();
-  if (blocked.blocked) {
-    return { ok: false, message: blocked.reason ?? "Trading is currently blocked." };
+  if (!input.internalProtectiveExit) {
+    const blocked = await store.isTradingBlocked();
+    if (blocked.blocked) {
+      return { ok: false, message: blocked.reason ?? "Trading is currently blocked." };
+    }
   }
 
   const account = await store.getAccount(input.accountId);
@@ -929,21 +933,40 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
       : null;
   const orderNote = tifTag ? (baseNote ? `${baseNote} | ${tifTag}` : tifTag) : baseNote;
 
-  const order = await store.createOrder({
-    accountId: input.accountId,
-    symbol,
-    market: detected.market,
-    side: input.side,
-    type: input.type,
-    qty: input.qty,
-    limitPrice: input.limitPrice ?? null,
-    stopPrice: input.stopPrice ?? null,
-    attachedStopLoss: hasSl ? (input.stopLoss as number) : null,
-    attachedTakeProfit: hasTp ? (input.takeProfit as number) : null,
-    attachedTrailingStopPct: hasTrail ? (input.trailingStopPct as number) : null,
-    note: orderNote,
-    source: input.source ?? "manual",
-  });
+  // Final execution-boundary kill switch check right before committing an order.
+  // Internal protective exits / emergency stop-out liquidations that strictly close/reduce risk remain permitted.
+  const allowDuringHalt = Boolean(input.internalProtectiveExit && isClosingOnly);
+  if (!allowDuringHalt) {
+    const finalBlock = await store.isTradingBlocked();
+    if (finalBlock.blocked) {
+      return { ok: false, message: finalBlock.reason ?? "Trading is currently blocked." };
+    }
+  }
+
+  let order: Awaited<ReturnType<AppRepo["createOrder"]>>;
+  try {
+    order = await store.createOrder({
+      accountId: input.accountId,
+      symbol,
+      market: detected.market,
+      side: input.side,
+      type: input.type,
+      qty: input.qty,
+      limitPrice: input.limitPrice ?? null,
+      stopPrice: input.stopPrice ?? null,
+      attachedStopLoss: hasSl ? (input.stopLoss as number) : null,
+      attachedTakeProfit: hasTp ? (input.takeProfit as number) : null,
+      attachedTrailingStopPct: hasTrail ? (input.trailingStopPct as number) : null,
+      note: orderNote,
+      source: input.source ?? "manual",
+      internalProtectiveExit: allowDuringHalt,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "Order rejected at execution boundary.",
+    };
+  }
 
   const attachProtective = (fillPrice: number) =>
     attachProtectiveOrdersForOrder(store, {
@@ -1218,7 +1241,12 @@ export async function refreshLimitOrders(store: AppRepo, accountId: string): Pro
 
     if (fillPrice == null || !(fillPrice > 0)) continue;
 
-    const conv = (await quoteCurrencyToUsd(order.symbol, fillPrice).catch(() => null)) ?? 1;
+    // Re-check global kill switch immediately before filling any pending opening order
+    const preFillBlock = await store.isTradingBlocked();
+    if (preFillBlock.blocked) break;
+
+    const conv = await quoteCurrencyToUsd(order.symbol, fillPrice).catch(() => null);
+    if (conv == null || !Number.isFinite(conv) || !(conv > 0)) continue;
     if (!fxPair(order.symbol) && order.side === "buy") {
       const snap = await snapshotFromAccount(
         account,
@@ -1439,6 +1467,7 @@ export async function evaluateProtectiveOrders(
           note: `Margin Stop-Out liquidation (margin level ${freshSnap.marginLevelPct.toFixed(1)}% <= ${stopOutPct}%)`,
           source: "stop_out",
           bypassRiskCheck: true,
+          internalProtectiveExit: true,
         });
         if (closeRes.ok) {
           stopOuts++;

@@ -5,7 +5,7 @@ import type { RiskLimits } from "../types.ts";
 export const FOREX_LEVERAGE = 20;
 const USD_LIKE = new Set(["USD", "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI"]);
 const MINOR_UNITS: Record<string, { major: string; fraction: number }> = {
-  GBX: { major: "GBP", fraction: 0.1 },
+  GBX: { major: "GBP", fraction: 0.01 },
   ZAC: { major: "ZAR", fraction: 0.01 },
 };
 const FX_CODE = /^([A-Z]{6})(?:=X)?$/;
@@ -48,12 +48,17 @@ export async function usdPerUnit(currency: string): Promise<number | null> {
   const minor = MINOR_UNITS[c];
   if (minor) {
     const major = await usdPerUnit(minor.major);
-    return major == null ? null : major * minor.fraction;
+    return major == null || !Number.isFinite(major) || !(major > 0)
+      ? null
+      : major * minor.fraction;
   }
   for (const symbol of [`${c}USD=X`, `USD${c}=X`]) {
     try {
       const q = await riskQuoteProvider(symbol);
-      if (q.price > 0) return symbol.startsWith("USD") ? 1 / q.price : q.price;
+      if (q && Number.isFinite(q.price) && q.price > 0) {
+        const rate = symbol.startsWith("USD") ? 1 / q.price : q.price;
+        if (Number.isFinite(rate) && rate > 0) return rate;
+      }
     } catch {
       // try next symbol
     }
@@ -61,25 +66,131 @@ export async function usdPerUnit(currency: string): Promise<number | null> {
   return null;
 }
 
+export type ConversionResolution =
+  | {
+      exact: true;
+      conv: number;
+      basis: "quote_is_usd" | "base_is_usd_inverse" | "external_fx_rate";
+      conversionPair: string | null;
+    }
+  | {
+      exact: false;
+      conv: 0;
+      missingPair: string;
+      reason: string;
+    };
+
+export async function resolveFxConversionToUsd(
+  pair: { base: string; quote: string },
+  entryPrice: number,
+): Promise<ConversionResolution> {
+  // Mathematically known exact conversions (no external lookup required):
+  // 1) Quote currency IS USD (e.g. EURUSD, GBPUSD, AUDUSD) -> 1 quote unit = 1 USD
+  if (pair.quote === "USD") {
+    return { exact: true, conv: 1, basis: "quote_is_usd", conversionPair: null };
+  }
+  // 2) Base currency IS USD (e.g. USDJPY, USDCAD, USDCHF) -> 1 quote unit = (1 / entryPrice) USD
+  if (pair.base === "USD") {
+    if (Number.isFinite(entryPrice) && entryPrice > 0) {
+      return {
+        exact: true,
+        conv: 1 / entryPrice,
+        basis: "base_is_usd_inverse",
+        conversionPair: null,
+      };
+    }
+    return {
+      exact: false,
+      conv: 0,
+      missingPair: `USD/${pair.quote}`,
+      reason: `Positive entry price required to compute inverse USD/${pair.quote} conversion.`,
+    };
+  }
+  // 3) Cross-currency pair (e.g. EURGBP, GBPJPY, EURCHF): requires live external quoteCurrency/USD rate
+  const conversionPair = `${pair.quote}/USD`;
+  const rate = await usdPerUnit(pair.quote).catch(() => null);
+  if (rate == null || !Number.isFinite(rate) || !(rate > 0)) {
+    return {
+      exact: false,
+      conv: 0,
+      missingPair: conversionPair,
+      reason: `Required live conversion rate ${conversionPair} (${pair.quote}USD=X / USD${pair.quote}=X) is unavailable.`,
+    };
+  }
+  return {
+    exact: true,
+    conv: rate,
+    basis: "external_fx_rate",
+    conversionPair,
+  };
+}
+
+export async function resolveInstrumentConversionToUsd(
+  symbol: string,
+  entryPrice: number,
+): Promise<ConversionResolution> {
+  const pair = fxPair(symbol);
+  if (pair) return resolveFxConversionToUsd(pair, entryPrice);
+
+  const detected = detectMarket(symbol);
+  const inferredCurrency =
+    detected.market === "hk"
+      ? "HKD"
+      : detected.market === "a_share"
+        ? "CNY"
+        : detected.market === "us" || detected.market === "crypto"
+          ? "USD"
+          : null;
+
+  let currency: string | null = null;
+  try {
+    const q = await riskQuoteProvider(symbol);
+    currency = q?.currency ? q.currency.trim().toUpperCase() : inferredCurrency;
+  } catch {
+    currency = inferredCurrency;
+  }
+
+  if (!currency) {
+    return {
+      exact: false,
+      conv: 0,
+      missingPair: `${symbol}/USD`,
+      reason: `Quote currency for ${symbol} could not be determined.`,
+    };
+  }
+
+  if (USD_LIKE.has(currency)) {
+    return { exact: true, conv: 1, basis: "quote_is_usd", conversionPair: null };
+  }
+
+  const rate = await usdPerUnit(currency).catch(() => null);
+  if (rate == null || !Number.isFinite(rate) || !(rate > 0)) {
+    return {
+      exact: false,
+      conv: 0,
+      missingPair: `${currency}/USD`,
+      reason: `Required live conversion rate ${currency}/USD is unavailable.`,
+    };
+  }
+  return {
+    exact: true,
+    conv: rate,
+    basis: "external_fx_rate",
+    conversionPair: `${currency}/USD`,
+  };
+}
+
 export async function quoteToUsd(
   pair: { base: string; quote: string },
   price: number,
 ): Promise<number | null> {
-  if (pair.quote === "USD") return 1;
-  if (pair.base === "USD") return price > 0 ? 1 / price : null;
-  return usdPerUnit(pair.quote);
+  const resolved = await resolveFxConversionToUsd(pair, price);
+  return resolved.exact ? resolved.conv : null;
 }
 
 export async function quoteCurrencyToUsd(symbol: string, price: number): Promise<number | null> {
-  const pair = fxPair(symbol);
-  if (pair) return quoteToUsd(pair, price);
-  let currency = "USD";
-  try {
-    currency = (await riskQuoteProvider(symbol)).currency || "USD";
-  } catch {
-    return null;
-  }
-  return usdPerUnit(currency);
+  const resolved = await resolveInstrumentConversionToUsd(symbol, price);
+  return resolved.exact ? resolved.conv : null;
 }
 
 export interface PositionSizingInput {
@@ -133,6 +244,7 @@ export async function calculatePositionSize(
   const riskPctRequested = Math.max(0.05, Math.min(100, input.riskPct ?? 1));
   const warnings: string[] = [];
   const appliedCaps: string[] = [];
+  const existingNotionalUsd = Math.max(0, Number(input.existingSymbolNotionalUsd ?? 0) || 0);
 
   if (!(dist > 0) || !(input.entry > 0) || !(input.nav > 0)) {
     return {
@@ -144,7 +256,7 @@ export async function calculatePositionSize(
       pipSize,
       pipsToStop: null,
       pipValueUsdPerLot: null,
-      convToUsd: 1,
+      convToUsd: 0,
       exact: false,
       qty: 0,
       lots: pair ? 0 : null,
@@ -161,26 +273,47 @@ export async function calculatePositionSize(
     };
   }
 
-  let exact = true;
-  let conv = 1;
-  if (pair) {
-    const rate = await quoteToUsd(pair, input.entry).catch(() => null);
-    if (rate == null || !(rate > 0)) {
-      exact = false;
-      conv = pair.base === "USD" ? 1 / input.entry : 1;
-      warnings.push(`Cross-currency quote ${pair.quote}/USD unavailable; using fallback estimate.`);
-    } else {
-      conv = rate;
-    }
-  } else {
-    const rate = await quoteCurrencyToUsd(symbol, input.entry).catch(() => null);
-    if (rate == null || !(rate > 0)) {
-      exact = false;
-      conv = 1;
-    } else {
-      conv = rate;
-    }
+  const conversion = pair
+    ? await resolveFxConversionToUsd(pair, input.entry)
+    : await resolveInstrumentConversionToUsd(symbol, input.entry);
+
+  if (!conversion.exact) {
+    const pipsToStop = pair ? Math.round((dist / pipSize) * 10) / 10 : null;
+    const rrRatio =
+      input.takeProfit != null && Number.isFinite(input.takeProfit)
+        ? Math.round((Math.abs(input.takeProfit - input.entry) / dist) * 100) / 100
+        : null;
+    return {
+      symbol,
+      isForex: Boolean(pair),
+      entry: input.entry,
+      stopLoss: input.stopLoss,
+      stopDistance: dist,
+      pipSize,
+      pipsToStop,
+      pipValueUsdPerLot: null,
+      convToUsd: 0,
+      exact: false,
+      qty: 0,
+      lots: pair ? 0 : null,
+      riskPctRequested,
+      riskPctActual: 0,
+      riskAmountUsd: 0,
+      notionalUsd: 0,
+      marginRequiredUsd: 0,
+      exposurePctAfter:
+        input.nav > 0 ? Math.round((existingNotionalUsd / input.nav) * 10000) / 100 : 0,
+      appliedCaps: [],
+      rrRatio,
+      affordable: false,
+      warnings: [
+        `Exact USD conversion unavailable for ${conversion.missingPair} (${conversion.reason}) Position sizing blocked (qty=0).`,
+      ],
+    };
   }
+
+  const exact = true;
+  const conv = conversion.conv;
 
   let effectiveRiskPct = riskPctRequested;
   if (
@@ -196,7 +329,6 @@ export async function calculatePositionSize(
   const targetRiskUsd = input.nav * (effectiveRiskPct / 100);
   let qty = targetRiskUsd / (dist * conv);
   const unitNotionalUsd = input.entry * conv;
-  const existingNotionalUsd = Math.max(0, Number(input.existingSymbolNotionalUsd ?? 0) || 0);
 
   // Respect max symbol exposure cap (default 25% of NAV) when provided
   if (

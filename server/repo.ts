@@ -792,14 +792,26 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       attachedTakeProfit?: number | null;
       attachedTrailingStopPct?: number | null;
       feeCurrency?: string | null;
+      internalProtectiveExit?: boolean;
     }) {
       if (userId && !(await this.getAccount(input.accountId))) {
         throw new Error("Account not found");
       }
+      const isInternalProtectiveExit =
+        input.internalProtectiveExit === true ||
+        input.source === "stop_out" ||
+        (typeof input.source === "string" && input.source.startsWith("protective_"));
+      if (!isInternalProtectiveExit) {
+        const blocked = await this.isTradingBlocked();
+        if (blocked.blocked) {
+          throw new Error(blocked.reason ?? "Trading is currently blocked.");
+        }
+      }
       const { timeInForce, expiresAt } = parseOrderTif(input.note ?? null);
+      const { internalProtectiveExit: _internalFlag, ...orderFields } = input;
       const row = {
         id: uid(),
-        ...input,
+        ...orderFields,
         stopPrice: input.stopPrice ?? null,
         status: "pending",
         filledPrice: null,
@@ -2292,6 +2304,44 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       );
       const r = await first<Record<string, unknown>>("SELECT * FROM notifications WHERE id = ?", id);
       return r ? notificationFromRow(r) : null;
+    },
+
+    /**
+     * Atomically claims a notification deduplication slot using the database
+     * PRIMARY KEY constraint on notification_dedup(dedup_key). Works safely
+     * across concurrent requests and multiple server instances.
+     */
+    async claimNotificationDedup(input: {
+      dedupKey: string;
+      userId?: string | null;
+      category: string;
+      windowMs: number;
+      nowMs?: number;
+    }): Promise<boolean> {
+      const ts = input.nowMs ?? now();
+      const expiresAt = ts + Math.max(1000, input.windowMs);
+      // Clear expired entry for this specific key first (safe under concurrency)
+      await run(
+        "DELETE FROM notification_dedup WHERE dedup_key = ? AND expires_at <= ?",
+        input.dedupKey,
+        ts,
+      );
+      const inserted = await run(
+        `INSERT INTO notification_dedup (dedup_key, user_id, category, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(dedup_key) DO NOTHING`,
+        input.dedupKey,
+        input.userId ?? userId ?? null,
+        input.category,
+        expiresAt,
+        ts,
+      );
+      if (Number(inserted.meta.changes ?? 0) > 0) {
+        // Opportunistic cleanup of old expired dedup keys
+        await run("DELETE FROM notification_dedup WHERE expires_at <= ?", ts).catch(() => {});
+        return true;
+      }
+      return false;
     },
 
     async markNotificationsRead(ids?: string[]) {

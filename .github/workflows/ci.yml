@@ -11,16 +11,66 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - name: Install dependencies
+          node-version: '22.x'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: bun run lint
+
+      - name: Unit & security tests
+        run: bun run test
+
+      - name: Production frontend build
+        run: bun run build
+
+      - name: Backend startup smoke test
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
+          set -euo pipefail
+          SMOKE_DIR=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+
+          # 1. Verify production refuses to start without DATABASE_URL (no silent SQLite fallback)
+          if NODE_ENV=production DATABASE_URL="" DATA_DIR="$SMOKE_DIR" PORT=3199 npx tsx server.ts >"$SMOKE_DIR/prod.log" 2>&1; then
+            echo "ERROR: Server started in production without DATABASE_URL!"
+            cat "$SMOKE_DIR/prod.log"
+            exit 1
           fi
-      - run: npm run lint
-      - run: npm run build
-      - run: npm test
+          grep -qi "DATABASE_URL" "$SMOKE_DIR/prod.log"
+
+          # 2. Verify local backend starts cleanly and passes liveness + readiness probes
+          NODE_ENV=development DATABASE_URL="" DATA_DIR="$SMOKE_DIR" PORT=3198 npx tsx server.ts >"$SMOKE_DIR/dev.log" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$SMOKE_DIR"' EXIT
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3198/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:3198/ready >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: Backend failed startup smoke test"
+            cat "$SMOKE_DIR/dev.log"
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:3198/health
+          echo ""
+          curl -fsS http://127.0.0.1:3198/ready
+          echo ""
+          kill "$SERVER_PID"
+          wait "$SERVER_PID" 2>/dev/null || true

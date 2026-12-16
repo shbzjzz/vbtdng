@@ -3359,6 +3359,328 @@ test("Simplified-UI #19, #21, Acceptance #10: journal deduplication, shared mark
   assert.equal(fromTextOnly?.takeProfit, 152.8);
 });
 
+test("Release Gate P0: FX position sizing distinguishes exact math vs unavailable cross rates and never falls back to conv=1", async () => {
+  // 1. Even when external quote provider is completely unavailable, EURUSD (quote=USD) and USDJPY (base=USD) resolve exactly
+  setRiskQuoteProvider(async () => {
+    throw new Error("market data provider offline");
+  });
+
+  const eurusd = await calculatePositionSize({
+    symbol: "EURUSD=X",
+    entry: 1.1000,
+    stopLoss: 1.0950,
+    takeProfit: 1.1100,
+    riskPct: 1.0,
+    nav: 100_000,
+    cash: 100_000,
+    leverageLimit: 20,
+  });
+  assert.equal(eurusd.exact, true);
+  assert.equal(eurusd.affordable, true);
+  assert.equal(eurusd.convToUsd, 1);
+  assert.equal(eurusd.pipValueUsdPerLot, 10);
+  assert.equal(eurusd.lots, 2);
+  assert.equal(eurusd.qty, 200_000);
+
+  // USDJPY at 150.00 -> convToUsd = 1 / 150, pip value per lot = 100,000 * 0.01 / 150 = $6.6667
+  const usdjpy = await calculatePositionSize({
+    symbol: "USDJPY=X",
+    entry: 150.0,
+    stopLoss: 149.5, // 50 pips
+    takeProfit: 151.0,
+    riskPct: 1.0, // $1,000 risk -> 1000 / (50 * 6.6667) = 3.00 lots
+    nav: 100_000,
+    cash: 100_000,
+    leverageLimit: 20,
+  });
+  assert.equal(usdjpy.exact, true);
+  assert.equal(usdjpy.affordable, true);
+  assert.ok(Math.abs(usdjpy.convToUsd - 1 / 150) < 1e-6);
+  assert.ok(Math.abs((usdjpy.pipValueUsdPerLot ?? 0) - 6.67) < 0.05);
+  assert.equal(usdjpy.lots, 3);
+  assert.equal(usdjpy.qty, 300_000);
+
+  // 2. Cross pairs WITHOUT available quote conversion MUST fail closed: qty=0, lots=0, affordable=false, exact=false, warning names pair
+  for (const [symbol, entry, stopLoss, expectedMissing] of [
+    ["EURGBP=X", 0.855, 0.851, "GBP/USD"],
+    ["GBPJPY=X", 190.0, 189.5, "JPY/USD"],
+    ["EURCHF=X", 0.96, 0.955, "CHF/USD"],
+    ["AUDCAD=X", 0.90, 0.895, "CAD/USD"],
+  ] as const) {
+    const res = await calculatePositionSize({
+      symbol,
+      entry,
+      stopLoss,
+      riskPct: 1.0,
+      nav: 100_000,
+      cash: 100_000,
+      leverageLimit: 20,
+    });
+    assert.equal(res.qty, 0, `${symbol} must return qty=0 when ${expectedMissing} is unavailable`);
+    assert.equal(res.lots, 0, `${symbol} must return lots=0 when ${expectedMissing} is unavailable`);
+    assert.equal(res.affordable, false, `${symbol} must not be affordable without exact conversion`);
+    assert.equal(res.exact, false, `${symbol} must set exact=false without conversion`);
+    assert.equal(res.pipValueUsdPerLot, null);
+    assert.ok(
+      res.warnings.some((w) => w.includes(expectedMissing)),
+      `${symbol} warnings should mention ${expectedMissing}, got: ${res.warnings.join("; ")}`,
+    );
+  }
+
+  // 3. Invalid (zero / NaN) cross rate returned by quote provider also fails closed
+  setRiskQuoteProvider(async () => ({ price: 0, currency: "USD" }));
+  const badZeroCross = await calculatePositionSize({
+    symbol: "GBPJPY=X",
+    entry: 190.0,
+    stopLoss: 189.5,
+    riskPct: 1.0,
+    nav: 100_000,
+    cash: 100_000,
+    leverageLimit: 20,
+  });
+  assert.equal(badZeroCross.qty, 0);
+  assert.equal(badZeroCross.lots, 0);
+  assert.equal(badZeroCross.exact, false);
+  assert.equal(badZeroCross.affordable, false);
+
+  // 4. Cross pairs WITH valid cross quotes calculate exact pip values and sizes
+  setRiskQuoteProvider(async (symbol) => {
+    const s = symbol.toUpperCase();
+    if (s === "GBPUSD=X") return { price: 1.25, currency: "USD" };
+    if (s === "USDJPY=X") return { price: 150.0, currency: "JPY" };
+    if (s === "USDCHF=X") return { price: 0.90, currency: "CHF" };
+    throw new Error(`unexpected symbol ${s}`);
+  });
+
+  const eurgbpOk = await calculatePositionSize({
+    symbol: "EURGBP=X",
+    entry: 0.855,
+    stopLoss: 0.851,
+    riskPct: 1.0,
+    nav: 100_000,
+    cash: 100_000,
+    leverageLimit: 20,
+  });
+  assert.equal(eurgbpOk.exact, true);
+  assert.equal(eurgbpOk.affordable, true);
+  assert.equal(eurgbpOk.pipValueUsdPerLot, 12.5);
+  assert.equal(eurgbpOk.lots, 2);
+
+  const gbpjpyOk = await calculatePositionSize({
+    symbol: "GBPJPY=X",
+    entry: 190.0,
+    stopLoss: 189.5, // 50 pips, pipValue ~$6.667 -> $1000 / (50 * 6.6667) = 3.00 lots (notional capped by margin/exposure? $190*300k/150 = $380k -> capped by 25% exposure = $25k -> ~19,736 units -> 0.19 lots)
+    riskPct: 1.0,
+    nav: 100_000,
+    cash: 100_000,
+    leverageLimit: 20,
+    maxSymbolExposurePct: 100,
+  });
+  assert.equal(gbpjpyOk.exact, true);
+  assert.equal(gbpjpyOk.affordable, true);
+  assert.ok(Math.abs((gbpjpyOk.pipValueUsdPerLot ?? 0) - 6.67) < 0.05);
+  assert.ok((gbpjpyOk.lots ?? 0) > 0);
+});
+
+test("Release Gate P0: kill switch is enforced at execution boundary across auto-trade tasks, async entry, and limit fills while allowing protective exits and stop-outs", async () => {
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_ks_exec");
+  await repo.setRiskLimits({
+    maxRiskPerTradePct: 50,
+    maxDailyLossPct: 90,
+    maxDrawdownPct: 90,
+    maxOpenPositions: 10,
+    maxLeverage: 20,
+    maxSymbolExposurePct: 100,
+    blockDuringHighImpactNews: false,
+  });
+
+  let liveEur = 1.1;
+  let liveGbp = 1.25;
+  let liveAapl = 100;
+  let triggerKillSwitchDuringQuote = false;
+
+  setRiskQuoteProvider(async (symbol) => {
+    if (symbol.includes("GBP")) return { price: liveGbp, currency: "USD" };
+    if (symbol.includes("EUR")) return { price: liveEur, currency: "USD" };
+    return { price: liveAapl, currency: "USD" };
+  });
+
+  setPaperProviders({
+    clock: OPEN_CLOCK,
+    quote: async (symbol) => {
+      if (triggerKillSwitchDuringQuote) {
+        triggerKillSwitchDuringQuote = false;
+        await repo.setGlobalKillSwitch({
+          engaged: true,
+          reason: "Mid-flight emergency halt",
+          actorUserId: "user_ks_exec",
+          actorUsername: "owner",
+        });
+      }
+      if (symbol.includes("GBP")) {
+        return { symbol, market: "forex", price: liveGbp, currency: "USD", source: "mock" };
+      }
+      if (symbol.includes("EUR")) {
+        return { symbol, market: "forex", price: liveEur, currency: "USD", source: "mock" };
+      }
+      return { symbol, market: "us", price: liveAapl, currency: "USD", source: "mock" };
+    },
+  });
+
+  try {
+    const acc = await repo.createAccount({ name: "KillSwitchAcct", baseCurrency: "USD", startingCash: 100_000 });
+
+    // 1. Open one protected equity position + one pending limit order BEFORE kill switch engages
+    const initOrder = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "AAPL",
+      side: "buy",
+      type: "market",
+      qty: 20,
+      stopLoss: 95,
+      takeProfit: 110,
+    });
+    assert.equal(initOrder.ok, true);
+
+    const pendingLim = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "EURUSD=X",
+      side: "buy",
+      type: "limit",
+      qty: 10_000,
+      limitPrice: 1.08,
+      stopLoss: 1.07,
+      takeProfit: 1.11,
+    });
+    assert.equal(pendingLim.ok, true);
+
+    // Also open an unprotected leveraged FX position on a second account to verify stop-out still liquidates under kill switch
+    const stopOutAcc = await repo.createAccount({ name: "StopOutUnderKS", baseCurrency: "USD", startingCash: 10_000 });
+    liveEur = 1.0;
+    const fxRisky = await placePaperOrder(repo, {
+      accountId: stopOutAcc.id,
+      symbol: "EURUSD=X",
+      side: "buy",
+      type: "market",
+      qty: 150_000,
+      allowUnprotected: true,
+      bypassRiskCheck: true,
+    });
+    assert.equal(fxRisky.ok, true);
+    liveEur = 1.1;
+
+    // 2. Create a scheduled auto-trade task scanning 2 Grade A symbols; engage kill switch mid-task during symbol #1
+    const task = await repo.createTask({
+      name: "AutoTaskKS",
+      symbols: ["EURUSD=X", "GBPUSD=X"],
+      timeframe: "4h",
+      intervalMin: 15,
+      minStrength: 60,
+      autoTrade: true,
+      autoTradeAccountId: acc.id,
+      autoTradeMinGrade: "B",
+      autoTradeRiskPct: 1,
+      autoTradeMaxTradesPerRun: 2,
+    });
+    assert.ok(task);
+
+    const taskRes = await runTaskNow(repo, task.id, {
+      analyzeFn: async (symbol) => {
+        // Engage global kill switch while task is already running!
+        await repo.setGlobalKillSwitch({
+          engaged: true,
+          reason: "Activated during running auto-trade task",
+          actorUserId: "user_ks_exec",
+          actorUsername: "owner",
+        });
+        const entry = symbol === "EURUSD=X" ? 1.1 : 1.25;
+        return {
+          symbol,
+          market: "forex",
+          timeframe: "4h",
+          direction: "buy",
+          grade: "A",
+          qualityScore: 86,
+          strength: 86,
+          score: 86,
+          confidence: 80,
+          setup: "trend_pullback",
+          regime: "trending_bull",
+          price: entry,
+          entry,
+          stopLoss: Number((entry - 0.005).toFixed(5)),
+          takeProfit: Number((entry + 0.01).toFixed(5)),
+          riskReward: 2,
+          rr: 2,
+          winProb: 60,
+          edgeR: 0.45,
+          costR: 0.05,
+          atr: 0.004,
+          rsi: 55,
+          adx: 30,
+          reasons: ["test"],
+          risks: [],
+          rationale: "test",
+          timeHorizon: "1–3 days",
+          sentimentSummary: "test",
+          analyzedAt: new Date().toISOString(),
+          marketOpen: true,
+          tradePlan: null,
+          dataQuality: { status: "verified", freshSources: 2, spreadPct: 0.01, lagSec: 1, blockedBy: null },
+        } as unknown as SignalCandidate;
+      },
+    });
+    assert.equal(taskRes.autoTrades.filter((t) => t.ok).length, 0, "auto-trade task must place 0 orders once kill switch engages mid-run");
+    assert.match(taskRes.summary, /kill switch|paused|blocked/i);
+
+    // 3. Pending limit order must NOT fill while kill switch is engaged even when price crosses limit
+    liveEur = 1.075;
+    assert.equal(await refreshLimitOrders(repo, acc.id), 0, "pending limit fill must be blocked while kill switch is engaged");
+
+    // 4. Async race: kill switch engages AFTER initial check during quote fetch -> execution boundary blocks order
+    await repo.setGlobalKillSwitch({
+      engaged: false,
+      reason: null,
+      actorUserId: "user_ks_exec",
+      actorUsername: "owner",
+    });
+    triggerKillSwitchDuringQuote = true;
+    const beforeCount = (await repo.listOrders(acc.id)).length;
+    const raceOrder = await placePaperOrder(repo, {
+      accountId: acc.id,
+      symbol: "GBPUSD=X",
+      side: "buy",
+      type: "market",
+      qty: 10_000,
+      stopLoss: 1.24,
+      takeProfit: 1.27,
+    });
+    assert.equal(raceOrder.ok, false, "order must be rejected at execution boundary if kill switch engages mid-flight");
+    assert.match(raceOrder.message, /kill switch/i);
+    assert.equal((await repo.listOrders(acc.id)).length, beforeCount, "0 orders written when blocked at boundary");
+
+    // 5. While kill switch IS engaged, protective SL/TP exit MUST STILL execute to close open risk safely
+    liveAapl = 94; // crosses SL=95
+    const protRes = await evaluateProtectiveOrders(repo, acc.id);
+    assert.equal(protRes.triggered, 1, "protective SL exit must still execute while kill switch is engaged");
+    const accAfterSl = await getAccountSnapshot(repo, acc.id);
+    assert.equal(accAfterSl?.positions.length, 0);
+
+    // 6. Emergency margin stop-out MUST STILL liquidate underwater leveraged position while kill switch is engaged
+    liveEur = 0.955;
+    const stopOutRes = await evaluateProtectiveOrders(repo, stopOutAcc.id);
+    assert.equal(stopOutRes.stopOuts, 1, "emergency margin stop-out must still execute while kill switch is engaged");
+    const stopOutAfter = await getAccountSnapshot(repo, stopOutAcc.id);
+    assert.equal(stopOutAfter?.positions.length, 0);
+  } finally {
+    setPaperProviders({ clock: marketClock });
+    db.close();
+  }
+});
+
+
 
 
 

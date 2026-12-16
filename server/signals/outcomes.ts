@@ -546,6 +546,14 @@ export async function runTaskNow(
           continue;
         }
 
+        // Re-check global kill switch / personal pause immediately before sizing & placing each opening order
+        const liveBlock = await repo.isTradingBlocked();
+        if (liveBlock.blocked) {
+          tradingBlockedReason = liveBlock.reason ?? "Trading is currently paused/blocked";
+          skipReasons.push(tradingBlockedReason);
+          continue;
+        }
+
         const snap = await getAccountSnapshot(repo, targetAccountId);
         if (!snap) continue;
 
@@ -581,8 +589,18 @@ export async function runTaskNow(
           maxSymbolExposurePct: Math.min(24, Math.max(1, limits.maxSymbolExposurePct - 1)),
         });
 
-        if (!(sized.qty > 0)) {
-          skipReasons.push(`${cand.symbol}: computed position size was 0`);
+        if (!sized.exact || !(sized.qty > 0)) {
+          skipReasons.push(
+            sized.warnings[0] ?? `${cand.symbol}: computed position size was 0`,
+          );
+          continue;
+        }
+
+        // Final task-side kill switch check right before invoking execution boundary
+        const finalPreOrderBlock = await repo.isTradingBlocked();
+        if (finalPreOrderBlock.blocked) {
+          tradingBlockedReason = finalPreOrderBlock.reason ?? "Trading is currently paused/blocked";
+          skipReasons.push(tradingBlockedReason);
           continue;
         }
 

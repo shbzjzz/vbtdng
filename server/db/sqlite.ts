@@ -155,6 +155,20 @@ export class D1DatabaseShim implements D1LikeDatabase {
     return { count, duration: Date.now() - t0 };
   }
 
+  async ping(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+    const t0 = Date.now();
+    try {
+      this.db.prepare("SELECT 1").get();
+      return { ok: true, latencyMs: Date.now() - t0 };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: err instanceof Error ? err.message : "SQLite ping failed",
+      };
+    }
+  }
+
   close(): void {
     this.db.close();
   }

@@ -435,3 +435,33 @@ export function gatewayStatus() {
     verify: VERIFY_SOURCES[market] ?? [],
   }));
 }
+
+export function getMarketDataHealth(): {
+  status: "healthy" | "degraded";
+  providers: string[];
+  degradedProviders: string[];
+  cacheEntries: number;
+} {
+  const providers = Array.from(
+    new Set(
+      (Object.keys(DEFAULT_CHAINS) as MarketKind[]).flatMap((m) => getChain(m)),
+    ),
+  );
+  const now = Date.now();
+  const degraded = new Set<string>();
+  for (const [key, ts] of failedAt.entries()) {
+    if (now - ts < BREAKER_MS) {
+      const provider = key.split(":")[0];
+      if (provider && providers.includes(provider)) {
+        degraded.add(provider);
+      }
+    }
+  }
+  const degradedProviders = Array.from(degraded);
+  return {
+    status: degradedProviders.length > 0 ? "degraded" : "healthy",
+    providers,
+    degradedProviders,
+    cacheEntries: cache.size,
+  };
+}

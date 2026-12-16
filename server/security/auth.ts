@@ -22,7 +22,7 @@ const scryptAsync = (
   password: string,
   salt: string | Buffer,
   keylen: number,
-  options?: { N?: number; r?: number; p?: number },
+  options?: { N?: number; r?: number; p?: number; maxmem?: number },
 ): Promise<Buffer> =>
   new Promise((resolve, reject) => {
     const cb = (err: Error | null, derivedKey: Buffer) => {
@@ -37,6 +37,12 @@ const scryptAsync = (
   });
 
 export const MIN_PASSWORD_LENGTH = 12;
+export const SCRYPT_N = 16_384;
+export const SCRYPT_R = 8;
+export const SCRYPT_P = 1;
+export const SCRYPT_KEYLEN = 32;
+export const SCRYPT_MAXMEM = 64 * 1024 * 1024;
+/** Retained for backward-compatible verification of existing PBKDF2 account hashes during migration. */
 export const PBKDF2_ITERATIONS = 150_000;
 export const SESSION_DAYS = 30;
 export const SESSION_IDLE_DAYS = 7;
@@ -256,16 +262,36 @@ export function recordRegisterAttempt(ip: string): void {
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16);
-  const digest = await pbkdf2Async(password, salt, PBKDF2_ITERATIONS, 32, "sha256");
-  return `pbkdf2$sha256$${PBKDF2_ITERATIONS}$${salt.toString("base64")}$${digest.toString("base64")}`;
+  const digest = await scryptAsync(password, salt, SCRYPT_KEYLEN, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    maxmem: SCRYPT_MAXMEM,
+  });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("base64")}$${digest.toString("base64")}`;
 }
 
 export function isLegacyPasswordHash(stored: string | null | undefined): boolean {
-  if (!stored) return true;
-  const parts = stored.split("$");
-  if (parts.length !== 5 || parts[0] !== "pbkdf2" || parts[1] !== "sha256") return true;
-  const iterations = Number(parts[2]);
-  if (!Number.isFinite(iterations) || iterations < PBKDF2_ITERATIONS) return true;
+  if (!stored || typeof stored !== "string") return true;
+  const parts = stored.trim().split("$");
+  // Current canonical policy: scrypt$N$r$p$<base64Salt>$<base64Digest>
+  if (parts.length !== 6 || parts[0] !== "scrypt") return true;
+  const N = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  if (
+    !Number.isInteger(N) ||
+    !Number.isInteger(r) ||
+    !Number.isInteger(p) ||
+    N < SCRYPT_N ||
+    r < SCRYPT_R ||
+    p < SCRYPT_P
+  ) {
+    return true;
+  }
+  const saltBytes = decodeHashBytes(parts[4]);
+  const digestBytes = decodeHashBytes(parts[5]);
+  if (saltBytes.length < 16 || digestBytes.length < SCRYPT_KEYLEN) return true;
   return false;
 }
 
@@ -401,18 +427,22 @@ export async function verifyPassword(
         return actualBuf.length === expected.length && timingSafeEqual(actualBuf, expected);
       }
       if (parts.length === 6) {
-        const N = Number(parts[1]) || 16384;
-        const r = Number(parts[2]) || 8;
-        const p = Number(parts[3]) || 1;
+        const N = Number(parts[1]) || SCRYPT_N;
+        const r = Number(parts[2]) || SCRYPT_R;
+        const p = Number(parts[3]) || SCRYPT_P;
         const expected = decodeHashBytes(parts[5]);
         if (!expected.length) return false;
-        const actualRaw = await scryptAsync(password, parts[4], expected.length, { N, r, p });
-        if (actualRaw.length === expected.length && timingSafeEqual(actualRaw, expected)) {
-          return true;
-        }
+        const opts = { N, r, p, maxmem: Math.max(SCRYPT_MAXMEM, 256 * N * r) };
+        // Try decoded salt bytes first (canonical format), then raw string fallback for legacy 6-part hashes
         const saltBuf = decodeHashBytes(parts[4]);
-        const actualBuf = await scryptAsync(password, saltBuf, expected.length, { N, r, p });
-        return actualBuf.length === expected.length && timingSafeEqual(actualBuf, expected);
+        if (saltBuf.length > 0) {
+          const actualBuf = await scryptAsync(password, saltBuf, expected.length, opts);
+          if (actualBuf.length === expected.length && timingSafeEqual(actualBuf, expected)) {
+            return true;
+          }
+        }
+        const actualRaw = await scryptAsync(password, parts[4], expected.length, opts);
+        return actualRaw.length === expected.length && timingSafeEqual(actualRaw, expected);
       }
     } catch {
       return false;

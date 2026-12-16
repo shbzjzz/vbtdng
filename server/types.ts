@@ -29,9 +29,11 @@ export interface D1Statement {
 
 export interface D1LikeDatabase {
   engine: "postgres" | "sqlite";
+  ready?: boolean;
   prepare(sql: string): D1Statement;
   batch(statements: D1Statement[]): Promise<D1Result[]>;
   exec(sql: string): Promise<{ count: number; duration: number }>;
+  ping?(): Promise<{ ok: boolean; latencyMs: number; error?: string }>;
   close(): Promise<void> | void;
 }
 
@@ -239,6 +241,17 @@ export interface PasswordResetAuditEntry {
   createdAt: number;
 }
 
+export interface SchedulerHealthState {
+  enabled: boolean;
+  running: boolean;
+  intervalMs: number;
+  startedAt: string | null;
+  lastRunAt: string | null;
+  lastSuccessAt: string | null;
+  lastErrorAt: string | null;
+  runCount: number;
+}
+
 export interface ServerEnv {
   DB: D1LikeDatabase;
   VAULT_KEY: string;
@@ -246,4 +259,6 @@ export interface ServerEnv {
   VAULT_ERROR: string | null;
   ALLOWED_ORIGINS?: string;
   DATA_DIR: string;
+  NODE_ENV?: string;
+  SCHEDULER_STATE?: SchedulerHealthState;
 }

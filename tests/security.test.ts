@@ -5,11 +5,17 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServerApp } from "../server/app.ts";
+import { createDatabase, DatabaseStartupError } from "../server/db/factory.ts";
 import { D1DatabaseShim } from "../server/db/sqlite.ts";
+import { createRepo } from "../server/repo.ts";
+import { dispatchNotification } from "../server/alerts/service.ts";
 import {
   clearAuthRateLimiters,
   computeTotpCode,
+  hashPassword,
+  isLegacyPasswordHash,
   sha256Hex,
+  verifyPassword,
 } from "../server/security/auth.ts";
 import {
   configureVaultKey,
@@ -716,12 +722,13 @@ test("legacy scrypt password hashes login and upgrade, Bearer token authenticate
     assert.match(setCookieHeader, /Secure/i);
     assert.match(setCookieHeader, /Partitioned/i);
 
-    // Password hash transparently upgraded to pbkdf2$sha256$150000
+    // Password hash transparently upgraded to canonical scrypt$16384$8$1
     const upgraded = await db
       .prepare("SELECT password_hash FROM users WHERE id = ?")
       .bind("legacy_u1")
       .first<{ password_hash: string }>();
-    assert.ok(upgraded?.password_hash.startsWith("pbkdf2$sha256$150000$"));
+    assert.ok(upgraded?.password_hash.startsWith("scrypt$16384$8$1$"));
+    assert.equal(isLegacyPasswordHash(upgraded?.password_hash ?? ""), false);
 
     // Bearer token authenticates /api/auth/me and protected routes even when browser withholds cookies
     const meBearer = await callApi(baseUrl, "/api/auth/me", {
@@ -1173,4 +1180,283 @@ test("Simplified-UI #22 & Notification Trade: omit passwordHashFormat from users
     await cleanup();
   }
 });
+
+test("Release Gate P0: production startup refuses missing DATABASE_URL and aborts on Postgres init failure without SQLite fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vibe-db-guard-"));
+  let sqliteCalled = false;
+  let pgClosed = false;
+
+  try {
+    // 1. Missing DATABASE_URL in NODE_ENV=production MUST fail fast and NEVER touch SQLite
+    await assert.rejects(
+      () =>
+        createDatabase({
+          nodeEnv: "production",
+          databaseUrl: "",
+          dataDir: dir,
+          createSqlite: (p) => {
+            sqliteCalled = true;
+            return new D1DatabaseShim(p);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof DatabaseStartupError &&
+        err.code === "MISSING_DATABASE_URL" &&
+        /DATABASE_URL/i.test(err.message),
+    );
+    assert.equal(sqliteCalled, false, "production must never fall back to SQLite when DATABASE_URL is missing");
+
+    // 2. Failing Postgres connection/migration in production MUST abort startup & close pool (no SQLite fallback)
+    await assert.rejects(
+      () =>
+        createDatabase({
+          nodeEnv: "production",
+          databaseUrl: "postgresql://user:secret@db.example.com:5432/postgres",
+          dataDir: dir,
+          createPostgres: () => ({
+            engine: "postgres",
+            ready: false,
+            prepare() {
+              throw new Error("not ready");
+            },
+            async batch() {
+              return [];
+            },
+            async exec() {
+              return { count: 0, duration: 0 };
+            },
+            async ensureReady() {
+              throw new Error("connection refused");
+            },
+            async close() {
+              pgClosed = true;
+            },
+          }),
+          createSqlite: (p) => {
+            sqliteCalled = true;
+            return new D1DatabaseShim(p);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof DatabaseStartupError &&
+        err.code === "POSTGRES_INIT_FAILED" &&
+        /connection refused/i.test(err.message),
+    );
+    assert.equal(pgClosed, true, "failed Postgres pool must be closed");
+    assert.equal(sqliteCalled, false, "production must never fall back to SQLite on Postgres init failure");
+
+    // 3. Local development without DATABASE_URL still initializes SQLite cleanly
+    const devDb = await createDatabase({
+      nodeEnv: "development",
+      databaseUrl: "",
+      dataDir: dir,
+    });
+    try {
+      assert.equal(devDb.engine, "sqlite");
+      const ping = await devDb.ping?.();
+      assert.equal(ping?.ok, true);
+    } finally {
+      await devDb.close?.();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Release Gate P1: canonical scrypt policy verifies PBKDF2-150k, transparently rehashes once on login, and does not rehash canonical scrypt", async () => {
+  const { pbkdf2Sync, randomBytes } = await import("node:crypto");
+
+  // Direct unit checks on hashPassword / verifyPassword / isLegacyPasswordHash
+  const canonical = await hashPassword("CanonicalPass123!");
+  assert.ok(canonical.startsWith("scrypt$16384$8$1$"));
+  assert.equal(isLegacyPasswordHash(canonical), false);
+  assert.equal(await verifyPassword("CanonicalPass123!", canonical), true);
+  assert.equal(await verifyPassword("WrongPassword123!", canonical), false);
+
+  // Seed an existing PBKDF2-150k user (pre-migration format) and verify login + one-time upgrade
+  const { baseUrl, db, cleanup } = await setupIsolatedServer();
+  try {
+    const salt = randomBytes(16);
+    const derived = pbkdf2Sync("ExistingPbkdf2Pass123!", salt, 150_000, 32, "sha256");
+    const pbkdf2Hash = `pbkdf2$sha256$150000$${salt.toString("base64")}$${derived.toString("base64")}`;
+    assert.equal(isLegacyPasswordHash(pbkdf2Hash), true);
+    assert.equal(await verifyPassword("ExistingPbkdf2Pass123!", pbkdf2Hash), true);
+
+    await db
+      .prepare(
+        "INSERT INTO users (id, username, password_hash, is_owner, mfa_enabled, mfa_recovery_hashes, password_updated_at, created_at) VALUES (?, ?, ?, 1, 0, '[]', ?, ?)",
+      )
+      .bind("pbkdf2_u1", "pbkdf2user", pbkdf2Hash, Date.now() - 86_400_000, Date.now() - 86_400_000)
+      .run();
+
+    // First login verifies PBKDF2 and upgrades stored hash to canonical scrypt
+    const login1 = await callApi(baseUrl, "/api/auth/login", {
+      method: "POST",
+      body: { mode: "login", username: "pbkdf2user", password: "ExistingPbkdf2Pass123!" },
+    });
+    assert.equal(login1.status, 200);
+    assert.equal(login1.body.ok, true);
+
+    const after1 = await db
+      .prepare("SELECT password_hash FROM users WHERE id = ?")
+      .bind("pbkdf2_u1")
+      .first<{ password_hash: string }>();
+    assert.ok(after1?.password_hash.startsWith("scrypt$16384$8$1$"));
+    assert.equal(isLegacyPasswordHash(after1!.password_hash), false);
+
+    // Second login succeeds and MUST NOT rehash again (hash stays byte-for-byte identical)
+    const login2 = await callApi(baseUrl, "/api/auth/login", {
+      method: "POST",
+      body: { mode: "login", username: "pbkdf2user", password: "ExistingPbkdf2Pass123!" },
+    });
+    assert.equal(login2.status, 200);
+    const after2 = await db
+      .prepare("SELECT password_hash FROM users WHERE id = ?")
+      .bind("pbkdf2_u1")
+      .first<{ password_hash: string }>();
+    assert.equal(after2?.password_hash, after1?.password_hash, "canonical scrypt hash must not be rehashed on subsequent logins");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Release Gate P1: persistent DB-backed alert deduplication prevents duplicate alerts across concurrent multi-instance requests", async () => {
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  try {
+    // Two independent repo instances sharing the same backing database simulate two server replicas
+    const instanceA = createRepo(db, "user_dedup_multi");
+    const instanceB = createRepo(db, "user_dedup_multi");
+
+    const alertPayload = {
+      userId: "user_dedup_multi",
+      category: "paper_fill" as const,
+      title: "Filled BUY EURUSD=X @ 1.1000",
+      body: "0.50 lots · SL 1.0950 · TP 1.1100",
+      refId: "ord_multi_1",
+      dedupWindowMs: 60_000,
+    };
+
+    const [resA, resB] = await Promise.all([
+      dispatchNotification(instanceA, alertPayload),
+      dispatchNotification(instanceB, alertPayload),
+    ]);
+
+    const sentCount = [resA, resB].filter((r) => r.sent).length;
+    const dedupedCount = [resA, resB].filter((r) => r.skippedReason === "deduplicated").length;
+    assert.equal(sentCount, 1, "exactly one instance should deliver the alert");
+    assert.equal(dedupedCount, 1, "second concurrent instance must be deduplicated by DB constraint");
+
+    const rows = await instanceA.listNotifications(20);
+    assert.equal(rows.length, 1);
+
+    // Expire the dedup key in DB -> subsequent alert is permitted again
+    await db
+      .prepare("UPDATE notification_dedup SET expires_at = ?")
+      .bind(Date.now() - 1000)
+      .run();
+    const resAfterExpiry = await dispatchNotification(instanceB, alertPayload);
+    assert.equal(resAfterExpiry.sent, true);
+    const rowsAfter = await instanceA.listNotifications(20);
+    assert.equal(rowsAfter.length, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test("Release Gate P1: public liveness (/health) and readiness (/ready, /api/health) expose safe telemetry and return 503 on failed production DB", async () => {
+  const { baseUrl, key, cleanup } = await setupIsolatedServer();
+  try {
+    const live = await callApi(baseUrl, "/health");
+    assert.equal(live.status, 200);
+    assert.equal(live.body.status, "ok");
+    assert.equal(live.body.alive, true);
+
+    const ready = await callApi(baseUrl, "/ready");
+    assert.equal(ready.status, 200);
+    assert.equal(ready.body.ready, true);
+    assert.equal(ready.body.database.connected, true);
+    assert.equal(ready.body.database.type, "sqlite");
+    assert.equal(ready.body.vault.status, "ready");
+    assert.ok(ready.body.marketData && typeof ready.body.marketData.status === "string");
+    assert.ok(ready.body.scheduler && typeof ready.body.scheduler.enabled === "boolean");
+
+    // Must never leak vault key or credentials
+    const rawReady = JSON.stringify(ready.body);
+    assert.equal(rawReady.includes(key), false);
+    assert.doesNotMatch(rawReady, /postgres(ql)?:\/\/|password|secret/i);
+  } finally {
+    await cleanup();
+  }
+
+  // Simulate a failed PostgreSQL connection in production: /health stays 200, /ready & /api/health return 503
+  const dir = mkdtempSync(join(tmpdir(), "vibe-health-503-"));
+  const secretConnUrl = "postgresql://admin:SuperSecretDbPass99@db.internal:5432/prod";
+  const brokenProdDb = {
+    engine: "postgres" as const,
+    ready: false,
+    prepare() {
+      throw new Error(`FATAL connect ${secretConnUrl}`);
+    },
+    async batch() {
+      return [];
+    },
+    async exec() {
+      return { count: 0, duration: 0 };
+    },
+    async close() {},
+    async ping() {
+      return { ok: false, latencyMs: 12 };
+    },
+  };
+  const app = createServerApp({
+    DB: brokenProdDb,
+    DATA_DIR: dir,
+    NODE_ENV: "production",
+    VAULT_KEY: "",
+    VAULT_STATUS: "ready",
+    VAULT_ERROR: null,
+    SCHEDULER_STATE: {
+      enabled: true,
+      running: false,
+      intervalMs: 60_000,
+      startedAt: new Date().toISOString(),
+      lastRunAt: null,
+      lastSuccessAt: null,
+      lastErrorAt: null,
+      runCount: 0,
+    },
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  const brokenUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Liveness still returns 200 (process is running)
+    const liveRes = await callApi(brokenUrl, "/health");
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.body.alive, true);
+
+    // Readiness endpoints return 503 and never leak DB connection string
+    for (const path of ["/ready", "/api/ready", "/api/health"]) {
+      const r = await callApi(brokenUrl, path);
+      assert.equal(r.status, 503, `${path} must return 503 when production DB is down`);
+      assert.equal(r.body.ready, false);
+      assert.equal(r.body.database.connected, false);
+      assert.equal(r.body.database.type, "postgres");
+      assert.equal(JSON.stringify(r.body).includes("SuperSecretDbPass99"), false);
+      assert.equal(JSON.stringify(r.body).includes("db.internal"), false);
+    }
+
+    // Protected API route returns 503 without leaking raw error details
+    const apiRes = await callApi(brokenUrl, "/api/signals");
+    assert.equal(apiRes.status, 503);
+    assert.equal(JSON.stringify(apiRes.body).includes("SuperSecretDbPass99"), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
