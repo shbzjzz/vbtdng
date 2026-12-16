@@ -36,6 +36,70 @@ export interface NewsConflictSummary {
   summary: string;
 }
 
+export type CalendarAvailabilityStatus =
+  | "available"
+  | "unavailable"
+  | "error"
+  | "incomplete";
+
+const VALID_CALENDAR_IMPACTS = new Set<CalendarEvent["impact"]>([
+  "High",
+  "Medium",
+  "Low",
+  "Holiday",
+]);
+
+export function validateCalendarEventsPayload(raw: unknown): {
+  valid: boolean;
+  events: CalendarEvent[];
+  reason?: string;
+} {
+  if (!Array.isArray(raw)) {
+    return {
+      valid: false,
+      events: [],
+      reason: "Economic calendar payload is missing or not an array.",
+    };
+  }
+  const validated: CalendarEvent[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") {
+      return {
+        valid: false,
+        events: [],
+        reason: `Economic calendar entry at index ${i} is malformed.`,
+      };
+    }
+    const rec = item as Partial<CalendarEvent>;
+    if (
+      typeof rec.time !== "string" ||
+      rec.time.trim().length === 0 ||
+      typeof rec.currency !== "string" ||
+      rec.currency.trim().length === 0 ||
+      typeof rec.title !== "string" ||
+      rec.title.trim().length === 0 ||
+      typeof rec.impact !== "string" ||
+      !VALID_CALENDAR_IMPACTS.has(rec.impact as CalendarEvent["impact"])
+    ) {
+      return {
+        valid: false,
+        events: [],
+        reason: `Economic calendar entry at index ${i} is incomplete or missing required fields.`,
+      };
+    }
+    validated.push({
+      time: rec.time,
+      currency: rec.currency,
+      impact: rec.impact as CalendarEvent["impact"],
+      title: rec.title,
+      forecast: rec.forecast,
+      previous: rec.previous,
+    });
+  }
+  return { valid: true, events: validated };
+}
+
 export interface SentimentResult {
   score: number;
   label: "bullish" | "bearish" | "neutral";
@@ -47,6 +111,9 @@ export interface SentimentResult {
   buzzCount: number;
   events: CalendarEvent[];
   upcomingHighImpact: CalendarEvent[];
+  calendarAvailable: boolean;
+  calendarStatus: CalendarAvailabilityStatus;
+  calendarError?: string | null;
   eventRisk: "high" | "medium" | "low";
   eventRiskGate: EventRiskGate;
   newsConflict: NewsConflictSummary;
@@ -801,18 +868,28 @@ export async function fetchEconomicCalendar(): Promise<CalendarEvent[]> {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`forexfactory ${res.status}`);
-  const raw = (await res.json()) as Array<Record<string, string>>;
-  const events: CalendarEvent[] = raw.map((e) => ({
-    time: String(e.date || ""),
-    currency: sanitizeUntrustedText(String(e.country || ""), 12),
-    impact: eimpact(String(e.impact || "")),
-    title: sanitizeUntrustedText(String(e.title || ""), 180),
-    forecast: e.forecast ? sanitizeUntrustedText(String(e.forecast), 40) : undefined,
-    previous: e.previous ? sanitizeUntrustedText(String(e.previous), 40) : undefined,
-  }));
-  calendarCache = { at: Date.now(), events };
-  if (calendarPersister) await calendarPersister(events).catch(() => undefined);
-  return events;
+  const raw = (await res.json()) as unknown;
+  if (!Array.isArray(raw)) {
+    throw new Error("forexfactory incomplete response: expected event array");
+  }
+  const events: CalendarEvent[] = raw.map((entry) => {
+    const e = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+    return {
+      time: String(e.date || ""),
+      currency: sanitizeUntrustedText(String(e.country || ""), 12),
+      impact: eimpact(String(e.impact || "")),
+      title: sanitizeUntrustedText(String(e.title || ""), 180),
+      forecast: e.forecast ? sanitizeUntrustedText(String(e.forecast), 40) : undefined,
+      previous: e.previous ? sanitizeUntrustedText(String(e.previous), 40) : undefined,
+    };
+  });
+  const validated = validateCalendarEventsPayload(events);
+  if (!validated.valid) {
+    throw new Error(`forexfactory incomplete response: ${validated.reason ?? "malformed event"}`);
+  }
+  calendarCache = { at: Date.now(), events: validated.events };
+  if (calendarPersister) await calendarPersister(validated.events).catch(() => undefined);
+  return validated.events;
 }
 
 export function filterEconomicCalendar(
@@ -1020,12 +1097,42 @@ export async function getSentiment(
         ? []
         : [runWebSearch(`${entity.aliases[0]} latest news analysis`, 6)];
 
-    const [headlineLists, webLists, events, fearGreed] = await Promise.all([
+    const [headlineLists, webLists, calendarSettled, fearGreed] = await Promise.all([
       Promise.allSettled(headlineJobs),
       Promise.allSettled(webJobs),
-      fetchEconomicCalendar().catch(() => [] as CalendarEvent[]),
+      fetchEconomicCalendar().then(
+        (value) => ({ status: "fulfilled" as const, value }),
+        (reason) => ({ status: "rejected" as const, reason }),
+      ),
       entity.market === "crypto" ? fetchFearGreed().catch(() => null) : Promise.resolve(null),
     ]);
+
+    let events: CalendarEvent[] = [];
+    let calendarAvailable = false;
+    let calendarStatus: CalendarAvailabilityStatus = "unavailable";
+    let calendarError: string | null = null;
+    if (calendarSettled.status === "rejected") {
+      const msg =
+        calendarSettled.reason instanceof Error
+          ? calendarSettled.reason.message
+          : String(calendarSettled.reason ?? "Economic calendar retrieval failed");
+      calendarAvailable = false;
+      calendarStatus = /incomplete|malformed/i.test(msg) ? "incomplete" : "error";
+      calendarError = msg;
+    } else {
+      const validated = validateCalendarEventsPayload(calendarSettled.value);
+      if (validated.valid) {
+        events = validated.events;
+        calendarAvailable = true;
+        calendarStatus = "available";
+        calendarError = null;
+      } else {
+        events = [];
+        calendarAvailable = false;
+        calendarStatus = "incomplete";
+        calendarError = validated.reason ?? "Economic calendar response was incomplete.";
+      }
+    }
 
   const collected: Array<RssItem & { reliability: number }> = [];
   const seen: string[] = [];
@@ -1163,7 +1270,7 @@ export async function getSentiment(
   if (webLists.some((r) => r.status === "fulfilled" && r.value.length)) {
     sources.push("Gemini web search");
   }
-  sources.push("ForexFactory calendar");
+  if (calendarAvailable) sources.push("ForexFactory calendar");
   if (fearGreed) sources.push("Fear & Greed Index");
 
   const result: SentimentResult = {
@@ -1177,6 +1284,9 @@ export async function getSentiment(
     buzzCount,
     events: events.slice(0, 80),
     upcomingHighImpact: next24h,
+    calendarAvailable,
+    calendarStatus,
+    calendarError,
     eventRisk,
     eventRiskGate,
     newsConflict,

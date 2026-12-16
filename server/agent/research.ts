@@ -11,7 +11,13 @@ import {
   type HistoricalPatternReport,
 } from "../signals/pattern-analog.ts";
 import { classifyMarketRegime, type RegimeClassification } from "../signals/regime.ts";
-import { getSentiment, type EventRiskGate, type SentimentResult } from "../signals/sentiment.ts";
+import {
+  getSentiment,
+  validateCalendarEventsPayload,
+  type CalendarAvailabilityStatus,
+  type EventRiskGate,
+  type SentimentResult,
+} from "../signals/sentiment.ts";
 import { computeContext, TF_PARAMS } from "../signals/setups.ts";
 import { roundTripCost } from "../signals/costs.ts";
 import { getAccountSnapshot } from "../trading/paper.ts";
@@ -698,6 +704,8 @@ export interface EvaluateResearchDecisionInput {
   mtfAlignment: MtfAlignmentReport | null;
   eventGate: EventRiskGate | null;
   calendarAvailable: boolean;
+  calendarStatus?: CalendarAvailabilityStatus;
+  calendarReason?: string | null;
   hasCriticalHistory: boolean;
   missingInformation: string[];
   allowValidatedCounterTrend?: boolean;
@@ -707,22 +715,108 @@ export interface EvaluateResearchDecisionInput {
   maxSpreadPct?: number;
 }
 
+const VALID_EVENT_GATE_LEVELS = new Set([
+  "normal",
+  "caution",
+  "high_risk",
+  "block_new_entry",
+]);
+
+const VALID_REGIME_SUITABILITIES = new Set([
+  "favorable",
+  "neutral",
+  "penalized",
+  "avoid",
+]);
+
+const ACCEPTABLE_MTF_STATES = new Set([
+  "full_alignment",
+  "partial_alignment",
+]);
+
+/**
+ * Strictly validates real economic calendar retrieval and payload integrity.
+ * Never allows a candidate's eventRiskGate or missing/errored/incomplete
+ * calendar payloads to satisfy calendar availability.
+ */
+export function resolveCalendarAvailability(
+  sentiment: SentimentResult | null | undefined,
+): {
+  available: boolean;
+  status: CalendarAvailabilityStatus;
+  reason: string;
+} {
+  if (!sentiment || typeof sentiment !== "object") {
+    return {
+      available: false,
+      status: "unavailable",
+      reason: "Economic calendar and sentiment data are unavailable.",
+    };
+  }
+  if (sentiment.calendarStatus === "error") {
+    return {
+      available: false,
+      status: "error",
+      reason: `Economic calendar retrieval failed (${sentiment.calendarError || "upstream calendar error"}).`,
+    };
+  }
+  if (sentiment.calendarStatus === "incomplete") {
+    return {
+      available: false,
+      status: "incomplete",
+      reason: `Economic calendar response was incomplete or malformed (${sentiment.calendarError || "incomplete payload"}).`,
+    };
+  }
+  if (sentiment.calendarStatus === "unavailable" || sentiment.calendarAvailable !== true) {
+    return {
+      available: false,
+      status: "unavailable",
+      reason: "Economic calendar data is unavailable.",
+    };
+  }
+  const validated = validateCalendarEventsPayload(sentiment.events);
+  if (!validated.valid) {
+    return {
+      available: false,
+      status: "incomplete",
+      reason: validated.reason ?? "Economic calendar payload is incomplete or malformed.",
+    };
+  }
+  return {
+    available: true,
+    status: "available",
+    reason: "Economic calendar retrieved and validated.",
+  };
+}
+
 function deriveNetRiskReward(
   chosen: SignalCandidate | null,
   market: MarketKind,
 ): number | null {
   if (!chosen) return null;
-  if (chosen.netRiskReward != null && Number.isFinite(chosen.netRiskReward)) {
+  // Fail closed if netRiskReward is explicitly provided but malformed (e.g. NaN, Infinity, <= 0)
+  if (chosen.netRiskReward !== undefined && chosen.netRiskReward !== null) {
+    if (
+      typeof chosen.netRiskReward !== "number" ||
+      !Number.isFinite(chosen.netRiskReward) ||
+      chosen.netRiskReward <= 0
+    ) {
+      return null;
+    }
     return chosen.netRiskReward;
   }
   const { entry, stopLoss, takeProfit, direction } = chosen;
   if (
+    typeof entry !== "number" ||
+    typeof stopLoss !== "number" ||
+    typeof takeProfit !== "number" ||
     !Number.isFinite(entry) ||
     !Number.isFinite(stopLoss) ||
     !Number.isFinite(takeProfit) ||
     entry <= 0 ||
     stopLoss <= 0 ||
-    takeProfit <= 0
+    takeProfit <= 0 ||
+    (direction !== "buy" && direction !== "sell")
   ) {
     return null;
   }
@@ -730,10 +824,15 @@ function deriveNetRiskReward(
   const risk = isBuy ? entry - stopLoss : stopLoss - entry;
   const reward = isBuy ? takeProfit - entry : entry - takeProfit;
   if (!(risk > 0) || !(reward > 0)) return null;
-  const costPct =
-    chosen.costPct != null && Number.isFinite(chosen.costPct)
-      ? Math.max(0, chosen.costPct)
-      : roundTripCost(market);
+  let costPct: number;
+  if (chosen.costPct !== undefined && chosen.costPct !== null) {
+    if (typeof chosen.costPct !== "number" || !Number.isFinite(chosen.costPct) || chosen.costPct < 0) {
+      return null;
+    }
+    costPct = chosen.costPct;
+  } else {
+    costPct = roundTripCost(market);
+  }
   const costAbs = entry * costPct;
   const netReward = reward - costAbs;
   const netRisk = risk + costAbs;
@@ -773,7 +872,14 @@ export function evaluateResearchDecision(
   const addGate = (g: ResearchGateResult) => gates.push(g);
 
   // 1. Exact timeframe match (never silently substitute another timeframe)
-  const timeframeMatched = Boolean(chosen && chosen.timeframe === requestedTimeframe);
+  const validRequestedTf =
+    typeof requestedTimeframe === "string" && requestedTimeframe.trim().length > 0;
+  const timeframeMatched = Boolean(
+    validRequestedTf &&
+      chosen &&
+      typeof chosen.timeframe === "string" &&
+      chosen.timeframe === requestedTimeframe,
+  );
   addGate({
     id: "exact_timeframe_match",
     passed: timeframeMatched,
@@ -788,11 +894,16 @@ export function evaluateResearchDecision(
   });
 
   // 2. Critical data availability (live quote + candle history + candidate)
-  const hasQuotePrice = Boolean(quote && Number.isFinite(quote.price) && quote.price > 0);
-  const criticalOk = hasQuotePrice && hasCriticalHistory && chosen != null;
+  const hasQuotePrice = Boolean(
+    quote != null &&
+      typeof quote.price === "number" &&
+      Number.isFinite(quote.price) &&
+      quote.price > 0,
+  );
+  const criticalOk = hasQuotePrice && hasCriticalHistory === true && chosen != null;
   const missingParts: string[] = [];
   if (!hasQuotePrice) missingParts.push("live quote");
-  if (!hasCriticalHistory) missingParts.push(`${requestedTimeframe} candle history`);
+  if (hasCriticalHistory !== true) missingParts.push(`${requestedTimeframe} candle history`);
   if (!chosen) missingParts.push(`${requestedTimeframe} signal analysis`);
   addGate({
     id: "critical_data_available",
@@ -805,27 +916,39 @@ export function evaluateResearchDecision(
       : `Missing critical data: ${missingParts.join(", ")}.`,
   });
 
-  // 3. Quote freshness & market open
+  // 3. Quote freshness & market open (strict fail-closed: undefined stale/marketOpen fails)
   const quoteFresh = Boolean(
     hasQuotePrice &&
-      !quote?.stale &&
-      !chosen?.dataQuality?.stale &&
-      chosen?.marketOpen !== false &&
-      quote?.marketOpen !== false,
+      quote?.stale === false &&
+      quote?.marketOpen === true &&
+      chosen?.dataQuality?.stale !== true &&
+      chosen?.marketOpen !== false,
   );
+  const freshnessObserved = !hasQuotePrice
+    ? "missing_quote"
+    : quote?.stale === undefined || quote?.marketOpen === undefined
+      ? "unknown_freshness_or_session"
+      : quoteFresh
+        ? "fresh_open"
+        : "stale_or_closed";
   addGate({
     id: "quote_freshness",
     passed: quoteFresh,
     blocking: true,
-    observed: quoteFresh ? "fresh_open" : "stale_or_closed",
+    observed: freshnessObserved,
     threshold: "fresh_open",
     reason: quoteFresh
       ? "Live quote is fresh and market session is open."
-      : "Live quote is stale, unavailable, or market session is closed — do not trade.",
+      : freshnessObserved === "unknown_freshness_or_session"
+        ? "Quote freshness or market-open state is missing/unknown — fail-closed, do not trade."
+        : "Live quote is stale, unavailable, or market session is closed — do not trade.",
   });
 
   // 4. Quote verification status
-  const normVerify = String(verifyStatus || "unknown").toLowerCase();
+  const normVerify =
+    typeof verifyStatus === "string" && verifyStatus.trim().length > 0
+      ? verifyStatus.trim().toLowerCase()
+      : "unknown";
   const verifyPassed = ACCEPTABLE_VERIFY_STATUSES.has(normVerify);
   addGate({
     id: "quote_verification",
@@ -838,51 +961,95 @@ export function evaluateResearchDecision(
       : `Quote verification failed or unverified (status: ${normVerify}).`,
   });
 
-  // 5. Spread acceptable
-  const spreadKnown = spreadPct != null && Number.isFinite(spreadPct) && spreadPct >= 0;
-  const spreadPassed = !spreadKnown || (spreadPct as number) <= maxSpreadPct;
+  // 5. Spread acceptable (strict fail-closed: missing, null, NaN, negative, or excessive spread MUST block TRADE)
+  const maxSpreadValid =
+    typeof maxSpreadPct === "number" && Number.isFinite(maxSpreadPct) && maxSpreadPct >= 0;
+  let spreadPassed = false;
+  let spreadObserved: number | string | null = null;
+  let spreadReason: string;
+
+  if (spreadPct === undefined || spreadPct === null) {
+    spreadObserved = null;
+    spreadReason =
+      "Quote spread is missing or unavailable — cannot verify execution cost safety; do not trade.";
+  } else if (typeof spreadPct !== "number" || !Number.isFinite(spreadPct)) {
+    spreadObserved = String(spreadPct);
+    spreadReason = `Quote spread is malformed or non-finite (${String(spreadPct)}) — do not trade.`;
+  } else if (spreadPct < 0) {
+    spreadObserved = spreadPct;
+    spreadReason = `Quote spread is negative (${spreadPct}%) — invalid market quote; do not trade.`;
+  } else if (!maxSpreadValid) {
+    spreadObserved = spreadPct;
+    spreadReason = "Maximum acceptable spread threshold is invalid — fail-closed.";
+  } else if (spreadPct > maxSpreadPct) {
+    spreadObserved = spreadPct;
+    spreadReason = `Quote spread ${spreadPct.toFixed(3)}% exceeds maximum acceptable ${maxSpreadPct.toFixed(2)}% for ${market}.`;
+  } else {
+    spreadPassed = true;
+    spreadObserved = spreadPct;
+    spreadReason = `Quote spread ${spreadPct.toFixed(3)}% is within ${maxSpreadPct.toFixed(2)}% limit.`;
+  }
   addGate({
     id: "spread_acceptable",
     passed: spreadPassed,
     blocking: true,
-    observed: spreadKnown ? spreadPct : null,
-    threshold: maxSpreadPct,
-    reason: spreadPassed
-      ? spreadKnown
-        ? `Quote spread ${(spreadPct as number).toFixed(3)}% is within ${maxSpreadPct.toFixed(2)}% limit.`
-        : "No excessive spread anomaly detected."
-      : `Quote spread ${(spreadPct as number).toFixed(3)}% exceeds maximum acceptable ${maxSpreadPct.toFixed(2)}% for ${market}.`,
+    observed: spreadObserved,
+    threshold: maxSpreadValid ? maxSpreadPct : "invalid",
+    reason: spreadReason,
   });
 
-  // 6. Economic calendar / event-risk data availability
-  const calOk = Boolean(calendarAvailable && eventGate != null);
+  // 6. Economic calendar availability (strictly separate from eventGate; candidate eventRiskGate can NEVER bypass)
+  const calOk = calendarAvailable === true;
+  const calStatusObserved = calOk
+    ? "available"
+    : (input.calendarStatus && input.calendarStatus !== "available"
+        ? input.calendarStatus
+        : "unavailable");
   addGate({
     id: "event_risk_calendar",
     passed: calOk,
     blocking: true,
-    observed: calOk ? "available" : "missing",
+    observed: calStatusObserved,
     threshold: "available",
     reason: calOk
-      ? "Economic calendar and event-risk gate evaluated."
-      : "Economic calendar / event-risk data unavailable — cannot clear scheduled macro event risk.",
+      ? "Economic calendar data retrieved and validated."
+      : input.calendarReason && input.calendarReason.trim().length > 0
+        ? `${input.calendarReason} — cannot clear scheduled macro event risk; protective exits remain unrestricted.`
+        : "Economic calendar data unavailable — cannot clear scheduled macro event risk; protective exits remain unrestricted.",
   });
 
-  // 7. Event-risk entry block (never blocks protective exits)
-  const eventCleared = Boolean(!eventGate?.blocksNewEntry && eventGate?.level !== "block_new_entry");
+  // 7. Event-risk entry block (strict fail-closed: missing or malformed eventGate fails; never blocks protective exits)
+  const eventGateValid = Boolean(
+    eventGate != null &&
+      typeof eventGate === "object" &&
+      typeof eventGate.level === "string" &&
+      VALID_EVENT_GATE_LEVELS.has(eventGate.level) &&
+      typeof eventGate.blocksNewEntry === "boolean",
+  );
+  const eventCleared = Boolean(
+    eventGateValid &&
+      eventGate!.blocksNewEntry === false &&
+      eventGate!.level !== "block_new_entry",
+  );
   addGate({
     id: "event_risk_gate",
     passed: eventCleared,
     blocking: true,
-    observed: eventGate?.level ?? "unavailable",
-    threshold: "not block_new_entry",
-    reason: eventCleared
-      ? `Event-risk gate allows new entries (${eventGate?.level ?? "unknown"}); protective exits remain unrestricted.`
-      : `High-impact scheduled event blocks new entries (${eventGate?.reasons?.join("; ") || eventGate?.nextEventTitle || "imminent release"}); protective exits remain unrestricted.`,
+    observed: eventGateValid ? eventGate!.level : "missing_or_malformed",
+    threshold: "normal|caution|high_risk (blocksNewEntry=false)",
+    reason: !eventGateValid
+      ? "Event-risk gate decision is missing or malformed — cannot confirm macro event clearance; protective exits remain unrestricted."
+      : eventCleared
+        ? `Event-risk gate allows new entries (${eventGate!.level}); protective exits remain unrestricted.`
+        : `High-impact scheduled event blocks new entries (${eventGate!.reasons?.join("; ") || eventGate!.nextEventTitle || "imminent release"}); protective exits remain unrestricted.`,
   });
 
   // 8. Directional setup present
   const hasDirection = Boolean(
-    chosen && (chosen.direction === "buy" || chosen.direction === "sell"),
+    chosen &&
+      (chosen.direction === "buy" || chosen.direction === "sell") &&
+      typeof chosen.setup === "string" &&
+      chosen.setup.trim().length > 0,
   );
   addGate({
     id: "directional_setup",
@@ -891,12 +1058,17 @@ export function evaluateResearchDecision(
     observed: chosen?.direction ?? "neutral",
     threshold: "buy|sell",
     reason: hasDirection
-      ? `Directional setup identified (${chosen!.direction.toUpperCase()} ${chosen!.setup ?? "signal"}).`
+      ? `Directional setup identified (${chosen!.direction.toUpperCase()} ${chosen!.setup}).`
       : "No directional buy/sell setup present.",
   });
 
   // 9. Grade qualification (A or B required for TRADE)
-  const gradeAB = Boolean(chosen && (chosen.grade === "A" || chosen.grade === "B"));
+  const gradeAB = Boolean(
+    chosen &&
+      (chosen.grade === "A" || chosen.grade === "B") &&
+      typeof chosen.qualityScore === "number" &&
+      Number.isFinite(chosen.qualityScore),
+  );
   addGate({
     id: "grade_qualification",
     passed: gradeAB,
@@ -908,30 +1080,43 @@ export function evaluateResearchDecision(
       : `Grade ${chosen?.grade ?? "D"} does not qualify for TRADE (requires Grade A or B).`,
   });
 
-  // 10. Regime suitability
-  const regimeOk = chosen?.regimeSuitability?.suitability !== "avoid";
+  // 10. Regime suitability (strict fail-closed: missing or malformed suitability fails)
+  const regimeSuitabilityVal = chosen?.regimeSuitability?.suitability;
+  const regimeValid =
+    typeof regimeSuitabilityVal === "string" &&
+    VALID_REGIME_SUITABILITIES.has(regimeSuitabilityVal);
+  const regimeOk = regimeValid && regimeSuitabilityVal !== "avoid";
   addGate({
     id: "regime_suitability",
     passed: regimeOk,
     blocking: true,
-    observed: chosen?.regimeSuitability?.suitability ?? "unknown",
-    threshold: "not avoid",
-    reason: regimeOk
-      ? `Regime suitability acceptable (${chosen?.regimeSuitability?.suitability ?? "evaluated"}).`
-      : `Setup is unsuitable in current market regime (${chosen?.regimeSuitability?.reason ?? "avoid"}).`,
+    observed: regimeValid ? regimeSuitabilityVal : "missing_or_malformed",
+    threshold: "favorable|neutral|penalized",
+    reason: !regimeValid
+      ? "Regime suitability evaluation is missing or malformed — fail-closed, do not trade."
+      : regimeOk
+        ? `Regime suitability acceptable (${regimeSuitabilityVal}).`
+        : `Setup is unsuitable in current market regime (${chosen?.regimeSuitability?.reason ?? "avoid"}).`,
   });
 
   // 11-13. Multi-timeframe alignment availability, state, and minimum score
-  const mtfAvailable = mtfAlignment != null;
+  const mtfAvailable = Boolean(
+    mtfAlignment != null &&
+      typeof mtfAlignment === "object" &&
+      typeof mtfAlignment.alignmentState === "string" &&
+      mtfAlignment.alignmentState.trim().length > 0 &&
+      typeof mtfAlignment.alignmentScore === "number" &&
+      Number.isFinite(mtfAlignment.alignmentScore),
+  );
   addGate({
     id: "mtf_availability",
     passed: mtfAvailable,
     blocking: true,
-    observed: mtfAvailable ? "available" : "missing",
+    observed: mtfAvailable ? "available" : "missing_or_malformed",
     threshold: "available",
     reason: mtfAvailable
       ? `Multi-timeframe alignment available (${mtfAlignment!.hierarchy?.higherTf ?? mtfAlignment!.higherTf?.timeframe ?? "HTF"} / ${mtfAlignment!.hierarchy?.middleTf ?? mtfAlignment!.middleTf?.timeframe ?? "MTF"} / ${mtfAlignment!.hierarchy?.executionTf ?? mtfAlignment!.executionTf?.timeframe ?? requestedTimeframe}).`
-      : "Multi-timeframe alignment data is unavailable — cannot confirm higher-timeframe context.",
+      : "Multi-timeframe alignment data is unavailable or malformed — cannot confirm higher-timeframe context.",
   });
 
   const primaryStats =
@@ -940,30 +1125,46 @@ export function evaluateResearchDecision(
     ) ?? null;
 
   const oosStats = primaryStats?.outOfSample ?? null;
-  const oosTrades = oosStats?.trades ?? 0;
+  const oosTradesValid =
+    oosStats != null &&
+    typeof oosStats.trades === "number" &&
+    Number.isFinite(oosStats.trades) &&
+    oosStats.trades >= 0;
+  const oosTrades = oosTradesValid ? oosStats!.trades : 0;
   const oosNetExp: number | null =
-    oosStats && Number.isFinite(oosStats.expectancyR) ? oosStats.expectancyR : null;
+    oosStats != null &&
+    typeof oosStats.expectancyR === "number" &&
+    Number.isFinite(oosStats.expectancyR)
+      ? oosStats.expectancyR
+      : null;
   const costR =
-    chosen?.costR != null && Number.isFinite(chosen.costR)
+    chosen?.costR != null && typeof chosen.costR === "number" && Number.isFinite(chosen.costR)
       ? Math.max(0, chosen.costR)
       : 0;
   const oosGrossExp: number | null =
     oosNetExp != null ? Math.round((oosNetExp + costR) * 1000) / 1000 : null;
 
   const counterTrendExplicitlyValidated = Boolean(
-    input.allowValidatedCounterTrend &&
+    input.allowValidatedCounterTrend === true &&
       chosen?.setup &&
       COUNTER_TREND_PERMITTED_SETUPS.has(chosen.setup) &&
+      oosTradesValid &&
       oosTrades >= minOosTrades &&
       oosNetExp != null &&
       oosNetExp > 0,
   );
 
-  const mtfState = mtfAlignment?.alignmentState ?? null;
+  const mtfState = mtfAvailable ? mtfAlignment!.alignmentState : null;
+  const mtfStateKnown =
+    mtfState != null &&
+    (ACCEPTABLE_MTF_STATES.has(mtfState) ||
+      mtfState === "conflicting" ||
+      mtfState === "counter_trend");
   const mtfStatePassed = Boolean(
     mtfAvailable &&
-      mtfState !== "conflicting" &&
-      (mtfState !== "counter_trend" || counterTrendExplicitlyValidated),
+      mtfState != null &&
+      (ACCEPTABLE_MTF_STATES.has(mtfState) ||
+        (mtfState === "counter_trend" && counterTrendExplicitlyValidated)),
   );
   addGate({
     id: "mtf_alignment_state",
@@ -974,17 +1175,23 @@ export function evaluateResearchDecision(
       ? "full_alignment|partial_alignment|validated_counter_trend"
       : "full_alignment|partial_alignment",
     reason: !mtfAvailable
-      ? "MTF alignment state missing."
-      : mtfState === "conflicting"
-        ? `Conflicting multi-timeframe alignment rejected (${mtfAlignment!.conflictWarnings.join("; ") || mtfAlignment!.summary}).`
-        : mtfState === "counter_trend" && !counterTrendExplicitlyValidated
-          ? `Counter-trend setup against higher timeframe (${mtfAlignment!.higherTf.timeframe} ${mtfAlignment!.higherTf.bias}) rejected without separately validated counter-trend permission.`
-          : `Multi-timeframe alignment state acceptable (${mtfState}).`,
+      ? "MTF alignment state missing or malformed."
+      : !mtfStateKnown
+        ? `Unrecognized MTF alignment state ("${mtfState}") rejected — fail-closed.`
+        : mtfState === "conflicting"
+          ? `Conflicting multi-timeframe alignment rejected (${mtfAlignment!.conflictWarnings.join("; ") || mtfAlignment!.summary}).`
+          : mtfState === "counter_trend" && !counterTrendExplicitlyValidated
+            ? `Counter-trend setup against higher timeframe (${mtfAlignment!.higherTf?.timeframe ?? "HTF"} ${mtfAlignment!.higherTf?.bias ?? "bias"}) rejected without separately validated counter-trend permission.`
+            : `Multi-timeframe alignment state acceptable (${mtfState}).`,
   });
 
-  const mtfScore = mtfAlignment?.alignmentScore ?? null;
+  const mtfScore = mtfAvailable ? mtfAlignment!.alignmentScore : null;
   const mtfScorePassed = Boolean(
-    mtfAvailable && mtfScore != null && mtfScore >= minAlignmentScore,
+    mtfAvailable &&
+      mtfScore != null &&
+      Number.isFinite(mtfScore) &&
+      mtfScore >= minAlignmentScore &&
+      mtfScore <= 100,
   );
   addGate({
     id: "mtf_alignment_score",
@@ -993,23 +1200,25 @@ export function evaluateResearchDecision(
     observed: mtfScore,
     threshold: minAlignmentScore,
     reason: !mtfAvailable
-      ? "MTF alignment score unavailable."
+      ? "MTF alignment score unavailable or malformed."
       : mtfScorePassed
         ? `MTF alignment score ${mtfScore}/100 meets minimum ${minAlignmentScore}/100.`
-        : `MTF alignment score ${mtfScore}/100 is below minimum acceptable ${minAlignmentScore}/100.`,
+        : `MTF alignment score ${mtfScore}/100 is outside acceptable range (${minAlignmentScore}..100).`,
   });
 
   // 14-16. Historical OOS evidence, sample size, and net expectancy after costs
-  const hasOosEvidence = Boolean(primaryStats != null && oosStats != null);
+  const hasOosEvidence = Boolean(
+    primaryStats != null && oosStats != null && oosTradesValid && oosNetExp != null,
+  );
   addGate({
     id: "historical_oos_evidence",
     passed: hasOosEvidence,
     blocking: true,
-    observed: hasOosEvidence ? "present" : "missing",
+    observed: hasOosEvidence ? "present" : "missing_or_malformed",
     threshold: "present",
     reason: hasOosEvidence
       ? `Historical out-of-sample replay evidence found for setup "${chosen?.setup}".`
-      : "Valid historical out-of-sample evidence for the selected setup is missing.",
+      : "Valid historical out-of-sample evidence for the selected setup is missing or malformed.",
   });
 
   const oosSamplePassed = hasOosEvidence && oosTrades >= minOosTrades;
@@ -1017,19 +1226,26 @@ export function evaluateResearchDecision(
     id: "oos_sample_size",
     passed: oosSamplePassed,
     blocking: true,
-    observed: oosTrades,
+    observed: oosTradesValid ? oosTrades : null,
     threshold: minOosTrades,
     reason: oosSamplePassed
       ? `Resolved OOS sample (${oosTrades} trades) meets minimum threshold (${minOosTrades}).`
       : `Insufficient resolved OOS sample (${oosTrades}/${minOosTrades} trades) for a TRADE verdict.`,
   });
 
-  // Check both OOS net expectancy AND candidate net edgeR (after costs)
-  const candidateNetEdge = chosen?.edgeR != null && Number.isFinite(chosen.edgeR) ? chosen.edgeR : null;
+  // Strict fail-closed: BOTH OOS net expectancy AND candidate net edgeR (after costs) must be finite and > 0
+  const candidateNetEdge =
+    chosen?.edgeR != null &&
+    typeof chosen.edgeR === "number" &&
+    Number.isFinite(chosen.edgeR)
+      ? chosen.edgeR
+      : null;
   const oosNetPositive = Boolean(
-    oosNetExp != null &&
+    hasOosEvidence &&
+      oosNetExp != null &&
       oosNetExp > 0 &&
-      (candidateNetEdge == null || candidateNetEdge > 0),
+      candidateNetEdge != null &&
+      candidateNetEdge > 0,
   );
   const netExpObserved =
     oosNetExp != null && candidateNetEdge != null
@@ -1042,12 +1258,14 @@ export function evaluateResearchDecision(
     observed: netExpObserved,
     threshold: "> 0R net",
     reason: oosNetPositive
-      ? `Positive OOS net expectancy after costs (+${oosNetExp!.toFixed(2)}R; gross ${oosGrossExp != null ? `+${oosGrossExp.toFixed(2)}R` : "n/a"}, cost ${costR.toFixed(2)}R).`
+      ? `Positive OOS net expectancy after costs (+${oosNetExp!.toFixed(2)}R; candidate net edge +${candidateNetEdge!.toFixed(2)}R; gross ${oosGrossExp != null ? `+${oosGrossExp.toFixed(2)}R` : "n/a"}, cost ${costR.toFixed(2)}R).`
       : oosNetExp == null
-        ? "Out-of-sample net expectancy is unavailable."
+        ? "Out-of-sample net expectancy is unavailable or non-finite."
         : oosNetExp <= 0
           ? `Out-of-sample net expectancy after costs is non-positive (${oosNetExp.toFixed(2)}R${oosGrossExp != null && oosGrossExp > 0 ? `; gross +${oosGrossExp.toFixed(2)}R eroded by ${costR.toFixed(2)}R costs` : ""}).`
-          : `Candidate net edge after costs is non-positive (${candidateNetEdge!.toFixed(2)}R).`,
+          : candidateNetEdge == null
+            ? "Candidate net edgeR after costs is missing or non-finite — fail-closed."
+            : `Candidate net edge after costs is non-positive (${candidateNetEdge.toFixed(2)}R).`,
   });
 
   // 17. Valid stop-loss and take-profit levels
@@ -1056,12 +1274,15 @@ export function evaluateResearchDecision(
   const tp = chosen?.takeProfit;
   const levelsNumeric = Boolean(
     chosen &&
+      typeof entry === "number" &&
+      typeof sl === "number" &&
+      typeof tp === "number" &&
       Number.isFinite(entry) &&
       Number.isFinite(sl) &&
       Number.isFinite(tp) &&
-      (entry as number) > 0 &&
-      (sl as number) > 0 &&
-      (tp as number) > 0,
+      entry > 0 &&
+      sl > 0 &&
+      tp > 0,
   );
   const levelsOrdered = Boolean(
     levelsNumeric &&
@@ -1083,7 +1304,9 @@ export function evaluateResearchDecision(
 
   // 18. Net reward/risk >= required minimum after costs
   const netRr = deriveNetRiskReward(chosen, market);
-  const netRrPassed = Boolean(levelsOrdered && netRr != null && netRr >= minNetRr);
+  const netRrPassed = Boolean(
+    levelsOrdered && netRr != null && Number.isFinite(netRr) && netRr >= minNetRr,
+  );
   addGate({
     id: "net_risk_reward",
     passed: netRrPassed,
@@ -1092,7 +1315,7 @@ export function evaluateResearchDecision(
     threshold: minNetRr,
     reason: netRrPassed
       ? `Net reward/risk (${netRr!.toFixed(2)}R after costs) meets minimum ${minNetRr.toFixed(2)}R.`
-      : `Net reward/risk (${netRr != null ? `${netRr.toFixed(2)}R` : "unavailable"}) is below required minimum ${minNetRr.toFixed(2)}R after costs.`,
+      : `Net reward/risk (${netRr != null ? `${netRr.toFixed(2)}R` : "unavailable or malformed"}) is below required minimum ${minNetRr.toFixed(2)}R after costs.`,
   });
 
   const failed = gates.filter((g) => !g.passed);
@@ -1109,21 +1332,23 @@ export function evaluateResearchDecision(
     "event_risk_calendar",
     "event_risk_gate",
     "directional_setup",
+    "regime_suitability",
+    "mtf_availability",
+    "historical_oos_evidence",
+    "oos_net_expectancy",
     "stop_and_target_valid",
     "net_risk_reward",
-    "oos_net_expectancy",
-    "regime_suitability",
   ];
 
   const hasHardFailure = hardNoTradeGates.some((id) => failedSet.has(id));
-  const isConflictingMtf = mtfState === "conflicting";
+  const isDisqualifyingMtf = !mtfStateKnown || mtfState === "conflicting";
 
   let verdict: ResearchDecision["verdict"];
   if (failed.length === 0) {
     verdict = "TRADE";
   } else if (
     !hasHardFailure &&
-    !isConflictingMtf &&
+    !isDisqualifyingMtf &&
     chosen != null &&
     (chosen.grade === "A" || chosen.grade === "B" || chosen.grade === "C")
   ) {
@@ -1244,9 +1469,10 @@ export async function runDeepResearchWorkflow(
       quote.marketOpen === false,
   );
   if (!quote) missingInformation.push("Live quote unavailable; cannot anchor actionable trade levels.");
-  const calendarAvailable = Boolean(sentiment && sentiment.eventRiskGate);
+  const calendarCheck = resolveCalendarAvailability(sentiment);
+  const calendarAvailable = calendarCheck.available;
   if (!calendarAvailable) {
-    missingInformation.push("Economic calendar / event-risk data unavailable.");
+    missingInformation.push(calendarCheck.reason);
   }
 
   // Step 6-8: Regime, 3-tier MTF alignment, and OOS exit strategy comparison
@@ -1357,7 +1583,9 @@ export async function runDeepResearchWorkflow(
     spreadPct,
     mtfAlignment: mtfInfo,
     eventGate,
-    calendarAvailable: Boolean(calendarAvailable || chosen?.eventRiskGate != null),
+    calendarAvailable,
+    calendarStatus: calendarCheck.status,
+    calendarReason: calendarCheck.reason,
     hasCriticalHistory,
     missingInformation,
     allowValidatedCounterTrend: options.allowValidatedCounterTrend,
@@ -1468,7 +1696,7 @@ export async function runDeepResearchWorkflow(
     },
     eventRisk: {
       gate: eventGate,
-      calendarAvailable: Boolean(calendarAvailable || chosen?.eventRiskGate != null),
+      calendarAvailable,
       newsLabel: sentiment?.label ?? null,
       newsConflict: sentiment?.newsConflict?.summary ?? null,
       relevantDrivers: sentiment?.relevantDrivers ?? [],

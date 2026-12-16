@@ -80,6 +80,65 @@ test("Supabase/Postgres contract: SQL conversion, TLS config preservation, schem
   assert.ok(USER_SCOPED_TABLES.includes("paper_accounts"));
   assert.ok(USER_SCOPED_TABLES.includes("signals"));
   assert.ok(USER_SCOPED_TABLES.includes("trade_journal"));
+
+  // Verify /health and /ready endpoints consume structured ping() `{ ok, latencyMs }`
+  // and emit `{ ready, database: { connected, type, ready, latencyMs } }` (never legacy `readyBody.ok`)
+  clearAuthRateLimiters();
+  const dir = mkdtempSync(join(tmpdir(), "vbtdng-ready-contract-"));
+  const key = generateVaultKey();
+  configureVaultKey(key, "ready", null);
+  let pingInvoked = false;
+  const mockPgLikeDb = {
+    engine: "postgres" as const,
+    ready: true,
+    async ping() {
+      pingInvoked = true;
+      return { ok: true, latencyMs: 1 };
+    },
+    prepare() {
+      throw new Error("prepare() should not be called by /ready when ping() is implemented");
+    },
+  };
+  const app = createServerApp({
+    DB: mockPgLikeDb as any,
+    DATA_DIR: dir,
+    ALLOWED_ORIGINS: "https://trusted.example",
+    VAULT_KEY: key,
+    VAULT_STATUS: "ready",
+    VAULT_ERROR: null,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const pingRes = await mockPgLikeDb.ping();
+    assert.equal(pingRes.ok, true);
+    assert.equal(typeof pingRes.latencyMs, "number");
+    assert.ok(Number.isFinite(pingRes.latencyMs) && pingRes.latencyMs >= 0);
+
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthBody = (await healthRes.json()) as { status?: string; alive?: boolean };
+    assert.equal(healthBody.status, "ok");
+    assert.equal(healthBody.alive, true);
+
+    pingInvoked = false;
+    const readyRes = await fetch(`http://127.0.0.1:${port}/ready`);
+    assert.equal(readyRes.status, 200);
+    assert.equal(pingInvoked, true, "/ready must invoke db.ping()");
+    const readyBody = (await readyRes.json()) as {
+      ready?: boolean;
+      database?: { connected?: boolean; type?: string; ready?: boolean; latencyMs?: number | null };
+    };
+    assert.equal(readyBody.ready, true);
+    assert.equal(readyBody.database?.connected, true);
+    assert.equal(readyBody.database?.type, "postgres");
+    assert.equal(readyBody.database?.ready, true);
+    assert.equal(readyBody.database?.latencyMs, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -107,66 +166,84 @@ test("Supabase/Postgres live integration: connection, migrations, restart persis
   const testUserId = `pg-integ-user-${Date.now()}`;
   const testUsername = `pg_integ_${Date.now()}`;
   let accountId = "";
-
-  // 1. Connect via PostgresD1Shim & verify idempotent migrations (run twice)
-  const db1 = new PostgresD1Shim(TEST_DATABASE_URL);
-  await db1.ensureReady();
-  await db1.ensureReady();
-  assert.equal(await db1.ping(), true);
-
-  // Verify required tables exist in PostgreSQL catalog
-  const tablesRes = await db1
-    .prepare(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users','paper_accounts','paper_orders','trade_journal','signals','kv_store')",
-    )
-    .all<{ table_name: string }>();
-  const tableSet = new Set(tablesRes.results.map((r) => r.table_name));
-  for (const required of [
-    "users",
-    "paper_accounts",
-    "paper_orders",
-    "trade_journal",
-    "signals",
-    "kv_store",
-  ]) {
-    assert.ok(tableSet.has(required), `Missing required PostgreSQL table: ${required}`);
-  }
-
-  // Seed deterministic FX quotes for repeatable cross-currency valuation
-  clearFxRateCache();
-  const fxPrices: Record<string, number> = {
-    "EURGBP=X": 0.8500,
-    "GBPUSD=X": 1.3000,
-    "USDJPY=X": 150.0,
-  };
-  setPaperProviders({
-    quote: async (sym) => {
-      const p = fxPrices[sym.toUpperCase()];
-      if (p == null) throw new Error(`Missing test quote ${sym}`);
-      return { symbol: sym, price: p, market: "forex", source: "pg-integ" };
-    },
-    clock: (market: MarketKind) => ({
-      market,
-      open: true,
-      phase: "open",
-      label: "Test open",
-      localTime: "12:00",
-      timezone: "UTC",
-    }),
-  });
-  setRiskQuoteProvider(async (sym) => {
-    const p = fxPrices[sym.toUpperCase()];
-    if (p == null) throw new Error(`Missing test FX quote ${sym}`);
-    return { price: p };
-  });
+  let db1: PostgresD1Shim | null = null;
+  let db2: PostgresD1Shim | null = null;
+  let db1Closed = false;
+  let db2Closed = false;
+  let providersOverridden = false;
 
   try {
+    // 1. Connect via PostgresD1Shim & verify idempotent migrations (run twice)
+    db1 = new PostgresD1Shim(TEST_DATABASE_URL);
+    await db1.ensureReady();
+    await db1.ensureReady();
+
+    const pingResult = await db1.ping();
+    assert.equal(
+      pingResult.ok,
+      true,
+      `PostgresD1Shim.ping() must return ok: true (got error=${pingResult.error ?? "none"})`,
+    );
+    assert.equal(typeof pingResult.latencyMs, "number");
+    assert.ok(
+      Number.isFinite(pingResult.latencyMs) && pingResult.latencyMs >= 0,
+      `PostgresD1Shim.ping() must return finite non-negative latencyMs (got ${pingResult.latencyMs})`,
+    );
+
+    // Verify required tables exist in PostgreSQL catalog
+    const tablesRes = await db1
+      .prepare(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users','paper_accounts','paper_orders','trade_journal','signals','settings','kv_cache')",
+      )
+      .all<{ table_name: string }>();
+    const tableSet = new Set(tablesRes.results.map((r) => r.table_name));
+    for (const required of [
+      "users",
+      "paper_accounts",
+      "paper_orders",
+      "trade_journal",
+      "signals",
+      "settings",
+      "kv_cache",
+    ]) {
+      assert.ok(tableSet.has(required), `Missing required PostgreSQL table: ${required}`);
+    }
+
+    // Seed deterministic FX quotes for repeatable cross-currency valuation
+    clearFxRateCache();
+    const fxPrices: Record<string, number> = {
+      "EURGBP=X": 0.8500,
+      "GBPUSD=X": 1.3000,
+      "USDJPY=X": 150.0,
+    };
+    providersOverridden = true;
+    setPaperProviders({
+      quote: async (sym) => {
+        const p = fxPrices[sym.toUpperCase()];
+        if (p == null) throw new Error(`Missing test quote ${sym}`);
+        return { symbol: sym, price: p, market: "forex", source: "pg-integ" };
+      },
+      clock: (market: MarketKind) => ({
+        market,
+        open: true,
+        phase: "open",
+        label: "Test open",
+        localTime: "12:00",
+        timezone: "UTC",
+      }),
+    });
+    setRiskQuoteProvider(async (sym) => {
+      const p = fxPrices[sym.toUpperCase()];
+      if (p == null) throw new Error(`Missing test FX quote ${sym}`);
+      return { price: p };
+    });
+
     // 2. Create isolated user, paper account, FX order history, and persistent monitoring snapshot
     await db1
       .prepare(
-        "INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users (id, username, password_hash, is_owner, created_at) VALUES (?, ?, ?, ?, ?)",
       )
-      .bind(testUserId, testUsername, "test-hash-not-used", "user", Date.now())
+      .bind(testUserId, testUsername, "test-hash-not-used", 0, Date.now())
       .run();
 
     const repo1 = createRepo(db1, testUserId);
@@ -203,10 +280,19 @@ test("Supabase/Postgres live integration: connection, migrations, restart persis
 
     // Close DB pool cleanly to simulate server restart
     await db1.close();
+    db1Closed = true;
 
     // 3. Reconnect fresh PostgresD1Shim after restart & verify all records + FX valuation + monitoring state survived
-    const db2 = new PostgresD1Shim(TEST_DATABASE_URL);
+    db2 = new PostgresD1Shim(TEST_DATABASE_URL);
     await db2.ensureReady();
+    const pingAfterReconnect = await db2.ping();
+    assert.equal(pingAfterReconnect.ok, true);
+    assert.ok(
+      typeof pingAfterReconnect.latencyMs === "number" &&
+        Number.isFinite(pingAfterReconnect.latencyMs) &&
+        pingAfterReconnect.latencyMs >= 0,
+    );
+
     const repo2 = createRepo(db2, testUserId);
 
     const accAfter = await repo2.getAccount(accountId);
@@ -257,10 +343,26 @@ test("Supabase/Postgres live integration: connection, migrations, restart persis
     try {
       const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
       assert.equal(healthRes.status, 200);
+      const healthBody = (await healthRes.json()) as { status?: string; alive?: boolean };
+      assert.equal(healthBody.status, "ok");
+      assert.equal(healthBody.alive, true);
+
       const readyRes = await fetch(`http://127.0.0.1:${port}/ready`);
       assert.equal(readyRes.status, 200);
-      const readyBody = (await readyRes.json()) as { ok: boolean; database?: string };
-      assert.equal(readyBody.ok, true);
+      const readyBody = (await readyRes.json()) as {
+        status?: string;
+        ready?: boolean;
+        database?: { connected?: boolean; type?: string; ready?: boolean; latencyMs?: number | null };
+      };
+      assert.equal(readyBody.ready, true);
+      assert.equal(readyBody.database?.connected, true);
+      assert.equal(readyBody.database?.type, "postgres");
+      assert.equal(readyBody.database?.ready, true);
+      assert.ok(
+        typeof readyBody.database?.latencyMs === "number" &&
+          Number.isFinite(readyBody.database.latencyMs) &&
+          readyBody.database.latencyMs >= 0,
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });
@@ -286,14 +388,23 @@ test("Supabase/Postgres live integration: connection, migrations, restart persis
       stderr += String(d);
     });
     try {
+      type ProdReadyPayload = {
+        ready?: boolean;
+        database?: { connected?: boolean; type?: string; ready?: boolean };
+      };
       let readyOk = false;
+      let prodReadyBody: ProdReadyPayload | null = null;
       for (let i = 0; i < 40; i++) {
         try {
           const h = await fetch(`http://127.0.0.1:${prodPort}/health`);
           const r = await fetch(`http://127.0.0.1:${prodPort}/ready`);
           if (h.status === 200 && r.status === 200) {
-            readyOk = true;
-            break;
+            const parsed = (await r.json()) as ProdReadyPayload;
+            prodReadyBody = parsed;
+            if (parsed.ready === true && parsed.database?.type === "postgres") {
+              readyOk = true;
+              break;
+            }
           }
         } catch {
           // retry until server binds
@@ -305,22 +416,92 @@ test("Supabase/Postgres live integration: connection, migrations, restart persis
         true,
         `Production start command (node server.ts) did not become ready. stderr=${stderr.slice(0, 400)}`,
       );
+      assert.equal(prodReadyBody?.ready, true);
+      assert.equal(prodReadyBody?.database?.connected, true);
+      assert.equal(prodReadyBody?.database?.type, "postgres");
+      assert.equal(prodReadyBody?.database?.ready, true);
     } finally {
       child.kill("SIGTERM");
       await new Promise((r) => setTimeout(r, 200));
       rmSync(prodDir, { recursive: true, force: true });
     }
-
-    // Cleanup ONLY the isolated test user rows created by this test
-    await db2.prepare("DELETE FROM paper_orders WHERE account_id = ?").bind(accountId).run();
-    await db2.prepare("DELETE FROM trade_journal WHERE user_id = ?").bind(testUserId).run();
-    await db2.prepare("DELETE FROM paper_accounts WHERE user_id = ?").bind(testUserId).run();
-    await db2.prepare("DELETE FROM kv_store WHERE key LIKE ?").bind(`%${accountId}%`).run();
-    await db2.prepare("DELETE FROM users WHERE id = ?").bind(testUserId).run();
-    await db2.close();
   } finally {
-    setRiskQuoteProvider((symbol, opts) => getQuote(symbol, opts));
-    setPaperProviders({ clock: marketClock });
-    clearFxRateCache();
+    // Always clean up isolated test rows even if an assertion failed mid-test
+    let cleanupDb: PostgresD1Shim | null = null;
+    let ownsCleanupDb = false;
+    try {
+      if (db2 && !db2Closed) {
+        cleanupDb = db2;
+      } else if (db1 && !db1Closed) {
+        cleanupDb = db1;
+      } else {
+        cleanupDb = new PostgresD1Shim(TEST_DATABASE_URL);
+        ownsCleanupDb = true;
+      }
+      if (accountId) {
+        await cleanupDb
+          .prepare("DELETE FROM paper_protective_orders WHERE account_id = ?")
+          .bind(accountId)
+          .run()
+          .catch(() => undefined);
+        await cleanupDb
+          .prepare("DELETE FROM paper_orders WHERE account_id = ?")
+          .bind(accountId)
+          .run()
+          .catch(() => undefined);
+        await cleanupDb
+          .prepare("DELETE FROM settings WHERE key LIKE ?")
+          .bind(`%${accountId}%`)
+          .run()
+          .catch(() => undefined);
+        await cleanupDb
+          .prepare("DELETE FROM kv_cache WHERE key LIKE ?")
+          .bind(`%${accountId}%`)
+          .run()
+          .catch(() => undefined);
+      }
+      await cleanupDb
+        .prepare("DELETE FROM settings WHERE key LIKE ?")
+        .bind(`%${testUserId}%`)
+        .run()
+        .catch(() => undefined);
+      await cleanupDb
+        .prepare("DELETE FROM kv_cache WHERE key LIKE ?")
+        .bind(`%${testUserId}%`)
+        .run()
+        .catch(() => undefined);
+      await cleanupDb
+        .prepare("DELETE FROM trade_journal WHERE user_id = ?")
+        .bind(testUserId)
+        .run()
+        .catch(() => undefined);
+      await cleanupDb
+        .prepare("DELETE FROM paper_accounts WHERE user_id = ?")
+        .bind(testUserId)
+        .run()
+        .catch(() => undefined);
+      await cleanupDb
+        .prepare("DELETE FROM users WHERE id = ?")
+        .bind(testUserId)
+        .run()
+        .catch(() => undefined);
+    } finally {
+      if (ownsCleanupDb && cleanupDb) {
+        await cleanupDb.close().catch(() => undefined);
+      }
+      if (db1 && !db1Closed) {
+        await db1.close().catch(() => undefined);
+        db1Closed = true;
+      }
+      if (db2 && !db2Closed) {
+        await db2.close().catch(() => undefined);
+        db2Closed = true;
+      }
+      if (providersOverridden) {
+        setRiskQuoteProvider((symbol, opts) => getQuote(symbol, opts));
+        setPaperProviders({ clock: marketClock });
+        clearFxRateCache();
+      }
+    }
   }
 });

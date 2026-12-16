@@ -16,9 +16,11 @@ import {
 } from "../server/trading/paper.ts";
 import {
   evaluateResearchDecision,
+  MAX_SPREAD_PCT_BY_MARKET,
   MIN_MTF_ALIGNMENT_SCORE,
   MIN_NET_RISK_REWARD,
   MIN_TRADE_OOS_TRADES,
+  resolveCalendarAvailability,
   runDeepResearchWorkflow,
   summarizeToolPayload,
   ToolOrchestrator,
@@ -496,6 +498,410 @@ test("P0 Research Gates (13): missing economic calendar data and high-impact eve
   assert.notEqual(highImpactBlock.verdict, "TRADE");
   assert.ok(highImpactBlock.failedGates.includes("event_risk_gate"));
   assert.equal(highImpactBlock.protectiveExitsBlocked, false);
+});
+
+// ---------------------------------------------------------------------------
+// P0 — Spread Gate Strict Fail-Closed Suite (All 7 Required Cases)
+// ---------------------------------------------------------------------------
+
+test("P0 Spread Gate: missing, null, NaN, negative, exact-max, above-max, and valid spreads", () => {
+  const maxForex = MAX_SPREAD_PCT_BY_MARKET.forex; // 0.15%
+
+  // 1) Missing spread (undefined) MUST block TRADE
+  const missingSpread = evaluateResearchDecision(
+    makeValidDecisionInput({
+      market: "forex",
+      spreadPct: undefined as unknown as number | null,
+    }),
+  );
+  assert.equal(missingSpread.verdict, "NO TRADE");
+  assert.ok(missingSpread.failedGates.includes("spread_acceptable"));
+  assert.ok(
+    missingSpread.rejectionReasons.some((r) => /missing|unavailable/i.test(r)),
+    `Expected missing/unavailable spread reason, got: ${missingSpread.rejectionReasons.join(" | ")}`,
+  );
+
+  // 2) null spread MUST block TRADE
+  const nullSpread = evaluateResearchDecision(
+    makeValidDecisionInput({ market: "forex", spreadPct: null }),
+  );
+  assert.equal(nullSpread.verdict, "NO TRADE");
+  assert.ok(nullSpread.failedGates.includes("spread_acceptable"));
+  assert.ok(
+    nullSpread.rejectionReasons.some((r) => /missing|unavailable/i.test(r)),
+    `Expected missing/unavailable spread reason for null, got: ${nullSpread.rejectionReasons.join(" | ")}`,
+  );
+
+  // 3) NaN (and Infinity) spread MUST block TRADE
+  for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const nanSpread = evaluateResearchDecision(
+      makeValidDecisionInput({ market: "forex", spreadPct: badVal }),
+    );
+    assert.equal(nanSpread.verdict, "NO TRADE");
+    assert.ok(nanSpread.failedGates.includes("spread_acceptable"));
+    assert.ok(
+      nanSpread.rejectionReasons.some((r) => /malformed|non-finite/i.test(r)),
+      `Expected malformed/non-finite reason for ${String(badVal)}, got: ${nanSpread.rejectionReasons.join(" | ")}`,
+    );
+  }
+
+  // 4) Negative spread MUST block TRADE
+  const negSpread = evaluateResearchDecision(
+    makeValidDecisionInput({ market: "forex", spreadPct: -0.01 }),
+  );
+  assert.equal(negSpread.verdict, "NO TRADE");
+  assert.ok(negSpread.failedGates.includes("spread_acceptable"));
+  assert.ok(
+    negSpread.rejectionReasons.some((r) => /negative/i.test(r)),
+    `Expected negative spread reason, got: ${negSpread.rejectionReasons.join(" | ")}`,
+  );
+
+  // 5) Spread exactly at permitted maximum MUST pass spread gate and earn TRADE
+  const exactMaxSpread = evaluateResearchDecision(
+    makeValidDecisionInput({ market: "forex", spreadPct: maxForex }),
+  );
+  assert.equal(exactMaxSpread.verdict, "TRADE");
+  assert.equal(exactMaxSpread.failedGates.includes("spread_acceptable"), false);
+
+  // 6) Spread just above permitted maximum MUST block TRADE
+  const aboveMaxSpread = evaluateResearchDecision(
+    makeValidDecisionInput({ market: "forex", spreadPct: maxForex + 0.001 }),
+  );
+  assert.equal(aboveMaxSpread.verdict, "NO TRADE");
+  assert.ok(aboveMaxSpread.failedGates.includes("spread_acceptable"));
+  assert.ok(
+    aboveMaxSpread.rejectionReasons.some((r) => /exceeds maximum/i.test(r)),
+    `Expected exceeds maximum reason, got: ${aboveMaxSpread.rejectionReasons.join(" | ")}`,
+  );
+
+  // 7) Valid spread below maximum MUST pass spread gate and earn TRADE
+  const validSpread = evaluateResearchDecision(
+    makeValidDecisionInput({ market: "forex", spreadPct: 0.02 }),
+  );
+  assert.equal(validSpread.verdict, "TRADE");
+  assert.equal(validSpread.failedGates.includes("spread_acceptable"), false);
+});
+
+// ---------------------------------------------------------------------------
+// P0 — Economic Calendar Availability & Separation Suite (All 6 Required Cases)
+// ---------------------------------------------------------------------------
+
+test("P0 Calendar Gate: cannot be bypassed by candidate eventRiskGate; handles unavailable, error, incomplete, clear, and blocking events", async () => {
+  const buildWorkflowDeps = (sentimentOverride: any, candidateEventGate?: EventRiskGate) => {
+    const candidate = makeValidCandidate({
+      timeframe: "1h",
+      mtfAlignment: makeValidMtf(),
+      dataQuality: {
+        status: "verified",
+        stale: false,
+        spreadPct: 0.02,
+        bars: 200,
+        quoteLagSec: 2,
+      } as any,
+      marketOpen: true,
+      eventRiskGate: candidateEventGate,
+    } as any);
+
+    return {
+      analyzeDeepMtf: async () => ({
+        symbol: "EURUSD=X",
+        market: "forex",
+        quote: {
+          symbol: "EURUSD=X",
+          market: "forex",
+          price: 1.1000,
+          asOf: new Date().toISOString(),
+          source: "mock",
+          lagSec: 2,
+          stale: false,
+          marketOpen: true,
+        },
+        verify: {
+          status: "verified",
+          spreadPct: 0.02,
+        },
+        sentiment: sentimentOverride,
+        candidates: [candidate],
+        overall: "buy",
+      }) as any,
+      getHistory: async () => ({
+        symbol: "EURUSD=X",
+        market: "forex",
+        interval: "1h",
+        bars: [],
+        source: "mock",
+      }) as any,
+      analyzeHistoricalPattern: async () => {
+        throw new Error("skip 5y");
+      },
+    };
+  };
+
+  // 1) Calendar unavailable + candidate eventRiskGate present -> MUST NOT bypass event_risk_calendar!
+  const case1 = await runDeepResearchWorkflow("EURUSD=X", {
+    timeframe: "1h",
+    deps: buildWorkflowDeps(
+      {
+        calendarAvailable: false,
+        calendarStatus: "unavailable",
+        calendarError: null,
+        events: [],
+        eventRiskGate: makeNormalEventGate(),
+        sources: ["Google News RSS"],
+        matchedCount: 0,
+        score: 0,
+        label: "neutral",
+        relevantDrivers: ["Fed/ECB"],
+      },
+      makeNormalEventGate(), // candidate ALSO has normal eventRiskGate -> MUST NOT bypass!
+    ),
+  });
+  assert.equal(case1.eventRisk.calendarAvailable, false);
+  assert.equal(case1.decision.verdict, "NO TRADE");
+  assert.ok(case1.decision.failedGates.includes("event_risk_calendar"));
+  assert.equal(case1.decision.failedGates.includes("event_risk_gate"), false, "Calendar availability and event risk gate must remain distinct");
+  assert.equal(case1.decision.protectiveExitsBlocked, false);
+  assert.equal(case1.tradePlan.tradeable, false);
+
+  // 2) Calendar unavailable + sentiment completely unavailable (null) -> fails both calendar & event gate
+  const case2 = await runDeepResearchWorkflow("EURUSD=X", {
+    timeframe: "1h",
+    deps: buildWorkflowDeps(null, undefined),
+  });
+  assert.equal(case2.eventRisk.calendarAvailable, false);
+  assert.equal(case2.decision.verdict, "NO TRADE");
+  assert.ok(case2.decision.failedGates.includes("event_risk_calendar"));
+  assert.ok(case2.decision.failedGates.includes("event_risk_gate"));
+  assert.equal(case2.decision.protectiveExitsBlocked, false);
+
+  // 3) Calendar available + no high-impact event -> passes both calendar & event-risk gates and earns TRADE
+  const case3 = await runDeepResearchWorkflow("EURUSD=X", {
+    timeframe: "1h",
+    deps: buildWorkflowDeps({
+      calendarAvailable: true,
+      calendarStatus: "available",
+      calendarError: null,
+      events: [
+        {
+          time: new Date(Date.now() + 24 * 3_600_000).toISOString(),
+          currency: "USD",
+          impact: "Low",
+          title: "Minor housing survey",
+        },
+      ],
+      eventRiskGate: makeNormalEventGate(),
+      sources: ["Google News RSS", "ForexFactory calendar"],
+      matchedCount: 0,
+      score: 0,
+      label: "neutral",
+      relevantDrivers: ["Fed/ECB"],
+    }),
+  });
+  assert.equal(case3.eventRisk.calendarAvailable, true);
+  assert.equal(case3.decision.verdict, "TRADE");
+  assert.equal(case3.decision.failedGates.length, 0);
+  assert.equal(case3.decision.protectiveExitsBlocked, false);
+  assert.equal(case3.tradePlan.tradeable, true);
+
+  // 4) Calendar available + imminent high-impact event -> passes calendar gate, fails event_risk_gate, exits unrestricted
+  const case4 = await runDeepResearchWorkflow("EURUSD=X", {
+    timeframe: "1h",
+    deps: buildWorkflowDeps({
+      calendarAvailable: true,
+      calendarStatus: "available",
+      calendarError: null,
+      events: [
+        {
+          time: new Date(Date.now() + 15 * 60_000).toISOString(),
+          currency: "USD",
+          impact: "High",
+          title: "US CPI m/m",
+        },
+      ],
+      eventRiskGate: makeNormalEventGate({
+        level: "block_new_entry",
+        blocksNewEntry: true,
+        blocksProtectiveExits: false,
+        reasons: ["US CPI m/m in 15m"],
+      }),
+      sources: ["Google News RSS", "ForexFactory calendar"],
+      matchedCount: 0,
+      score: 0,
+      label: "neutral",
+      relevantDrivers: ["Fed/ECB"],
+    }),
+  });
+  assert.equal(case4.eventRisk.calendarAvailable, true);
+  assert.equal(case4.decision.verdict, "NO TRADE");
+  assert.equal(case4.decision.failedGates.includes("event_risk_calendar"), false);
+  assert.ok(case4.decision.failedGates.includes("event_risk_gate"));
+  assert.equal(case4.decision.protectiveExitsBlocked, false);
+
+  // 5) Calendar retrieval error -> blocks TRADE on event_risk_calendar even when candidate has eventRiskGate
+  const case5 = await runDeepResearchWorkflow("EURUSD=X", {
+    timeframe: "1h",
+    deps: buildWorkflowDeps(
+      {
+        calendarAvailable: false,
+        calendarStatus: "error",
+        calendarError: "forexfactory 503",
+        events: [],
+        eventRiskGate: makeNormalEventGate(),
+        sources: ["Google News RSS"],
+        matchedCount: 0,
+        score: 0,
+        label: "neutral",
+        relevantDrivers: ["Fed/ECB"],
+      },
+      makeNormalEventGate(),
+    ),
+  });
+  assert.equal(case5.eventRisk.calendarAvailable, false);
+  assert.equal(case5.decision.verdict, "NO TRADE");
+  assert.ok(case5.decision.failedGates.includes("event_risk_calendar"));
+  assert.ok(
+    case5.decision.rejectionReasons.some((r) => /forexfactory 503|retrieval failed/i.test(r)),
+  );
+  assert.equal(case5.decision.protectiveExitsBlocked, false);
+
+  // 6) Incomplete / malformed calendar response -> blocks TRADE on event_risk_calendar
+  const incompleteStatus = resolveCalendarAvailability({
+    calendarAvailable: true,
+    calendarStatus: "available",
+    events: [{ time: "", currency: "USD", impact: "High", title: "" }] as any,
+  } as any);
+  assert.equal(incompleteStatus.available, false);
+  assert.equal(incompleteStatus.status, "incomplete");
+
+  const case6 = await runDeepResearchWorkflow("EURUSD=X", {
+    timeframe: "1h",
+    deps: buildWorkflowDeps(
+      {
+        calendarAvailable: true,
+        calendarStatus: "available",
+        calendarError: null,
+        events: "not-an-array" as any, // corrupted/incomplete response
+        eventRiskGate: makeNormalEventGate(),
+        sources: ["Google News RSS"],
+        matchedCount: 0,
+        score: 0,
+        label: "neutral",
+        relevantDrivers: ["Fed/ECB"],
+      },
+      makeNormalEventGate(),
+    ),
+  });
+  assert.equal(case6.eventRisk.calendarAvailable, false);
+  assert.equal(case6.decision.verdict, "NO TRADE");
+  assert.ok(case6.decision.failedGates.includes("event_risk_calendar"));
+  assert.equal(case6.decision.protectiveExitsBlocked, false);
+});
+
+// ---------------------------------------------------------------------------
+// P0 — Fail-Open Gate Audit Regression Suite (All Remaining Blocking Gates)
+// ---------------------------------------------------------------------------
+
+test("P0 Fail-Open Gate Audit: undefined, null, NaN, and malformed inputs fail closed across every blocking gate; WATCHLIST vs NO TRADE remain distinct", () => {
+  // Gate 3: undefined quote.stale or quote.marketOpen MUST fail closed (not default to fresh/open!)
+  const missingStaleFlag = evaluateResearchDecision(
+    makeValidDecisionInput({ quote: { price: 1.1000, marketOpen: true } }),
+  );
+  assert.equal(missingStaleFlag.verdict, "NO TRADE");
+  assert.ok(missingStaleFlag.failedGates.includes("quote_freshness"));
+
+  const missingOpenFlag = evaluateResearchDecision(
+    makeValidDecisionInput({ quote: { price: 1.1000, stale: false } }),
+  );
+  assert.equal(missingOpenFlag.verdict, "NO TRADE");
+  assert.ok(missingOpenFlag.failedGates.includes("quote_freshness"));
+
+  // Gate 7: null or malformed eventGate MUST fail closed even if calendarAvailable=true
+  const nullEventGate = evaluateResearchDecision(
+    makeValidDecisionInput({ calendarAvailable: true, eventGate: null }),
+  );
+  assert.equal(nullEventGate.verdict, "NO TRADE");
+  assert.ok(nullEventGate.failedGates.includes("event_risk_gate"));
+  assert.equal(nullEventGate.protectiveExitsBlocked, false);
+
+  const malformedEventGate = evaluateResearchDecision(
+    makeValidDecisionInput({
+      calendarAvailable: true,
+      eventGate: { level: "unknown_level", blocksNewEntry: false } as any,
+    }),
+  );
+  assert.equal(malformedEventGate.verdict, "NO TRADE");
+  assert.ok(malformedEventGate.failedGates.includes("event_risk_gate"));
+
+  // Gate 10: missing or malformed regimeSuitability MUST fail closed
+  const missingRegime = evaluateResearchDecision(
+    makeValidDecisionInput({
+      chosen: makeValidCandidate({ regimeSuitability: undefined }),
+    }),
+  );
+  assert.equal(missingRegime.verdict, "NO TRADE");
+  assert.ok(missingRegime.failedGates.includes("regime_suitability"));
+
+  // Gate 11-13: unknown MTF alignmentState or NaN alignmentScore MUST fail closed
+  const unknownMtfState = evaluateResearchDecision(
+    makeValidDecisionInput({
+      mtfAlignment: makeValidMtf({ alignmentState: "unknown_state" as any }),
+    }),
+  );
+  assert.equal(unknownMtfState.verdict, "NO TRADE");
+  assert.ok(unknownMtfState.failedGates.includes("mtf_alignment_state"));
+
+  const nanMtfScore = evaluateResearchDecision(
+    makeValidDecisionInput({
+      mtfAlignment: makeValidMtf({ alignmentScore: Number.NaN }),
+    }),
+  );
+  assert.equal(nanMtfScore.verdict, "NO TRADE");
+  assert.ok(nanMtfScore.failedGates.includes("mtf_availability"));
+  assert.ok(nanMtfScore.failedGates.includes("mtf_alignment_score"));
+
+  // Gate 14 & 16: missing/NaN candidate edgeR or NaN OOS expectancy MUST fail closed
+  const missingEdgeR = evaluateResearchDecision(
+    makeValidDecisionInput({
+      chosen: makeValidCandidate({ edgeR: undefined as any }),
+    }),
+  );
+  assert.equal(missingEdgeR.verdict, "NO TRADE");
+  assert.ok(missingEdgeR.failedGates.includes("oos_net_expectancy"));
+
+  const nanEdgeR = evaluateResearchDecision(
+    makeValidDecisionInput({
+      chosen: makeValidCandidate({ edgeR: Number.NaN }),
+    }),
+  );
+  assert.equal(nanEdgeR.verdict, "NO TRADE");
+  assert.ok(nanEdgeR.failedGates.includes("oos_net_expectancy"));
+
+  // Gate 18: explicit malformed netRiskReward (NaN / negative) MUST fail closed instead of silently recomputing
+  const nanNetRr = evaluateResearchDecision(
+    makeValidDecisionInput({
+      chosen: makeValidCandidate({ netRiskReward: Number.NaN }),
+    }),
+  );
+  assert.equal(nanNetRr.verdict, "NO TRADE");
+  assert.ok(nanNetRr.failedGates.includes("net_risk_reward"));
+
+  // WATCHLIST vs NO TRADE distinction:
+  // Grade C with all hard data/spread/calendar/MTF/OOS/levels/RR gates passing -> WATCHLIST
+  const gradeCWatchlist = evaluateResearchDecision(
+    makeValidDecisionInput({
+      chosen: makeValidCandidate({ grade: "C", qualityScore: 68 }),
+    }),
+  );
+  assert.equal(gradeCWatchlist.verdict, "WATCHLIST");
+  assert.deepEqual(gradeCWatchlist.failedGates, ["grade_qualification"]);
+  assert.equal(gradeCWatchlist.direction, "buy");
+
+  // Missing MTF availability MUST be NO TRADE (never WATCHLIST)
+  const missingMtfNoTrade = evaluateResearchDecision(
+    makeValidDecisionInput({ mtfAlignment: null }),
+  );
+  assert.equal(missingMtfNoTrade.verdict, "NO TRADE");
+  assert.equal(missingMtfNoTrade.direction, "neutral");
 });
 
 // ---------------------------------------------------------------------------
