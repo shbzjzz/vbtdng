@@ -1,9 +1,11 @@
 import { dispatchNotification } from "../alerts/service.ts";
 import { intervalMs } from "../market/time.ts";
 import type { AppRepo } from "../repo.ts";
+import { calculatePositionSize } from "../risk/manager.ts";
+import { getAccountSnapshot, placePaperOrder } from "../trading/paper.ts";
 import type { CandleBar, Grade } from "../types.ts";
 import { roundTripCost } from "./costs.ts";
-import { analyzeSymbol } from "./engine.ts";
+import { analyzeSymbol, type SignalCandidate } from "./engine.ts";
 import { describeTradePlan } from "./plan.ts";
 import { TF_PARAMS } from "./setups.ts";
 
@@ -207,7 +209,12 @@ function wilsonLower2(wins: number, n: number, z = 1.96): number | null {
   return Math.max(0, (centre - margin) / denom);
 }
 
-type ResolvedSignalRow = Awaited<ReturnType<AppRepo["resolvedSignals"]>>[number];
+type ResolvedSignalRow = Omit<
+  Awaited<ReturnType<AppRepo["resolvedSignals"]>>[number],
+  "pattern5y"
+> & {
+  pattern5y?: { state?: string; timeframeEligible?: boolean; gateVersion?: string | null } | null;
+};
 
 function bucketStats(rows: ResolvedSignalRow[]) {
   const uniqueMap = new Map<string, ResolvedSignalRow>();
@@ -260,6 +267,10 @@ export function computeSignalStats(
   rows: ResolvedSignalRow[],
   openCount: number,
   now = Date.now(),
+  options?: {
+    preFixShadowSnapshots?: number;
+    postFixShadowSnapshots?: number;
+  },
 ) {
   const deduped = [...new Map(rows.map((r) => [r.id, r])).values()];
   const at = (r: ResolvedSignalRow) => r.exitTs ?? r.createdAt;
@@ -301,6 +312,54 @@ export function computeSignalStats(
     createdAt,
   });
   const stats = bucketStats(deduped);
+
+  const agreementBucketOf = (
+    r: ResolvedSignalRow,
+  ): "confirmed" | "contradicts" | "neutral" | "stale" | "preFix" | "untracked" => {
+    const p5 = (r as { pattern5y?: { state?: string; gateVersion?: string | null } | null }).pattern5y;
+    const st = p5?.state;
+    if (st === "confirmed" || st === "contradicts" || st === "neutral" || st === "stale") {
+      // Exclude pre-fix rows (logged before the quote-only freshness gate fix) from post-fix evaluation!
+      if (p5?.gateVersion !== "v2_quote_only") {
+        return "preFix";
+      }
+      return st;
+    }
+    return "untracked";
+  };
+
+  const buildPatternBreakdown = (subset: ResolvedSignalRow[]) => ({
+    confirmed: bucketStats(subset.filter((r) => agreementBucketOf(r) === "confirmed")),
+    contradicts: bucketStats(subset.filter((r) => agreementBucketOf(r) === "contradicts")),
+    neutral: bucketStats(subset.filter((r) => agreementBucketOf(r) === "neutral")),
+    stale: bucketStats(subset.filter((r) => agreementBucketOf(r) === "stale")),
+    preFixExcluded: bucketStats(subset.filter((r) => agreementBucketOf(r) === "preFix")),
+    untracked: bucketStats(subset.filter((r) => agreementBucketOf(r) === "untracked")),
+  });
+
+  const allPatternBreakdown = buildPatternBreakdown(deduped);
+  const abPatternBreakdown = buildPatternBreakdown(
+    deduped.filter((r) => r.grade === "A" || r.grade === "B"),
+  );
+  const minSampleForGradeInfluence = 100;
+  const confirmedResolvedCount = allPatternBreakdown.confirmed.n;
+  const readyForGradeInfluence =
+    confirmedResolvedCount >= minSampleForGradeInfluence &&
+    (allPatternBreakdown.confirmed.netR ?? -999) > (allPatternBreakdown.neutral.netR ?? 0) &&
+    (allPatternBreakdown.confirmed.netR ?? -999) > (allPatternBreakdown.contradicts.netR ?? 0);
+
+  const excludedPreFixSignals = allPatternBreakdown.preFixExcluded.n;
+  const excludedPreFixSnapshots = options?.preFixShadowSnapshots ?? 0;
+  const postFixShadowSnapshots = options?.postFixShadowSnapshots ?? 0;
+  const preFixExclusionNote =
+    excludedPreFixSnapshots > 0 || excludedPreFixSignals > 0
+      ? `${excludedPreFixSnapshots} pre-fix scan snapshot${excludedPreFixSnapshots === 1 ? "" : "s"}${
+          excludedPreFixSignals > 0
+            ? ` and ${excludedPreFixSignals} pre-fix resolved signal${excludedPreFixSignals === 1 ? "" : "s"}`
+            : ""
+        } logged under the old freshness gate are flagged as pre-fix and excluded from post-fix 5Y confirmation counts.`
+      : null;
+
   return {
     ...stats,
     resolved: stats.n,
@@ -314,6 +373,19 @@ export function computeSignalStats(
     byTimeframe: groupBy(deduped, (r) => r.timeframe),
     byGrade: groupBy(deduped, (r) => r.grade ?? "-"),
     byMarket: groupBy(deduped, (r) => r.market),
+    byPattern5y: {
+      all: allPatternBreakdown,
+      gradeAB: abPatternBreakdown,
+      minSampleForGradeInfluence,
+      confirmedResolvedCount,
+      readyForGradeInfluence,
+      excludedPreFixSignals,
+      excludedPreFixSnapshots,
+      postFixShadowSnapshots,
+      preFixExclusionNote,
+      methodNote:
+        "Shadow logging only — until post-fix 5Y-confirmed signals demonstrably outperform on 100+ resolved signals, A–D grades stay untouched.",
+    },
     last30d: bucketStats(deduped.filter((r) => at(r) >= now - 30 * 86_400_000)),
     streak: { wins, losses },
     recent: sorted.slice(0, 12).map(pick),
@@ -348,36 +420,241 @@ export function summarizeStats(stats: ReturnType<typeof computeSignalStats>): st
   return parts.join(" · ");
 }
 
-export async function runTaskNow(repo: AppRepo, taskId: string) {
-  const task = await repo.getTask(taskId);
-  if (!task) return { signals: 0, notified: 0, error: "task not found" };
+export interface AutoTradeExecutionRecord {
+  symbol: string;
+  side: "buy" | "sell";
+  grade: Grade;
+  qty: number;
+  entry: number;
+  stopLoss: number;
+  takeProfit: number;
+  accountId: string;
+  accountName: string;
+  orderId?: string;
+  ok: boolean;
+  message: string;
+}
 
+export async function runTaskNow(
+  repo: AppRepo,
+  taskId: string,
+  opts?: {
+    analyzeFn?: (symbol: string, o: { timeframe: string }) => Promise<SignalCandidate | null>;
+  },
+) {
+  const task = await repo.getTask(taskId);
+  if (!task) {
+    return {
+      signals: 0,
+      found: 0,
+      saved: 0,
+      notified: 0,
+      autoTrades: [] as AutoTradeExecutionRecord[],
+      summary: "Task not found",
+      error: "task not found",
+    };
+  }
+
+  const analyze = opts?.analyzeFn ?? ((sym, o) => analyzeSymbol(sym, o));
   let signals = 0;
+  let savedCount = 0;
   let notified = 0;
   let lastError: string | undefined;
+  const autoTrades: AutoTradeExecutionRecord[] = [];
+  const skipReasons: string[] = [];
+
+  // Pre-resolve paper account and limits if auto-trade is enabled
+  let targetAccountId: string | null = null;
+  let targetAccountName = "Paper";
+  let tradingBlockedReason: string | null = null;
+  const maxTrades = task.autoTradeMaxTradesPerRun ?? 1;
+  let tradesExecuted = 0;
+
+  if (task.autoTrade) {
+    const block = await repo.isTradingBlocked();
+    if (block.blocked) {
+      tradingBlockedReason = block.reason ?? "Trading is currently paused/blocked";
+      skipReasons.push(tradingBlockedReason);
+    } else {
+      const accounts = await repo.listAccounts();
+      const chosen =
+        (task.autoTradeAccountId
+          ? accounts.find((a) => a.id === task.autoTradeAccountId)
+          : null) ?? accounts[0];
+      if (chosen) {
+        targetAccountId = chosen.id;
+        targetAccountName = chosen.name;
+      } else {
+        tradingBlockedReason = "No paper account found for auto-trade";
+        skipReasons.push(tradingBlockedReason);
+      }
+    }
+  }
 
   for (const symbol of task.symbols) {
     try {
-      const cand = await analyzeSymbol(symbol, { timeframe: task.timeframe });
+      const cand = await analyze(symbol, { timeframe: task.timeframe });
       if (!cand) continue;
       signals++;
-      if (cand.direction !== "neutral" && cand.strength >= task.minStrength) {
+
+      const isActionableDir = cand.direction === "buy" || cand.direction === "sell";
+      const meetsStrength = cand.strength >= task.minStrength;
+      const isFreshOpen =
+        cand.marketOpen !== false &&
+        !cand.dataQuality?.stale &&
+        !cand.dataQuality?.blockedBy;
+
+      if (isActionableDir && meetsStrength) {
         const saved = await repo.insertSignal({ cand, source: "task", taskId });
-        if (saved.duplicate) continue;
-        const timing = cand.tradePlan ? ` ${describeTradePlan(cand.tradePlan, Date.now())}` : "";
-        const delivered = await dispatchNotification(repo, {
-          userId: repo.userId ?? undefined,
-          category: "signal",
-          grade: cand.grade as Grade,
-          title: `${cand.direction === "buy" ? "BUY" : "SELL"} ${cand.symbol} · ${cand.grade} · Q${cand.qualityScore}`,
-          body: `${cand.timeframe} ${cand.timeHorizon} — entry ${cand.entry}, SL ${cand.stopLoss}, TP ${cand.takeProfit} (R:R ${cand.riskReward}).${timing} ${cand.sentimentSummary}`,
-          refId: saved.id,
+        if (!saved.duplicate) {
+          savedCount++;
+          const timing = cand.tradePlan ? ` ${describeTradePlan(cand.tradePlan, Date.now())}` : "";
+          const delivered = await dispatchNotification(repo, {
+            userId: repo.userId ?? undefined,
+            category: "signal",
+            grade: cand.grade as Grade,
+            title: `${cand.direction === "buy" ? "BUY" : "SELL"} ${cand.symbol} · ${cand.grade} · Q${cand.qualityScore}`,
+            body: `${cand.timeframe} ${cand.timeHorizon} — entry ${cand.entry}, SL ${cand.stopLoss}, TP ${cand.takeProfit} (R:R ${cand.riskReward}).${timing} ${cand.sentimentSummary}`,
+            refId: saved.id,
+          });
+          if (delivered.sent) notified++;
+        }
+      }
+
+      // Paper Auto-Trade execution when enabled on this task
+      if (
+        task.autoTrade &&
+        !tradingBlockedReason &&
+        targetAccountId &&
+        tradesExecuted < maxTrades &&
+        isActionableDir
+      ) {
+        const minGrade = task.autoTradeMinGrade === "A" ? "A" : "B";
+        const gradeOk = minGrade === "A" ? cand.grade === "A" : cand.grade === "A" || cand.grade === "B";
+        const positiveEdge = cand.edgeR != null && Math.round(cand.edgeR * 100) / 100 > 0;
+
+        if (!isFreshOpen) {
+          skipReasons.push(`${cand.symbol}: market closed or stale quote`);
+          continue;
+        }
+        if (!gradeOk || !meetsStrength) {
+          skipReasons.push(`${cand.symbol}: Grade ${cand.grade} (Q${cand.qualityScore}) below threshold ≥${minGrade}`);
+          continue;
+        }
+        if (!positiveEdge) {
+          skipReasons.push(`${cand.symbol}: non-positive expectancy (${cand.edgeR ?? "n/a"}R)`);
+          continue;
+        }
+
+        const snap = await getAccountSnapshot(repo, targetAccountId);
+        if (!snap) continue;
+
+        // Duplicate symbol guard: skip if already holding or pending on this paper account
+        const hasPos = snap.positions.some(
+          (p) => p.symbol.toUpperCase() === cand.symbol.toUpperCase() && Math.abs(p.qty) > 1e-8,
+        );
+        const pendingOrders = await repo.listPendingLimitOrders(targetAccountId);
+        const hasPending = pendingOrders.some(
+          (o) => o.symbol.toUpperCase() === cand.symbol.toUpperCase(),
+        );
+        if (hasPos || hasPending) {
+          skipReasons.push(`${cand.symbol}: already open/pending in ${targetAccountName}`);
+          continue;
+        }
+
+        const limits = await repo.getRiskLimits();
+        const riskPct = Math.max(
+          0.1,
+          Math.min(limits.maxRiskPerTradePct, task.autoTradeRiskPct ?? 1),
+        );
+        const tradeSide: "buy" | "sell" = cand.direction === "buy" ? "buy" : "sell";
+        const sized = await calculatePositionSize({
+          symbol: cand.symbol,
+          side: tradeSide,
+          entry: cand.entry,
+          stopLoss: cand.stopLoss,
+          takeProfit: cand.takeProfit,
+          riskPct,
+          nav: snap.equity || snap.nav,
+          cash: snap.freeMargin || snap.cash,
+          leverageLimit: limits.maxLeverage,
+          maxSymbolExposurePct: Math.min(24, Math.max(1, limits.maxSymbolExposurePct - 1)),
         });
-        if (delivered.sent) notified++;
+
+        if (!(sized.qty > 0)) {
+          skipReasons.push(`${cand.symbol}: computed position size was 0`);
+          continue;
+        }
+
+        const orderRes = await placePaperOrder(repo, {
+          accountId: targetAccountId,
+          symbol: cand.symbol,
+          side: tradeSide,
+          type: "market",
+          qty: sized.qty,
+          stopLoss: cand.stopLoss,
+          takeProfit: cand.takeProfit,
+          allowUnprotected: false,
+          note: `Auto-trade task "${task.name || task.id}" · Grade ${cand.grade} Q${cand.qualityScore} (${cand.timeframe})`,
+          source: "auto_task",
+        });
+
+        autoTrades.push({
+          symbol: cand.symbol,
+          side: tradeSide,
+          grade: cand.grade,
+          qty: sized.qty,
+          entry: orderRes.fill?.price ?? cand.entry,
+          stopLoss: cand.stopLoss,
+          takeProfit: cand.takeProfit,
+          accountId: targetAccountId,
+          accountName: targetAccountName,
+          orderId: orderRes.orderId,
+          ok: orderRes.ok,
+          message: orderRes.message,
+        });
+
+        if (orderRes.ok) {
+          tradesExecuted++;
+          await dispatchNotification(repo, {
+            userId: repo.userId ?? undefined,
+            category: "paper_fill",
+            grade: cand.grade,
+            title: `Auto-Trade: ${cand.direction.toUpperCase()} ${cand.symbol} (${targetAccountName})`,
+            body: `Task "${task.name || task.id}" filled ${sized.qty} @ ${orderRes.fill?.price ?? cand.entry} · SL ${cand.stopLoss} · TP ${cand.takeProfit} (R:R ${cand.riskReward}).`,
+            refId: orderRes.orderId ?? savedIdFallback(task.id, cand.symbol),
+          }).catch(() => null);
+        }
       }
     } catch (e) {
       lastError = e instanceof Error ? e.message : "scan failed";
     }
   }
-  return { signals, notified, error: lastError };
+
+  const filledAuto = autoTrades.filter((t) => t.ok);
+  const summaryParts = [
+    `Scanned ${signals}/${task.symbols.length}`,
+    savedCount > 0 ? `${savedCount} signal(s) saved` : null,
+    task.autoTrade
+      ? filledAuto.length > 0
+        ? `Auto-traded ${filledAuto.length} (${filledAuto.map((t) => `${t.side.toUpperCase()} ${t.symbol}`).join(", ")}) on ${targetAccountName}`
+        : `Auto-trade: 0 placed${skipReasons[0] ? ` (${skipReasons[0]})` : ""}`
+      : null,
+  ].filter(Boolean);
+  const summary = summaryParts.join(" · ");
+  await repo.saveTaskRunSummary(task.id, summary).catch(() => {});
+
+  return {
+    signals,
+    found: signals,
+    saved: savedCount,
+    notified,
+    autoTrades,
+    summary,
+    error: lastError,
+  };
+}
+
+function savedIdFallback(taskId: string, symbol: string): string {
+  return `${taskId}:${symbol}:${Date.now()}`;
 }

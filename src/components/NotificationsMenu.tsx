@@ -1,32 +1,38 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, Trash2, X } from 'lucide-react';
-import { api, fmtRelativeTime } from '../lib/api';
+import { ArrowUpRight, Bell, CheckCheck, RefreshCw, Trash2, X } from 'lucide-react';
+import { api, fmtPrice, fmtRelativeTime } from '../lib/api';
 import { subscribeNotificationsChanged, subscribePortfolioChanged } from '../lib/events';
+import { formatDisplaySymbol } from '../lib/ticket';
 import type { NotificationItem } from '../lib/types';
+import type { TradePrefill } from '../views/AgentView';
 
 interface NotificationsMenuProps {
   onSelectSymbol?: (symbol: string) => void;
+  onOpenTrade?: (prefill: TradePrefill) => void;
 }
 
-export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
+export function NotificationsMenu({ onSelectSymbol, onOpenTrade }: NotificationsMenuProps) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unread, setUnread] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState('');
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   const load = async () => {
     setLoading(true);
+    setError('');
     try {
       const res = await api.listNotifications();
-      setItems(res.notifications || []);
-      setUnread(res.unread || 0);
-    } catch {
-      // ignore transient network failures
+      const list = res.notifications || [];
+      setItems(list);
+      setUnread(typeof res.unread === 'number' ? res.unread : list.filter((n) => !n.read).length);
+      setLoaded(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load notifications');
     } finally {
       setLoading(false);
-      setLoaded(true);
     }
   };
 
@@ -67,16 +73,37 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
     setUnread(0);
   };
 
+  const handleMarkOneRead = (id: string) => {
+    const target = items.find((n) => n.id === id);
+    if (!target || target.read) return;
+    void api.markNotificationsRead([id]).catch(() => {});
+    setItems((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    setUnread((prev) => Math.max(0, prev - 1));
+  };
+
   const handleDelete = async (id?: string) => {
     await api.deleteNotification(id).catch(() => {});
     if (!id) {
       setItems([]);
       setUnread(0);
     } else {
-      setItems((prev) => prev.filter((n) => n.id !== id));
-      void load();
+      setItems((prev) => {
+        const removed = prev.find((n) => n.id === id);
+        if (removed && !removed.read) {
+          setUnread((u) => Math.max(0, u - 1));
+        }
+        return prev.filter((n) => n.id !== id);
+      });
     }
   };
+
+  // Single atomic unread source for both aria-label and visible badge
+  const syncedUnread = loaded ? unread : 0;
+  const buttonAriaLabel = !loaded
+    ? error
+      ? 'Notifications (load error)'
+      : 'Notifications (loading)'
+    : `Notifications (${syncedUnread} unread)`;
 
   return (
     <div className="relative" ref={panelRef}>
@@ -87,13 +114,17 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
           setOpen(next);
           if (next) void load();
         }}
-        aria-label={`Notifications (${unread} unread)`}
+        aria-label={buttonAriaLabel}
+        aria-expanded={open}
         className="relative min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-[#11161D] border border-white/10 hover:border-white/20 text-slate-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
       >
         <Bell className="h-4 w-4 text-slate-300" />
-        {unread > 0 && (
-          <span className="font-mono-num text-[11px] font-semibold text-emerald-400">
-            {unread > 99 ? '99+' : unread}
+        {loaded && syncedUnread > 0 && (
+          <span
+            data-unread-count={syncedUnread}
+            className="font-mono-num text-[11px] font-semibold text-emerald-400"
+          >
+            {syncedUnread > 99 ? '99+' : syncedUnread}
           </span>
         )}
       </button>
@@ -107,8 +138,8 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
           <div className="flex items-center justify-between px-4 py-3 border-b border-white/8">
             <div className="flex items-center gap-2">
               <span className="text-sm font-semibold text-slate-100">Notifications</span>
-              {unread > 0 && (
-                <span className="font-mono-num text-xs text-emerald-400">{unread} new</span>
+              {loaded && syncedUnread > 0 && (
+                <span className="font-mono-num text-xs text-emerald-400">{syncedUnread} new</span>
               )}
             </div>
             <div className="flex items-center gap-1">
@@ -144,8 +175,28 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto scroll-touch divide-y divide-white/6">
-            {(!loaded || loading) && items.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-400">Loading alerts...</div>
+            {!loaded && loading ? (
+              <div className="p-5 space-y-3 animate-pulse" aria-label="Loading notifications">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="space-y-1.5">
+                    <div className="h-3 w-24 rounded bg-white/[0.06]" />
+                    <div className="h-4 w-56 rounded bg-white/[0.08]" />
+                  </div>
+                ))}
+              </div>
+            ) : error && items.length === 0 ? (
+              <div className="p-6 text-center space-y-2.5" role="alert">
+                <p className="text-xs font-medium text-rose-300">Could not load notifications</p>
+                <p className="text-[11px] text-slate-400">{error}</p>
+                <button
+                  type="button"
+                  onClick={() => void load()}
+                  className="h-8 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              </div>
             ) : items.length === 0 ? (
               <div className="p-8 text-center">
                 <p className="text-sm font-medium text-slate-300">No notifications</p>
@@ -155,45 +206,88 @@ export function NotificationsMenu({ onSelectSymbol }: NotificationsMenuProps) {
               </div>
             ) : (
               items.map((item) => {
-                const tag = item.symbol || item.type || item.kind;
+                const displayTag = item.symbol
+                  ? formatDisplaySymbol(item.symbol)
+                  : item.type || item.kind;
+                const setup = item.tradeSetup;
                 return (
                   <div
                     key={item.id}
-                    className={`px-4 py-3 flex items-start justify-between gap-3 transition-colors ${
+                    className={`px-4 py-3 flex items-start justify-between gap-2.5 transition-colors ${
                       item.read ? 'opacity-80' : 'bg-emerald-500/[0.04]'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (item.symbol && onSelectSymbol) {
-                          onSelectSymbol(item.symbol);
-                          setOpen(false);
-                        }
-                      }}
-                      className="text-left min-w-0 flex-1 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2 text-xs text-slate-400">
-                        {!item.read && <span className="text-emerald-400 font-semibold">New</span>}
-                        {tag && (
-                          <span className="font-mono-num font-semibold text-slate-200 uppercase text-[10px]">
-                            {tag}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleMarkOneRead(item.id);
+                          if (item.symbol && onSelectSymbol) {
+                            onSelectSymbol(item.symbol);
+                            setOpen(false);
+                          }
+                        }}
+                        className="text-left w-full cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 text-xs text-slate-400">
+                          {!item.read && <span className="text-emerald-400 font-semibold">New</span>}
+                          {displayTag && (
+                            <span
+                              title={item.symbol || undefined}
+                              className="font-mono-num font-semibold text-slate-200 uppercase text-[10px]"
+                            >
+                              {displayTag}
+                            </span>
+                          )}
+                          {item.createdAt != null && (
+                            <>
+                              <span>·</span>
+                              <span>{fmtRelativeTime(item.createdAt)}</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="text-sm font-medium text-slate-100 mt-0.5 leading-snug">
+                          {item.title}
+                        </div>
+                        {item.body && (
+                          <p className="text-xs text-slate-400 mt-1 line-clamp-2">{item.body}</p>
+                        )}
+                      </button>
+
+                      {setup && onOpenTrade && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="text-[10px] font-mono-num text-slate-400">
+                            <strong className={setup.side === 'buy' ? 'text-emerald-400' : 'text-rose-400'}>
+                              {setup.side.toUpperCase()}
+                            </strong>{' '}
+                            {formatDisplaySymbol(setup.symbol)}
+                            {setup.entry != null ? ` @ ${fmtPrice(setup.entry, setup.symbol)}` : ''}
+                            {setup.stopLoss != null ? ` · SL ${fmtPrice(setup.stopLoss, setup.symbol)}` : ''}
+                            {setup.takeProfit != null ? ` · TP ${fmtPrice(setup.takeProfit, setup.symbol)}` : ''}
                           </span>
-                        )}
-                        {item.createdAt != null && (
-                          <>
-                            <span>·</span>
-                            <span>{fmtRelativeTime(item.createdAt)}</span>
-                          </>
-                        )}
-                      </div>
-                      <div className="text-sm font-medium text-slate-100 mt-0.5 leading-snug">
-                        {item.title}
-                      </div>
-                      {item.body && (
-                        <p className="text-xs text-slate-400 mt-1 line-clamp-2">{item.body}</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleMarkOneRead(item.id);
+                              onOpenTrade({
+                                symbol: setup.symbol,
+                                side: setup.side,
+                                entry: setup.entry ?? undefined,
+                                stopLoss: setup.stopLoss ?? undefined,
+                                takeProfit: setup.takeProfit ?? undefined,
+                                note: item.title,
+                              });
+                              setOpen(false);
+                            }}
+                            className="h-7 px-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            <span>Trade</span>
+                            <ArrowUpRight className="h-3 w-3" />
+                          </button>
+                        </div>
                       )}
-                    </button>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => void handleDelete(item.id)}

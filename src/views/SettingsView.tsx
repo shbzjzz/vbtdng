@@ -91,8 +91,12 @@ export function SettingsView({
   const [vaultLoaded, setVaultLoaded] = useState(false);
   const [rotatedKeyOut, setRotatedKeyOut] = useState('');
 
-  // Notification Preferences
+  // Settings sub-tab navigation (Kill Switch stays pinned above all tabs)
+  const [settingsTab, setSettingsTab] = useState<'trading' | 'security' | 'accounts' | 'notifications'>('trading');
+
+  // Notification Preferences (write-only inputs for Telegram credentials — raw values never rendered in DOM)
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences | null>(null);
+  const [telegramChatIdInput, setTelegramChatIdInput] = useState('');
   const [telegramTokenInput, setTelegramTokenInput] = useState('');
 
   // Broker Connections
@@ -336,14 +340,36 @@ export function SettingsView({
     if (!notifPrefs) return;
     try {
       const res = await api.saveNotificationPrefs({
-        ...notifPrefs,
+        minGrade: notifPrefs.minGrade,
+        quietHoursEnabled: notifPrefs.quietHoursEnabled,
+        quietStartUtc: notifPrefs.quietStartUtc,
+        quietEndUtc: notifPrefs.quietEndUtc,
+        categories: notifPrefs.categories,
+        telegramEnabled: notifPrefs.telegramEnabled,
+        ...(telegramChatIdInput.trim() ? { telegramChatId: telegramChatIdInput.trim() } : {}),
         ...(telegramTokenInput.trim() ? { telegramBotToken: telegramTokenInput.trim() } : {}),
       });
       setNotifPrefs(res.preferences);
+      setTelegramChatIdInput('');
       setTelegramTokenInput('');
       flash('Notification preferences saved.', true);
     } catch (err) {
       flash(err instanceof Error ? err.message : 'Failed to save preferences', false);
+    }
+  };
+
+  const handleClearTelegramField = async (field: 'chatId' | 'botToken') => {
+    if (!notifPrefs) return;
+    try {
+      const res = await api.saveNotificationPrefs({
+        ...(field === 'chatId' ? { clearTelegramChatId: true } : { clearTelegramBotToken: true }),
+      });
+      setNotifPrefs(res.preferences);
+      if (field === 'chatId') setTelegramChatIdInput('');
+      else setTelegramTokenInput('');
+      flash(field === 'chatId' ? 'Saved Telegram Chat ID cleared.' : 'Saved Telegram Bot Token cleared.', true);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Could not clear Telegram setting', false);
     }
   };
 
@@ -382,7 +408,7 @@ export function SettingsView({
         </div>
       )}
 
-      {/* Global Kill Switch & Personal Pause */}
+      {/* Pinned 1-Tap Safety Bar: Global Kill Switch & Personal Pause (always visible) */}
       <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
@@ -472,8 +498,39 @@ export function SettingsView({
         )}
       </section>
 
-      {/* Paper Broker Simulation Profiles (Fees, Spreads, Leverage, Bonus) */}
-      {paperBrokerProfiles.length > 0 && (
+      {/* Clean 4-Tab Settings Navigation */}
+      <div
+        role="tablist"
+        aria-label="Settings sections"
+        className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-[#121821] border border-white/[0.07] w-full sm:w-auto"
+      >
+        {(
+          [
+            { id: 'trading', label: 'Trading & Risk' },
+            { id: 'security', label: 'Security' },
+            { id: 'accounts', label: 'Accounts & Invites' },
+            { id: 'notifications', label: 'Notifications' },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={settingsTab === tab.id}
+            onClick={() => setSettingsTab(tab.id)}
+            className={`min-h-[36px] px-3.5 rounded-lg text-xs font-medium whitespace-nowrap text-center transition-colors cursor-pointer ${
+              settingsTab === tab.id
+                ? 'bg-[#1B2432] text-emerald-400'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* TAB 1: TRADING & RISK — Paper Broker Profiles */}
+      {settingsTab === 'trading' && paperBrokerProfiles.length > 0 && (
         <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-3.5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -549,7 +606,7 @@ export function SettingsView({
       )}
 
       {/* Risk Management Limits */}
-      {riskLimits && (
+      {settingsTab === 'trading' && riskLimits && (
         <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -653,7 +710,8 @@ export function SettingsView({
         </section>
       )}
 
-      {/* Account Security, Password, MFA & Sessions */}
+      {/* TAB 2: SECURITY — Account Security, Password, MFA & Sessions */}
+      {settingsTab === 'security' && (
       <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -900,14 +958,16 @@ export function SettingsView({
           </div>
         )}
       </section>
+      )}
 
-      {/* Owner Invites & Encryption Vault */}
+      {/* TAB 2: SECURITY — Encryption Vault */}
+      {settingsTab === 'security' && (
       <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
               <KeyRound className="h-4 w-4 text-emerald-400" />
-              <span>Encryption Vault &amp; Access</span>
+              <span>Encryption Vault</span>
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
               Vault Status:{' '}
@@ -953,8 +1013,13 @@ export function SettingsView({
             <code className="font-mono-num break-all select-all">{rotatedKeyOut}</code>
           </div>
         )}
+      </section>
+      )}
 
-        <div className="pt-3 border-t border-white/8 space-y-3">
+      {/* TAB 3: ACCOUNTS & INVITES — Invites & Workspace Users */}
+      {settingsTab === 'accounts' && (
+      <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-4">
+        <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs font-semibold text-slate-200">Registration Invites</div>
@@ -1046,9 +1111,6 @@ export function SettingsView({
                         >
                           2FA {u.mfaEnabled ? 'On' : 'Off'}
                         </span>
-                        <span className="text-[11px] text-slate-500 font-mono-num">
-                          hash: {u.passwordHashFormat}
-                        </span>
                       </div>
                       <button
                         type="button"
@@ -1127,9 +1189,10 @@ export function SettingsView({
           </div>
         )}
       </section>
+      )}
 
-      {/* Notification Preferences */}
-      {notifPrefs && (
+      {/* TAB 4: NOTIFICATIONS — Notification Preferences & Telegram Delivery */}
+      {settingsTab === 'notifications' && notifPrefs && (
         <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             <Bell className="h-4 w-4 text-emerald-400" />
@@ -1222,25 +1285,64 @@ export function SettingsView({
                 <span>Telegram Bot Alerts</span>
               </label>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Telegram Chat ID</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-[11px] text-slate-400">
+                    Telegram Chat ID{' '}
+                    {notifPrefs.telegramChatIdConfigured ? (
+                      <span className="text-emerald-400">(configured)</span>
+                    ) : null}
+                  </label>
+                  {notifPrefs.telegramChatIdConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearTelegramField('chatId')}
+                      className="text-[10px] text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <input
-                  value={notifPrefs.telegramChatId ?? ''}
-                  onChange={(e) =>
-                    setNotifPrefs({ ...notifPrefs, telegramChatId: e.target.value })
+                  type="password"
+                  autoComplete="off"
+                  value={telegramChatIdInput}
+                  onChange={(e) => setTelegramChatIdInput(e.target.value)}
+                  placeholder={
+                    notifPrefs.telegramChatIdConfigured
+                      ? 'Saved (enter new ID to replace)'
+                      : 'Enter Telegram chat ID'
                   }
-                  placeholder="e.g. 123456789"
                   className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  Bot Token {notifPrefs.telegramBotConfigured ? '(saved encrypted)' : ''}
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-[11px] text-slate-400">
+                    Bot Token{' '}
+                    {notifPrefs.telegramBotConfigured ? (
+                      <span className="text-emerald-400">(configured)</span>
+                    ) : null}
+                  </label>
+                  {notifPrefs.telegramBotConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearTelegramField('botToken')}
+                      className="text-[10px] text-slate-400 hover:text-rose-300 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <input
                   type="password"
+                  autoComplete="off"
                   value={telegramTokenInput}
                   onChange={(e) => setTelegramTokenInput(e.target.value)}
-                  placeholder={notifPrefs.telegramBotConfigured ? 'Leave blank to keep' : 'Paste bot token'}
+                  placeholder={
+                    notifPrefs.telegramBotConfigured
+                      ? 'Saved (enter new token to replace)'
+                      : 'Paste bot token'
+                  }
                   className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-slate-100"
                 />
               </div>
@@ -1258,7 +1360,8 @@ export function SettingsView({
         </section>
       )}
 
-      {/* Broker Connections Vault */}
+      {/* TAB 1: TRADING & RISK — Broker Connections Vault */}
+      {settingsTab === 'trading' && (
       <section className="rounded-xl bg-[#11161D] border border-white/8 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -1445,8 +1548,10 @@ export function SettingsView({
           </div>
         )}
       </section>
+      )}
 
-      {/* Install App & Sign Out */}
+      {/* TAB 3: ACCOUNTS & INVITES — Install App & Sign Out */}
+      {settingsTab === 'accounts' && (
       <section className="rounded-xl bg-[#11161D] border border-white/8 p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="text-sm font-semibold text-slate-100">
@@ -1468,6 +1573,7 @@ export function SettingsView({
           </button>
         </div>
       </section>
+      )}
     </div>
   );
 }

@@ -79,20 +79,31 @@ export function detectMarket(rawInput: string): {
     const canonical = upper.includes("-") ? upper : denormalizeCrypto(upper);
     return { market: "crypto", canonical, name: raw };
   }
+  const compact = upper.replace(/[/\s]/g, "");
+  if (
+    compact === "XAUUSD" ||
+    compact === "XAUUSD=X" ||
+    compact === "XAU" ||
+    compact === "GOLD"
+  ) {
+    return { market: "global", canonical: "GC=F", name: "Gold (GC=F)" };
+  }
+  if (
+    compact === "XAGUSD" ||
+    compact === "XAGUSD=X" ||
+    compact === "XAG" ||
+    compact === "SILVER"
+  ) {
+    return { market: "global", canonical: "SI=F", name: "Silver (SI=F)" };
+  }
+  if (upper === "GOLD:US" || upper === "ABX") {
+    return { market: "us", canonical: "GOLD", name: "Barrick Gold (GOLD)" };
+  }
   if (/^[A-Z]{6}=X$/i.test(upper)) {
     return { market: "forex", canonical: upper, name: raw };
   }
   if (/^[A-Z]{6}$/.test(upper) && FIAT.includes(upper.slice(0, 3)) && FIAT.includes(upper.slice(3, 6))) {
     return { market: "forex", canonical: `${upper}=X`, name: raw };
-  }
-  if (upper === "XAUUSD" || upper === "XAU" || upper === "GOLD") {
-    return { market: "global", canonical: "GC=F", name: "Gold (GC=F)" };
-  }
-  if (upper === "XAGUSD" || upper === "XAG" || upper === "SILVER") {
-    return { market: "global", canonical: "SI=F", name: "Silver (SI=F)" };
-  }
-  if (upper === "GOLD:US" || upper === "ABX") {
-    return { market: "us", canonical: "GOLD", name: "Barrick Gold (GOLD)" };
   }
   if (/^\d{6}$/.test(raw)) return { market: "a_share", canonical: raw, name: raw };
   if (/^\d{6}\.(SS|SZ)$/i.test(upper)) {
@@ -154,7 +165,9 @@ export function toEastmoneySecid(market: MarketKind, canonical: string): string 
 }
 
 export function toBinanceSymbol(market: MarketKind, canonical: string): string | null {
-  return market === "crypto" ? canonical.replace("-", "") : null;
+  if (market !== "crypto") return null;
+  const normalized = canonical.toUpperCase().replace(/-USD$/, "-USDT");
+  return normalized.replace("-", "");
 }
 
 export function toCoinbasePair(market: MarketKind, canonical: string): string | null {

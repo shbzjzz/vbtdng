@@ -2,7 +2,7 @@ import { computeJournalAnalytics } from "../journal/coach.ts";
 import { detectMarket } from "../market/detect.ts";
 import { gatewayStatus, getHistory, getQuote } from "../market/gateway.ts";
 import { searchSymbols } from "../market/search.ts";
-import { fmtZoned, fxSessions, marketClock } from "../market/time.ts";
+import { fmtZoned, fxSessions, getMarketSessionSummary, marketClock } from "../market/time.ts";
 import { verifyPrice } from "../market/verify.ts";
 import type { AppRepo } from "../repo.ts";
 import { buildRiskDashboard, calculatePositionSize } from "../risk/manager.ts";
@@ -11,6 +11,7 @@ import {
   actionable,
   analyzeDeepMtf,
   analyzeSymbol,
+  attachPattern5yConfirmation,
   compact,
   gradeRankCompare,
   groupByGrade,
@@ -18,7 +19,14 @@ import {
   scanWide,
   signalCard,
 } from "../signals/engine.ts";
-import { computeSignalStats, evaluateOpenSignals, summarizeStats } from "../signals/outcomes.ts";
+import { computeSignalStats, evaluateOpenSignals, runTaskNow, summarizeStats } from "../signals/outcomes.ts";
+import {
+  analyzeHistoricalPattern,
+  evaluatePatternAgreement,
+  PATTERN_5Y_GATE_VERSION,
+  type Pattern5yVerdict,
+} from "../signals/pattern-analog.ts";
+import type { MarketQuote } from "../types.ts";
 import { describeTradePlan, tradePlanStatus } from "../signals/plan.ts";
 import {
   fetchEconomicCalendar,
@@ -77,7 +85,7 @@ export function classifyChatIntent(
 
   const wantsSymbolSetup =
     !hasNegativeSignalPhrase &&
-    /\b(?:deep\s*analy[sz]e|deep\s*analysis|should\s+i\s+(?:buy|sell|long|short|trade|enter)|buy\s+or\s+sell|long\s+or\s+short|trade\s+(?:setup|plan|signal)|any\s+(?:setup|signal)s?(?:\s+(?:on|for|here|in\s+this))?|(?:setup|signal)s?\s+(?:on|for)|entry\s*(?:,|and|\/)\s*(?:stop|sl|tp|target)|entry\s+window|confluence|validate\s+setup)\b/i.test(
+    /\b(?:deep\s*analy[sz]e|deep\s*analysis|should\s+i\s+(?:buy|sell|long|short|trade|enter)|buy\s+or\s+sell|long\s+or\s+short|trade\s+(?:setup|plan|signal)|any\s+(?:setup|signal)s?(?:\s+(?:on|for|here|in\s+this))?|(?:setup|signal)s?\s+(?:on|for)|entry\s*(?:,|and|\/)\s*(?:stop|sl|tp|target)|entry\s+window|confluence|validate\s+setup|(?:5|five)\s*years?|historical\s+(?:pattern|data|analog)|20\s*candles?|predict\s+(?:the\s+)?movement|past\s+patterns?)\b/i.test(
       q,
     );
   const wantsSignalStatus =
@@ -86,7 +94,9 @@ export function classifyChatIntent(
       q,
     );
   const wantsSignalTask =
-    /\b(?:schedule|recurring\s+scan|signal\s+task|alert\s+me\s+when|notify\s+me\s+when)\b/i.test(q);
+    /\b(?:schedule|recurring\s+scan|signal\s+task|alert\s+me\s+when|notify\s+me\s+when|auto[-\s]?trad(?:e|ing)|watch\s+(?:and\s+)?(?:auto[-\s]?)?trade|run\s+(?:my\s+)?(?:scan\s+|auto[-\s]?trade\s+)?task|my\s+tasks?|list\s+tasks?)\b/i.test(
+      q,
+    );
   const wantsPortfolio =
     /\b(?:portfolio|positions?|holdings?|balance|cash|nav|equity|p&?l|pnl|margin|exit\s+plan|my\s+(?:trades?|orders?|account)|connections?|broker|kill\s*switch)\b/i.test(
       q,
@@ -96,7 +106,7 @@ export function classifyChatIntent(
       q,
     );
   const wantsOrder =
-    /\b(?:place\s+(?:a\s+)?(?:paper\s+)?order|paper\s+order|paper\s+trade|execute\s+(?:a\s+)?trade|buy\s+\d|sell\s+\d|close\s+(?:my\s+)?position|limit\s+order|market\s+order)\b/i.test(
+    /\b(?:place\s+(?:a\s+)?(?:paper\s+)?order|paper\s+order|paper\s+trade|execute\s+(?:a\s+)?trade|auto[-\s]?trad(?:e|ing)|buy\s+\d|sell\s+\d|close\s+(?:my\s+)?position|limit\s+order|market\s+order)\b/i.test(
       q,
     );
   const wantsMemory = /\b(?:remember|forget|recall|memor(?:y|ies)|my\s+preference)\b/i.test(q);
@@ -335,16 +345,44 @@ export const TOOL_SCHEMAS = [
     "Broker connections (credentials masked), honest verification tier, and the global kill-switch state.",
   ),
   schema(
+    "analyze_historical_pattern",
+    "Analyze a symbol's current chart pattern by comparing it against the last 5 years of historical data using RSI, MACD, ATR, and key Support & Resistance levels. Finds top similar past patterns, examines their 20-candle outcomes, predicts the next 20 candles, and returns exact realistic Entry, Stop-Loss, and Take-Profit levels.",
+    {
+      symbol: prop("string", "Symbol e.g. EURUSD=X, BTC-USDT, AAPL, GC=F"),
+    },
+    ["symbol"],
+  ),
+  schema(
     "create_signal_task",
-    "Schedule a recurring scan; signals above minStrength become notifications.",
+    "Schedule a recurring scan task — optionally with Paper Auto-Trade enabled so qualifying fresh Grade A/B positive-expectancy signals automatically execute risk-sized paper orders with realistic SL & TP on the chosen paper account.",
     {
       symbols: { type: "array", items: { type: "string" } },
-      timeframe: prop("string", "Timeframe"),
-      intervalMin: prop("number", "Interval in minutes"),
-      minStrength: prop("number", "Minimum strength to notify (0-100)"),
+      timeframe: prop("string", "Timeframe e.g. 15m, 1h, 4h, 1d"),
+      intervalMin: prop("number", "Interval in minutes (min 5)"),
+      minStrength: prop("number", "Minimum quality/strength (0-100, default 60)"),
       name: prop("string", "Task name"),
+      autoTrade: prop("boolean", "If true, automatically execute qualifying Grade A/B signals on paper trading"),
+      accountId: prop("string", "Optional paper account id for auto-trading"),
+      accountName: prop("string", "Optional paper account name e.g. BigBasket or Main"),
+      minGrade: prop("string", "Minimum signal grade for auto-trade: A or B (default B)"),
+      riskPct: prop("number", "Risk % of equity per auto-trade (0.1–5, default 1.0)"),
+      maxTradesPerRun: prop("number", "Maximum auto-trades placed per run (1–5, default 1)"),
+      runNow: prop("boolean", "If true, run this task immediately after creating it"),
     },
     ["symbols", "timeframe", "intervalMin"],
+  ),
+  schema(
+    "list_signal_tasks",
+    "List the user's scheduled scan and paper auto-trade tasks with their settings and last run summary.",
+  ),
+  schema(
+    "run_signal_task",
+    "Immediately execute an existing scan or paper auto-trade task by id (or name) and report signals found and any paper auto-trades placed.",
+    {
+      taskId: prop("string", "Task ID (or leave blank to match by name)"),
+      name: prop("string", "Optional task name substring to match if taskId is omitted"),
+    },
+    [],
   ),
   schema(
     "remember",
@@ -406,7 +444,11 @@ export function selectToolsForIntent(intent: ChatIntent) {
     allowed.add("place_paper_order");
   }
   if (intent.wantsBacktest) allowed.add("run_backtest");
-  if (intent.wantsSignalTask) allowed.add("create_signal_task");
+  if (intent.wantsSignalTask) {
+    allowed.add("create_signal_task");
+    allowed.add("list_signal_tasks");
+    allowed.add("run_signal_task");
+  }
   if (intent.wantsSignalStatus || intent.wantsMarketScan) {
     allowed.add("get_open_signals");
     allowed.add("get_signal_performance");
@@ -414,6 +456,7 @@ export function selectToolsForIntent(intent: ChatIntent) {
   }
   if (intent.wantsSymbolSetup || intent.wantsMarketScan) {
     allowed.add("deep_analysis");
+    allowed.add("analyze_historical_pattern");
     allowed.add("validate_setup");
   }
   if (intent.wantsMarketScan) allowed.add("scan_signals");
@@ -444,10 +487,14 @@ const AGENT_SIGNAL_ADDENDUM = `
 - For a market scan or "best trade ideas / opportunities":
   a) Call scan_signals ONCE with timeframe="multi" (15m, 1h, 4h, 1d) and universe="all" unless the user specified a narrower market or timeframe. Note: scan_signals ALREADY includes verified quotes, multi-TF signals, RSS sentiment, Fear & Greed, FX sessions, and upcoming high-impact economic events — do NOT redundantly call get_economic_calendar, get_fear_greed, or get_news_sentiment unless you specifically need extra breaking web context (at most 1 targeted web_search).
   b) Only call deep_analysis on 1–2 top candidates if the user asked for deep breakdown on them; otherwise synthesize directly from scan_signals so the response stays fast.
-  c) Group discovered setups clearly under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, Quality Score, Market Regime, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, and catalyst notes). Clearly label Grade C/D as Watchlist Only and any stale setup as "stale — do not trade".
+  c) Group discovered setups clearly under **Grade A**, **Grade B**, **Grade C**, and **Grade D** (symbol, timeframe, direction, entry, stop-loss, take-profit, R:R, Quality Score, Market Regime, win probability, expectancy edgeR, confluence, entry window in UTC + user local time, catalyst notes, and the exact **5Y confirmation** state from each signal's \`pattern5y\` field). Clearly label Grade C/D as Watchlist Only and any stale/closed setup as "stale — do not trade" (never quote exact entry/SL/TP on stale or closed-market setups).
+  d) **5Y Confirmation Rule (MANDATORY)**: Every scanned signal includes a shared \`pattern5y\` verdict computed by the exact same 5-Year Historical Pattern engine as Scanner & Deep MTF. When recommending or rejecting any setup, cite the exact \`pattern5y\` bias, Bull/Bear/Flat %, 20-candle projection %, and history span from the tool output (NEVER invent or estimate a separate 5Y verdict). Always note that 5Y confirmation is **context only — does not affect A–D grades**, that confirmation/contradiction badges apply only to 4H/1D (15M/1H are context-only), and that stale/closed symbols have no 5Y confirmation.
 - For a single-symbol setup/decision ("should I buy X?", "deep analyze X"):
-  - Call deep_analysis ONCE (it ALREADY returns the live verified quote, multi-source verification, RSS sentiment, economic event risk, and all 15m/1h/4h/1d signals — do NOT redundantly call get_quote, verify_price, get_news_sentiment, or get_economic_calendar). Only add 1 web_search if breaking news/earnings catalysts would materially strengthen the thesis.
-  - Present a decisive, structured response: **VERDICT** (clear buy/sell/stand-aside call + why), **SIGNALS BY GRADE** (non-neutral A/B/C/D setups across 15m/1h/4h/1d with exact entry/SL/TP/R:R/edgeR), **TECHNICAL & CONFLUENCE**, **CATALYSTS & SENTIMENT**, **TIMING** (UTC + user's local time), and **RISK & INVALIDATION**.`;
+  - Call deep_analysis ONCE (it ALREADY returns the live verified quote, multi-source verification, RSS sentiment, economic event risk, and all 15m/1h/4h/1d signals with shared \`pattern5y\` confirmation — do NOT redundantly call get_quote, verify_price, get_news_sentiment, or get_economic_calendar).
+  - If the user asks for 5-year historical pattern matching, similar past patterns, RSI/MACD/S&R pattern comparison, or a 20-candle price forecast, call \`analyze_historical_pattern\` ONCE and present the full report: actual history window/bar count, historical matches (dates, similarity %, realized 20-candle outcomes), RSI/MACD/key S&R readings, winsorized 20-candle projection, walk-forward check, and trade plan. Explicitly state that 5-Year Pattern Analog is **context only — does not affect A–D grades**, label analog splits as uncalibrated context, and NEVER invent or quote exact Entry/SL/TP when the report is stale, market-closed, or WAIT (present the block reason and condition to change the verdict instead).
+  - Present a decisive, structured response: **VERDICT** (clear buy/sell/stand-aside call + why), **SIGNALS BY GRADE** (non-neutral A/B/C/D setups across 15m/1h/4h/1d with exact entry/SL/TP/R:R/edgeR and exact \`pattern5y\` confirmation — omit exact Entry/SL/TP if stale or market-closed), **TECHNICAL & CONFLUENCE**, **CATALYSTS & SENTIMENT**, **TIMING** (UTC + user's local time), and **RISK & INVALIDATION**.
+- For Auto-Trade Tasks (Paper Trading ONLY):
+  - When the user gives a task to monitor symbols and auto-trade good signals, call \`create_signal_task\` with \`autoTrade: true\`, the target paper \`accountName\`/\`accountId\`, \`minGrade\` (\`"A"\` or \`"B"\`), \`riskPct\` (e.g. 1%), and \`runNow: true\` if they want an immediate check. Auto-trading strictly executes on PAPER accounts only, requires fresh open-market Grade A/B positive-expectancy signals, auto-sizes to risk/exposure caps, and attaches realistic reachable SL & TP. Live real-money broker routing is always disabled.`;
 
 export function buildSystemPromptForIntent(intent: ChatIntent): string {
   return intent.wantsSignalsAny
@@ -806,8 +853,14 @@ export async function executeTool(
       );
       const t0 = Date.now();
       const snapKey = `scan_snapshot:${repo.userId ?? "global"}`;
+      const quotesBySymbol = new Map<string, MarketQuote | null>();
       const [cands, fg, cal, cachedSnap] = await Promise.all([
-        scanWide(symbols, { timeframe: tfArg, timeframes: tfs, includeSentiment: true }),
+        scanWide(symbols, {
+          timeframe: tfArg,
+          timeframes: tfs,
+          includeSentiment: true,
+          quotesOut: quotesBySymbol,
+        }),
         fetchFearGreed().catch(() => null),
         fetchEconomicCalendar().catch(() => []),
         repo.kvGet<Record<string, any>>(snapKey).catch(() => null),
@@ -832,18 +885,48 @@ export async function executeTool(
           )
           .sort(gradeRankCompare);
       }
+      const onPatternResolved = (canonical: string, verdict: Pattern5yVerdict) => {
+        void repo
+          .backfillComputingShadow5y(canonical, (direction, timeframe, signalStale, signalMarketOpen) => {
+            const ag = evaluatePatternAgreement({
+              direction,
+              timeframe,
+              verdict,
+              signalStale,
+              signalMarketOpen,
+            });
+            return {
+              state: ag.state,
+              rawState: ag.rawState,
+              timeframeEligible: ag.timeframeEligible,
+              verdict: ag.verdict,
+              full: ag,
+            };
+          })
+          .catch(() => {});
+      };
+      const { candidates: rankedWith5y, pendingSymbols: pendingPatternSymbols } =
+        await attachPattern5yConfirmation(ranked, {
+          maxWaitMs: 4500,
+          concurrency: 6,
+          quotesBySymbol,
+          onResolved: onPatternResolved,
+        });
+      ranked = rankedWith5y;
+
       const compactRanked = ranked.map(compact);
       const byGrade = groupByGrade(compactRanked);
       const cardPicks: typeof ranked = [];
       for (const gk of ["A", "B", "C", "D"] as const) {
-        for (const item of ranked.filter((c) => c.grade === gk).slice(0, 4)) cardPicks.push(item);
+        for (const item of ranked.filter((c) => c.grade === gk).slice(0, 8)) cardPicks.push(item);
       }
       const cards = [];
-      for (const c of cardPicks.slice(0, 16)) {
+      for (const c of cardPicks.slice(0, 24)) {
         cards.push(await signalCard(repo, c, ctx.tz || "Asia/Dubai").catch(() => null));
       }
       const nowMs = Date.now();
       const scannedAt = new Date(nowMs).toISOString();
+      const scannedAtDubai = `${fmtZoned(nowMs, "Asia/Dubai")} Asia/Dubai`;
       if (ranked.length > 0) {
         await repo
           .kvSet(
@@ -856,10 +939,47 @@ export async function executeTool(
               totalAnalyzed: cands.length,
               byGrade: groupByGrade(ranked),
               candidates: ranked,
+              pendingPatternSymbols,
             },
             30 * 60_000,
           )
           .catch(() => {});
+        await Promise.all(
+          ranked.slice(0, 40).map((cand) => {
+            const p5 = cand.pattern5y;
+            const v = p5?.verdict ?? null;
+            return repo
+              .logShadow5yEntry({
+                loggedAtDubai: scannedAtDubai,
+                symbol: cand.symbol,
+                timeframe: cand.timeframe,
+                direction: cand.direction,
+                grade: cand.grade,
+                qualityScore: cand.qualityScore,
+                edgeR: cand.edgeR,
+                entry: cand.entry,
+                stopLoss: cand.stopLoss,
+                takeProfit: cand.takeProfit,
+                bias5y: v?.bias ?? null,
+                bullishPct: v?.bullishPct ?? null,
+                bearishPct: v?.bearishPct ?? null,
+                sidewaysPct: v?.sidewaysPct ?? null,
+                expectedReturnPct: v?.expectedReturnPct ?? null,
+                kAnalogs: v?.k ?? null,
+                yearsCovered: v?.yearsCovered ?? null,
+                agreementState: p5?.state ?? "neutral",
+                rawAgreementState: p5?.rawState ?? null,
+                timeframeEligible: Boolean(p5?.timeframeEligible),
+                quoteAsOf: v?.quoteAsOf ?? cand.quoteAsOf ?? null,
+                quoteAgeSec: v?.quoteAgeSec ?? cand.dataQuality?.quoteLagSec ?? null,
+                stale: Boolean(p5?.state === "stale" || cand.dataQuality?.stale || v?.stale),
+                marketOpen: Boolean(cand.marketOpen && (v ? v.marketOpen : true)),
+                source: "agent_scan",
+                gateVersion: PATTERN_5Y_GATE_VERSION,
+              })
+              .catch(() => {});
+          }),
+        );
       }
 
       const upcomingHigh = cal
@@ -888,7 +1008,16 @@ export async function executeTool(
             D: byGrade.D.slice(0, 8),
           },
           best: compactRanked.slice(0, 24),
-          macro: { fearGreed: fg, fxSessions: fxSessions(new Date()), upcomingHighImpact: upcomingHigh },
+          pendingPatternSymbols,
+          macro: (() => {
+            const summary = getMarketSessionSummary(new Date(nowMs));
+            return {
+              fearGreed: fg,
+              fxSessions: summary.fxSessions,
+              sessionSummary: summary,
+              upcomingHighImpact: upcomingHigh,
+            };
+          })(),
         },
         meta: {
           scannedAt,
@@ -912,7 +1041,15 @@ export async function executeTool(
       const deep = await analyzeDeepMtf(symbol, { includeSentiment: true });
       const list = deep.candidates;
       if (!list.length) return { summary: `Could not analyze ${symbol} (no data)`, data: { error: "no data" } };
-      const ranked = [...list].sort(gradeRankCompare);
+      const rankedBase = [...list].sort(gradeRankCompare);
+      const quotesMap = deep.quote
+        ? new Map([[detectMarket(deep.symbol).canonical, deep.quote]])
+        : undefined;
+      const { candidates: ranked } = await attachPattern5yConfirmation(rankedBase, {
+        maxWaitMs: 4500,
+        concurrency: 2,
+        quotesBySymbol: quotesMap,
+      });
       const best = ranked.find(actionable) ?? ranked[0];
       const compactList = ranked.map(compact);
       const byGrade = groupByGrade(compactList);
@@ -1257,18 +1394,106 @@ export async function executeTool(
       };
     }
 
+    case "analyze_historical_pattern": {
+      const sym = str("symbol");
+      if (!sym) return { summary: "Symbol is required", data: { error: "symbol required" } };
+      const report = await analyzeHistoricalPattern(sym);
+      const planNote = report.tradePlan.tradeable
+        ? `${report.tradePlan.direction.toUpperCase()} entry ${report.tradePlan.entry} · SL ${report.tradePlan.stopLoss} · TP ${report.tradePlan.takeProfit} (${report.tradePlan.riskReward?.toFixed(2)}R)`
+        : report.stale
+          ? `STALE — DO NOT TRADE (${report.staleReason ?? "live quote unavailable"})`
+          : `WAIT — no exact levels (${report.tradePlan.blockedReason ?? "neutral consensus"})`;
+      return {
+        summary: `${report.report.headline} · ${report.history.windowLabel} · ${planNote} · ${report.gradeImpact.label}`,
+        data: report,
+      };
+    }
+
     case "create_signal_task": {
-      const symbols = (Array.isArray(args.symbols) ? args.symbols : []).map(String).slice(0, 8);
+      const symbols = (Array.isArray(args.symbols) ? args.symbols : []).map(String).filter(Boolean).slice(0, 12);
+      if (!symbols.length) {
+        return { summary: "At least one symbol is required to create a task", data: { ok: false } };
+      }
+      const autoTrade = Boolean(args.autoTrade);
+      let autoTradeAccountId = str("accountId") || null;
+      const requestedAccName = str("accountName");
+      if (autoTrade && !autoTradeAccountId) {
+        const accounts = await repo.listAccounts();
+        const byName = requestedAccName
+          ? accounts.find((a) => a.name.toLowerCase() === requestedAccName.toLowerCase()) ??
+            accounts.find((a) => a.name.toLowerCase().includes(requestedAccName.toLowerCase()))
+          : null;
+        autoTradeAccountId = (byName ?? accounts[0])?.id ?? null;
+      }
+      const minGrade = str("minGrade").toUpperCase() === "A" ? "A" : "B";
+      const riskPct = Math.max(0.1, Math.min(5, num("riskPct", 1)));
+      const maxTradesPerRun = Math.max(1, Math.min(5, Math.round(num("maxTradesPerRun", 1))));
+
       const t = await repo.createTask({
-        name: str("name") || `${symbols.join(", ")} every ${num("intervalMin", 60)}m`,
+        name:
+          str("name") ||
+          `${autoTrade ? "Auto-Trade " : ""}${symbols.join(", ")} (${str("timeframe") || "1h"})`,
         symbols,
         timeframe: str("timeframe") || "1h",
         intervalMin: Math.max(5, num("intervalMin", 60)),
-        minStrength: num("minStrength", 60),
+        minStrength: num("minStrength", minGrade === "A" ? 75 : 60),
+        autoTrade,
+        autoTradeAccountId,
+        autoTradeMinGrade: minGrade,
+        autoTradeRiskPct: riskPct,
+        autoTradeMaxTradesPerRun: maxTradesPerRun,
       });
+
+      let immediateRun: Awaited<ReturnType<typeof runTaskNow>> | null = null;
+      if (t && Boolean(args.runNow)) {
+        immediateRun = await runTaskNow(repo, t.id);
+        await repo.finishTask(t.id, {
+          error: immediateRun.error ?? null,
+          nextRunAt: Date.now() + Math.max(5, t.intervalMin) * 60_000,
+        });
+      }
+
+      const paperChanged = Boolean(immediateRun?.autoTrades?.some((tr) => tr.ok));
       return {
-        summary: `Task ${t?.id} created: ${symbols.join(", ")} ${t?.timeframe} every ${t?.intervalMin} min`,
-        data: t,
+        summary: `Task "${t?.name}" created (${symbols.join(", ")} ${t?.timeframe} every ${t?.intervalMin}m${
+          autoTrade ? ` · Paper Auto-Trade ON (≥Grade ${minGrade}, ${riskPct}% risk)` : ""
+        })${immediateRun ? ` · Ran now: ${immediateRun.summary}` : ""}`,
+        data: { task: t, immediateRun },
+        meta: { paperChanged },
+      };
+    }
+
+    case "list_signal_tasks": {
+      const tasks = await repo.listTasks();
+      const autoCount = tasks.filter((t) => t.autoTrade).length;
+      return {
+        summary: `${tasks.length} task(s) (${autoCount} with Paper Auto-Trade enabled)`,
+        data: { tasks },
+      };
+    }
+
+    case "run_signal_task": {
+      const tasks = await repo.listTasks();
+      const targetId = str("taskId");
+      const targetName = str("name").toLowerCase();
+      const found = targetId
+        ? tasks.find((t) => t.id === targetId)
+        : targetName
+          ? tasks.find((t) => (t.name ?? "").toLowerCase().includes(targetName))
+          : tasks[0];
+      if (!found) {
+        return { summary: "No matching task found", data: { ok: false, error: "Task not found" } };
+      }
+      const result = await runTaskNow(repo, found.id);
+      await repo.finishTask(found.id, {
+        error: result.error ?? null,
+        nextRunAt: Date.now() + Math.max(5, found.intervalMin) * 60_000,
+      });
+      const paperChanged = result.autoTrades.some((tr) => tr.ok);
+      return {
+        summary: `Ran "${found.name || found.id}": ${result.summary}`,
+        data: { task: found, result },
+        meta: { paperChanged },
       };
     }
 

@@ -21,6 +21,89 @@ function isInQuietHours(startHour: number, endHour: number, now = new Date()): b
   return h >= startHour || h < endHour;
 }
 
+export interface NotificationTradeSetup {
+  symbol: string;
+  side: "buy" | "sell";
+  entry?: number | null;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  grade?: string | null;
+  timeframe?: string | null;
+  note?: string;
+}
+
+export function extractNotificationTradeSetup(input: {
+  type?: string | null;
+  title?: string | null;
+  body?: string | null;
+  signal?: {
+    symbol: string;
+    direction: string;
+    entry?: number | null;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    grade?: string | null;
+    timeframe?: string | null;
+    setup?: string | null;
+  } | null;
+}): NotificationTradeSetup | null {
+  if (input.signal) {
+    const dir = input.signal.direction === "buy" || input.signal.direction === "sell"
+      ? input.signal.direction
+      : null;
+    if (dir && input.signal.symbol) {
+      return {
+        symbol: input.signal.symbol,
+        side: dir,
+        entry: Number.isFinite(input.signal.entry) ? Number(input.signal.entry) : null,
+        stopLoss: Number.isFinite(input.signal.stopLoss) ? Number(input.signal.stopLoss) : null,
+        takeProfit: Number.isFinite(input.signal.takeProfit) ? Number(input.signal.takeProfit) : null,
+        grade: input.signal.grade ?? null,
+        timeframe: input.signal.timeframe ?? null,
+        note: [
+          input.signal.grade ? `Grade ${input.signal.grade}` : null,
+          input.signal.timeframe ?? null,
+          input.signal.setup ?? null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      };
+    }
+  }
+
+  const title = String(input.title ?? "");
+  const body = String(input.body ?? "");
+  const titleMatch = title.match(/\b(BUY|SELL)\s+([A-Za-z0-9._=-]{2,20})\b/i);
+  if (!titleMatch) return null;
+  const side = titleMatch[1].toLowerCase() === "sell" ? "sell" : "buy";
+  const symbol = titleMatch[2].toUpperCase();
+  const gradeMatch = title.match(/\b(?:Grade\s+)?([ABCD])\b/);
+  const tfMatch = body.match(/\b(15m|1h|4h|1d|1w)\b/i);
+  const entryMatch = body.match(/\bentry\s+([0-9]+(?:\.[0-9]+)?)/i);
+  const slMatch = body.match(/\bSL\s+([0-9]+(?:\.[0-9]+)?)/i);
+  const tpMatch = body.match(/\bTP\s+([0-9]+(?:\.[0-9]+)?)/i);
+
+  const entry = entryMatch ? Number(entryMatch[1]) : null;
+  const stopLoss = slMatch ? Number(slMatch[1]) : null;
+  const takeProfit = tpMatch ? Number(tpMatch[1]) : null;
+
+  // Only expose Trade setup if this is a signal notification or includes explicit SL/TP/entry levels
+  if (input.type !== "signal" && entry == null && stopLoss == null && takeProfit == null) {
+    return null;
+  }
+
+  return {
+    symbol,
+    side,
+    entry: Number.isFinite(entry) ? entry : null,
+    stopLoss: Number.isFinite(stopLoss) ? stopLoss : null,
+    takeProfit: Number.isFinite(takeProfit) ? takeProfit : null,
+    grade: gradeMatch ? gradeMatch[1] : null,
+    timeframe: tfMatch ? tfMatch[1].toLowerCase() : null,
+    note: title.trim(),
+  };
+}
+
 const dedupCache = new Map<string, number>();
 const DEDUP_WINDOW_MS = 15 * 60_000;
 

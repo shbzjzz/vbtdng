@@ -6,6 +6,7 @@ import type {
   D1LikeDatabase,
   Grade,
   MarketKind,
+  MarketQuote,
   ServerEnv,
 } from "./types.ts";
 import {
@@ -60,7 +61,7 @@ import {
 } from "./market/gateway.ts";
 import { detectMarket } from "./market/detect.ts";
 import { searchSymbols } from "./market/search.ts";
-import { fxSessions, marketClock } from "./market/time.ts";
+import { fmtZoned, fxSessions, getMarketSessionSummary, marketClock } from "./market/time.ts";
 import { verifyPrice } from "./market/verify.ts";
 import {
   buildRiskDashboard,
@@ -88,11 +89,12 @@ import {
   PAPER_BROKER_PROFILES,
 } from "./trading/brokers.ts";
 import { executeLiveOrder, testBrokerConnection } from "./trading/live.ts";
-import { dispatchNotification } from "./alerts/service.ts";
+import { dispatchNotification, extractNotificationTradeSetup } from "./alerts/service.ts";
 import {
   analyzeDeepMtf,
   analyzeSymbol,
   applyLiveQuoteGuard,
+  attachPattern5yConfirmation,
   gradeRankCompare,
   groupByGrade,
   resolveScanTimeframes,
@@ -103,6 +105,14 @@ import {
   evaluateOpenSignals,
   runTaskNow,
 } from "./signals/outcomes.ts";
+import {
+  analyzeHistoricalPattern,
+  evaluatePatternAgreement,
+  getCachedPatternVerdict,
+  PATTERN_5Y_GATE_VERSION,
+  warmPatternVerdicts,
+  type Pattern5yVerdict,
+} from "./signals/pattern-analog.ts";
 import {
   computePooledStats,
   setPooledStatsProvider,
@@ -123,6 +133,7 @@ import {
 } from "./backtest/engine.ts";
 import {
   computeJournalAnalytics,
+  dedupeJournalEntries,
   generateJournalCoachReview,
 } from "./journal/coach.ts";
 import {
@@ -892,6 +903,7 @@ export function createServerApp(env: ServerEnv) {
   // --- Market Data & Macro ---
   app.get("/api/market/status", (_req, res) => {
     const now = new Date();
+    const sessionSummary = getMarketSessionSummary(now);
     const clocks = Object.fromEntries(
       (["us", "a_share", "hk", "forex", "crypto", "global"] as MarketKind[]).map((m) => [
         m,
@@ -899,8 +911,10 @@ export function createServerApp(env: ServerEnv) {
       ]),
     );
     res.json({
+      asOf: sessionSummary.asOf,
       chains: gatewayStatus(),
-      fxSessions: fxSessions(now),
+      fxSessions: sessionSummary.fxSessions,
+      sessionSummary,
       clocks,
     });
   });
@@ -972,12 +986,15 @@ export function createServerApp(env: ServerEnv) {
       impact,
       hoursAhead: hoursAhead != null && Number.isFinite(hoursAhead) ? hoursAhead : undefined,
     });
+    const now = new Date();
+    const sessionSummary = getMarketSessionSummary(now);
     res.json({
-      asOf: new Date().toISOString(),
+      asOf: sessionSummary.asOf,
       fearGreed: fg ? { ...fg, source: "Alternative.me Crypto Fear & Greed" } : null,
       calendar: filtered,
       calendarTotalLoaded: cal.length,
-      fxSessions: fxSessions(new Date()),
+      fxSessions: sessionSummary.fxSessions,
+      sessionSummary,
     });
   });
 
@@ -1011,13 +1028,18 @@ export function createServerApp(env: ServerEnv) {
       ).catch(() => {});
     }
 
-    const [signals, resolved, openCount] = await Promise.all([
+    const [signals, resolved, openCount, shadowLogs, shadowBreakdown] = await Promise.all([
       repo.listSignals({ limit, status, symbol }),
       repo.resolvedSignals(1000),
       repo.countOpenSignals(),
+      repo.listShadow5yLogs(60).catch(() => []),
+      repo.countShadow5yLogBreakdown().catch(() => ({ total: 0, postFix: 0, preFix: 0 })),
     ]);
-    const stats = computeSignalStats(resolved, openCount);
-    res.json({ signals, stats });
+    const stats = computeSignalStats(resolved, openCount, Date.now(), {
+      preFixShadowSnapshots: shadowBreakdown.preFix,
+      postFixShadowSnapshots: shadowBreakdown.postFix,
+    });
+    res.json({ signals, stats, shadowLogs, shadowBreakdown });
   });
 
   app.get("/api/signals/latest", async (_req, res) => {
@@ -1048,6 +1070,7 @@ export function createServerApp(env: ServerEnv) {
       }
     }
 
+    const pendingPatternSet = new Set<string>();
     const guarded = (snap.candidates as any[]).map((cand) => {
       const canonical = detectMarket(String(cand.symbol ?? "")).canonical;
       const liveQ = liveQuotes.get(cand.symbol) ?? liveQuotes.get(canonical) ?? null;
@@ -1066,6 +1089,35 @@ export function createServerApp(env: ServerEnv) {
           },
         };
       }
+      const cachedVerdict = getCachedPatternVerdict(canonical, { quote: liveQ });
+      if (cachedVerdict) {
+        next = {
+          ...next,
+          pattern5y: evaluatePatternAgreement({
+            direction: next.direction,
+            timeframe: next.timeframe,
+            verdict: cachedVerdict,
+            signalStale: Boolean(next.dataQuality?.stale),
+            signalMarketOpen: next.marketOpen,
+          }),
+        };
+      } else if (next.pattern5y?.state === "computing") {
+        pendingPatternSet.add(canonical);
+      } else if (next.pattern5y) {
+        // Re-check stale/closed state if live quote became stale or market closed
+        if (next.dataQuality?.stale || next.marketOpen === false) {
+          next = {
+            ...next,
+            pattern5y: evaluatePatternAgreement({
+              direction: next.direction,
+              timeframe: next.timeframe,
+              verdict: next.pattern5y.verdict ?? null,
+              signalStale: Boolean(next.dataQuality?.stale),
+              signalMarketOpen: next.marketOpen,
+            }),
+          };
+        }
+      }
       return next;
     });
 
@@ -1075,7 +1127,94 @@ export function createServerApp(env: ServerEnv) {
         checkedAt: new Date().toISOString(),
         candidates: guarded,
         byGrade: groupByGrade(guarded),
+        pendingPatternSymbols: [...pendingPatternSet],
       },
+    });
+  });
+
+  const makePatternBackfillHandler = (repo: AppRepo, userId: string) => {
+    return (canonical: string, verdict: Pattern5yVerdict) => {
+      void repo
+        .backfillComputingShadow5y(canonical, (direction, timeframe, signalStale, signalMarketOpen) => {
+          const ag = evaluatePatternAgreement({
+            direction,
+            timeframe,
+            verdict,
+            signalStale,
+            signalMarketOpen,
+          });
+          return {
+            state: ag.state,
+            rawState: ag.rawState,
+            timeframeEligible: ag.timeframeEligible,
+            verdict: ag.verdict,
+            full: ag,
+          };
+        })
+        .catch(() => {});
+      void repo
+        .kvGet<Record<string, any>>(`scan_snapshot:${userId}`)
+        .then((snap) => {
+          if (!snap || !Array.isArray(snap.candidates)) return;
+          let changed = false;
+          const updated = snap.candidates.map((cand: any) => {
+            if (detectMarket(String(cand.symbol ?? "")).canonical !== canonical) return cand;
+            changed = true;
+            return {
+              ...cand,
+              pattern5y: evaluatePatternAgreement({
+                direction: cand.direction,
+                timeframe: cand.timeframe,
+                verdict,
+                signalStale: Boolean(cand.dataQuality?.stale),
+                signalMarketOpen: cand.marketOpen,
+              }),
+            };
+          });
+          if (!changed) return;
+          const prevPending = Array.isArray(snap.pendingPatternSymbols)
+            ? (snap.pendingPatternSymbols as string[]).filter((s) => s !== canonical)
+            : [];
+          return repo.kvSet(
+            `scan_snapshot:${userId}`,
+            { ...snap, candidates: updated, pendingPatternSymbols: prevPending },
+            30 * 60_000,
+          );
+        })
+        .catch(() => {});
+    };
+  };
+
+  app.post("/api/signals/pattern-verdicts", async (req, res) => {
+    const { user, repo } = authOf(res);
+    const rawSymbols = Array.isArray(req.body?.symbols)
+      ? req.body.symbols.map(String).filter(Boolean).slice(0, 60)
+      : [];
+    if (!rawSymbols.length) {
+      return res.json({ verdicts: {}, pending: [] });
+    }
+    // Reuse current live quotes (from gateway 20s cache or live fetch) so cached 5Y verdicts are ALWAYS
+    // evaluated against fresh live quotes instead of aging out on 5Y cache age!
+    const batch = await getQuotesBatch(rawSymbols, { fresh: false }).catch(() => []);
+    const quotesBySymbol = new Map<string, MarketQuote | null>();
+    for (const item of batch) {
+      const canonical = detectMarket(item.symbol).canonical;
+      quotesBySymbol.set(item.symbol, item.quote);
+      quotesBySymbol.set(canonical, item.quote);
+    }
+    const onResolved = makePatternBackfillHandler(repo, user.id);
+    const { verdicts, pending } = await warmPatternVerdicts(rawSymbols, {
+      quotesBySymbol,
+      maxWaitMs: 350,
+      concurrency: 6,
+      onResolved,
+    });
+    for (const [sym, v] of verdicts.entries()) {
+      onResolved(sym, v);
+    }
+    res.json({
+      verdicts: Object.fromEntries(verdicts),
+      pending,
     });
   });
 
@@ -1091,6 +1230,7 @@ export function createServerApp(env: ServerEnv) {
       : undefined;
     const save = req.body?.save !== false;
     const includeSentiment = req.body?.includeSentiment !== false;
+    const enable5y = req.body?.enable5yConfirmation !== false;
     const minQuality =
       req.body?.minQuality != null && Number.isFinite(Number(req.body.minQuality))
         ? Math.max(0, Math.min(100, Number(req.body.minQuality)))
@@ -1102,13 +1242,25 @@ export function createServerApp(env: ServerEnv) {
 
     const symbols = explicit?.length ? explicit : resolveUniverseSymbols(universe);
     const tfs = resolveScanTimeframes(timeframe, timeframes);
+    const quotesBySymbol = new Map<string, MarketQuote | null>();
     const cands = await scanWide(symbols, {
       timeframe,
       timeframes: tfs,
       includeSentiment,
+      quotesOut: quotesBySymbol,
     });
-    const rankedAll = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
+    const rankedBase = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
+    const onPatternResolved = makePatternBackfillHandler(repo, user.id);
+    const { candidates: rankedAll, pendingSymbols: pendingPatternSymbols } =
+      await attachPattern5yConfirmation(rankedBase, {
+        enable: enable5y,
+        maxWaitMs: 1200,
+        concurrency: 6,
+        quotesBySymbol,
+        onResolved: onPatternResolved,
+      });
     const scannedAt = new Date().toISOString();
+    const scannedAtDubai = `${fmtZoned(Date.parse(scannedAt), "Asia/Dubai")} Asia/Dubai`;
 
     // Persist shared unfiltered snapshot so Scanner & Agent stay aligned across navigation (BUG-04 / BUG-14)
     await repo
@@ -1122,6 +1274,7 @@ export function createServerApp(env: ServerEnv) {
           totalAnalyzed: cands.length,
           byGrade: groupByGrade(rankedAll),
           candidates: rankedAll,
+          pendingPatternSymbols,
         },
         30 * 60_000,
       )
@@ -1134,11 +1287,13 @@ export function createServerApp(env: ServerEnv) {
     });
 
     const saved = [];
+    const savedIdByKey = new Map<string, string>();
     if (save) {
       for (const cand of rankedAll.slice(0, 24)) {
         const ins = await repo.insertSignal({ cand, source: "scan" }).catch(() => null);
         if (ins) {
           saved.push(ins);
+          savedIdByKey.set(`${cand.symbol}|${cand.timeframe}|${cand.direction}`, ins.id);
           if (!ins.duplicate && (cand.grade === "A" || cand.grade === "B") && cand.marketOpen) {
             await dispatchNotification(repo, {
               userId: user.id,
@@ -1151,6 +1306,46 @@ export function createServerApp(env: ServerEnv) {
           }
         }
       }
+      if (enable5y) {
+        // Shadow-log every directional scanned signal with Asia/Dubai timestamp & 5Y agreement state (parallel, non-blocking)
+        await Promise.all(
+          rankedAll.slice(0, 60).map((cand) => {
+            const p5 = cand.pattern5y;
+            const v = p5?.verdict ?? null;
+            return repo
+              .logShadow5yEntry({
+                signalId: savedIdByKey.get(`${cand.symbol}|${cand.timeframe}|${cand.direction}`) ?? null,
+                loggedAtDubai: scannedAtDubai,
+                symbol: cand.symbol,
+                timeframe: cand.timeframe,
+                direction: cand.direction,
+                grade: cand.grade,
+                qualityScore: cand.qualityScore,
+                edgeR: cand.edgeR,
+                entry: cand.entry,
+                stopLoss: cand.stopLoss,
+                takeProfit: cand.takeProfit,
+                bias5y: v?.bias ?? null,
+                bullishPct: v?.bullishPct ?? null,
+                bearishPct: v?.bearishPct ?? null,
+                sidewaysPct: v?.sidewaysPct ?? null,
+                expectedReturnPct: v?.expectedReturnPct ?? null,
+                kAnalogs: v?.k ?? null,
+                yearsCovered: v?.yearsCovered ?? null,
+                agreementState: p5?.state ?? "neutral",
+                rawAgreementState: p5?.rawState ?? null,
+                timeframeEligible: Boolean(p5?.timeframeEligible),
+                quoteAsOf: v?.quoteAsOf ?? cand.quoteAsOf ?? null,
+                quoteAgeSec: v?.quoteAgeSec ?? cand.dataQuality?.quoteLagSec ?? null,
+                stale: Boolean(p5?.state === "stale" || cand.dataQuality?.stale || v?.stale),
+                marketOpen: Boolean(cand.marketOpen && (v ? v.marketOpen : true)),
+                source: "scan",
+                gateVersion: PATTERN_5Y_GATE_VERSION,
+              })
+              .catch(() => {});
+          }),
+        );
+      }
     }
 
     res.json({
@@ -1162,6 +1357,7 @@ export function createServerApp(env: ServerEnv) {
       byGrade: groupByGrade(filtered),
       candidates: filtered,
       unfilteredCount: rankedAll.length,
+      pendingPatternSymbols,
       saved,
     });
   });
@@ -1202,8 +1398,20 @@ export function createServerApp(env: ServerEnv) {
       if (!deep.candidates.length) {
         return res.status(404).json({ error: `No market data for ${symbol}` });
       }
+      // Share the EXACT same live quote from Deep MTF with both the 5Y Historical Pattern report
+      // and per-timeframe 5Y confirmation badges so Deep MTF header, cards, and 5Y plan NEVER disagree.
+      const canonical = detectMarket(deep.symbol).canonical;
+      const deepQuotes = new Map<string, MarketQuote | null>([[canonical, deep.quote]]);
+      const patternReport = await analyzeHistoricalPattern(deep.symbol, {
+        quote: deep.quote,
+      }).catch(() => null);
+      const { candidates: enrichedCandidates } = await attachPattern5yConfirmation(deep.candidates, {
+        maxWaitMs: 2500,
+        concurrency: 2,
+        quotesBySymbol: deepQuotes,
+      });
       if (req.body?.save) {
-        for (const cand of deep.candidates) {
+        for (const cand of enrichedCandidates) {
           if (cand.direction !== "neutral") {
             await repo.insertSignal({ cand, source: "deep" }).catch(() => {});
           }
@@ -1214,12 +1422,17 @@ export function createServerApp(env: ServerEnv) {
         quote: deep.quote,
         verify: deep.verify,
         sentiment: deep.sentiment,
-        candidates: deep.candidates,
-        byGrade: groupByGrade(deep.candidates.filter((c) => c.direction !== "neutral")),
+        candidates: enrichedCandidates,
+        byGrade: groupByGrade(enrichedCandidates.filter((c) => c.direction !== "neutral")),
+        patternReport,
         asOf: new Date().toISOString(),
       });
     } catch (e) {
-      res.status(400).json({ error: e instanceof Error ? e.message : "Deep analysis failed" });
+      const raw = e instanceof Error ? e.message : "Deep analysis failed";
+      const safe = /Cannot read properties|TypeError|undefined/i.test(raw)
+        ? `Market data feed returned an incomplete response for ${symbol}. Please retry.`
+        : raw;
+      res.status(400).json({ error: safe });
     }
   });
 
@@ -1230,8 +1443,15 @@ export function createServerApp(env: ServerEnv) {
       (symbol, o) => getHistory(symbol, { interval: o.interval, bars: o.bars, fresh: true }),
       { maxSignals: 80 },
     );
-    const resolved = await repo.resolvedSignals(1000);
-    const stats = computeSignalStats(resolved, await repo.countOpenSignals());
+    const [resolved, openCount, shadowBreakdown] = await Promise.all([
+      repo.resolvedSignals(1000),
+      repo.countOpenSignals(),
+      repo.countShadow5yLogBreakdown().catch(() => ({ total: 0, postFix: 0, preFix: 0 })),
+    ]);
+    const stats = computeSignalStats(resolved, openCount, Date.now(), {
+      preFixShadowSnapshots: shadowBreakdown.preFix,
+      postFixShadowSnapshots: shadowBreakdown.postFix,
+    });
     res.json({ evaluation, stats });
   });
 
@@ -1247,6 +1467,27 @@ export function createServerApp(env: ServerEnv) {
     res.json({ ok: true });
   });
 
+  app.post("/api/signals/pattern-analysis", async (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? "").trim();
+      if (!symbol) return res.status(400).json({ error: "symbol is required" });
+      const report = await analyzeHistoricalPattern(symbol, {
+        windowBars: req.body?.windowBars ? Number(req.body.windowBars) : 20,
+        forecastHorizonBars: req.body?.forecastHorizonBars
+          ? Number(req.body.forecastHorizonBars)
+          : 20,
+        forceRefresh: Boolean(req.body?.forceRefresh),
+      });
+      res.json({ analysis: report });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : "Historical pattern analysis failed";
+      const safe = /Cannot read properties|TypeError|undefined/i.test(raw)
+        ? `Historical market data feed returned an incomplete response for ${String(req.body?.symbol ?? "symbol")}. Please retry.`
+        : raw;
+      res.status(400).json({ error: safe });
+    }
+  });
+
   app.get("/api/tasks", async (_req, res) => {
     const { repo } = authOf(res);
     res.json({ tasks: await repo.listTasks() });
@@ -1258,13 +1499,24 @@ export function createServerApp(env: ServerEnv) {
       ? req.body.symbols.map(String).filter(Boolean).slice(0, 12)
       : [];
     if (!symbols.length) return res.status(400).json({ error: "At least one symbol is required" });
+    const autoTrade = Boolean(req.body?.autoTrade);
+    const autoTradeMinGrade =
+      String(req.body?.autoTradeMinGrade ?? "B").toUpperCase() === "A" ? "A" : "B";
     const task = await repo.createTask({
       name: typeof req.body?.name === "string" ? req.body.name : undefined,
       symbols,
       timeframe: typeof req.body?.timeframe === "string" ? req.body.timeframe : "1h",
       intervalMin: Math.max(5, Number(req.body?.intervalMin ?? 60)),
-      minStrength: Number(req.body?.minStrength ?? 60),
+      minStrength: Number(req.body?.minStrength ?? (autoTradeMinGrade === "A" ? 75 : 60)),
       active: req.body?.active !== false,
+      autoTrade,
+      autoTradeAccountId:
+        typeof req.body?.autoTradeAccountId === "string" && req.body.autoTradeAccountId.trim()
+          ? req.body.autoTradeAccountId.trim()
+          : null,
+      autoTradeMinGrade,
+      autoTradeRiskPct: Number(req.body?.autoTradeRiskPct ?? 1),
+      autoTradeMaxTradesPerRun: Number(req.body?.autoTradeMaxTradesPerRun ?? 1),
     });
     res.status(201).json({ task });
   });
@@ -1308,7 +1560,7 @@ export function createServerApp(env: ServerEnv) {
 
   app.get("/api/risk/dashboard", async (_req, res) => {
     const { repo } = authOf(res);
-    const [accounts, limits, journal] = await Promise.all([
+    const [accounts, limits, rawJournal] = await Promise.all([
       repo.listAccounts(),
       repo.getRiskLimits(),
       repo.listJournal(300),
@@ -1316,6 +1568,7 @@ export function createServerApp(env: ServerEnv) {
     const snaps = (await Promise.all(accounts.map((a) => getAccountSnapshot(repo, a.id)))).filter(
       (s): s is NonNullable<typeof s> => s !== null,
     );
+    const journal = dedupeJournalEntries(rawJournal);
     const todayStart = new Date();
     todayStart.setUTCHours(0, 0, 0, 0);
     const todayRealizedPnlUsd = journal
@@ -1892,13 +2145,14 @@ export function createServerApp(env: ServerEnv) {
 
   app.get("/api/portfolio", async (_req, res) => {
     const { repo } = authOf(res);
-    const [accounts, limits, journal, killSwitch, personalPause] = await Promise.all([
+    const [accounts, limits, rawJournal, killSwitch, personalPause] = await Promise.all([
       repo.listAccounts(),
       repo.getRiskLimits(),
       repo.listJournal(300),
       repo.getGlobalKillSwitch(),
       repo.getPersonalPause(),
     ]);
+    const journal = dedupeJournalEntries(rawJournal);
     const snaps = (await Promise.all(accounts.map((a) => getAccountSnapshot(repo, a.id)))).filter(
       (s): s is NonNullable<typeof s> => s !== null,
     );
@@ -2029,7 +2283,8 @@ export function createServerApp(env: ServerEnv) {
   });
 
   // --- Trade Journal & AI Coach ---
-  async function reconcileJournalEntries(repo: AppRepo, entries: Awaited<ReturnType<AppRepo["listJournal"]>>) {
+  async function reconcileJournalEntries(repo: AppRepo, rawEntries: Awaited<ReturnType<AppRepo["listJournal"]>>) {
+    const entries = dedupeJournalEntries(rawEntries);
     const accountIds = Array.from(
       new Set(
         entries
@@ -2047,17 +2302,19 @@ export function createServerApp(env: ServerEnv) {
         }
       }),
     );
-    return entries.map((e) => {
-      if (!e.accountId || !e.orderId) return e;
-      const calc = pnlMaps.get(e.accountId)?.get(e.orderId);
-      if (!calc) return e;
-      return {
-        ...e,
-        grossPnlUsd: e.grossPnlUsd ?? calc.grossPnlUsd,
-        feesUsd: e.feesUsd ?? calc.feesUsd,
-        pnlUsd: e.grossPnlUsd == null ? calc.netPnlUsd : e.pnlUsd,
-      };
-    });
+    return dedupeJournalEntries(
+      entries.map((e) => {
+        if (!e.accountId || !e.orderId) return e;
+        const calc = pnlMaps.get(e.accountId)?.get(e.orderId);
+        if (!calc) return e;
+        return {
+          ...e,
+          grossPnlUsd: e.grossPnlUsd ?? calc.grossPnlUsd,
+          feesUsd: e.feesUsd ?? calc.feesUsd,
+          pnlUsd: e.grossPnlUsd == null ? calc.netPnlUsd : e.pnlUsd,
+        };
+      }),
+    );
   }
 
   app.get("/api/journal", async (req, res) => {
@@ -2140,7 +2397,7 @@ export function createServerApp(env: ServerEnv) {
 
   app.post("/api/journal/coach", async (req, res) => {
     const { repo } = authOf(res);
-    const entries = await repo.listJournal(200);
+    const entries = await reconcileJournalEntries(repo, await repo.listJournal(200));
     const question = typeof req.body?.question === "string" ? req.body.question : undefined;
     const result = await generateJournalCoachReview(entries, question);
     res.json(result);
@@ -2154,15 +2411,34 @@ export function createServerApp(env: ServerEnv) {
       repo.listNotifications(limit),
       repo.countUnreadNotifications(),
     ]);
+    const refIds = notifications
+      .map((n) => n.refId)
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+    const refSignals = refIds.length ? await repo.getSignalsByIds(refIds).catch(() => []) : [];
+    const signalById = new Map(refSignals.map((s) => [s.id, s]));
+    const enriched = notifications.map((n) => {
+      const sig = n.refId ? signalById.get(n.refId) ?? null : null;
+      const tradeSetup = extractNotificationTradeSetup({
+        type: n.type,
+        title: n.title,
+        body: n.body,
+        signal: sig,
+      });
+      return tradeSetup ? { ...n, tradeSetup } : n;
+    });
     res.json({
-      notifications,
+      notifications: enriched,
       unread,
     });
   });
 
-  app.post("/api/notifications/read", async (_req, res) => {
+  app.post("/api/notifications/read", async (req, res) => {
     const { repo } = authOf(res);
-    await repo.markNotificationsRead();
+    const body = (req.body ?? {}) as { ids?: unknown };
+    const ids = Array.isArray(body.ids)
+      ? body.ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      : undefined;
+    await repo.markNotificationsRead(ids);
     res.json({ ok: true });
   });
 
@@ -2190,7 +2466,7 @@ export function createServerApp(env: ServerEnv) {
         categories: p.categories,
         browserPush: p.browserPush,
         telegramEnabled: p.telegramEnabled,
-        telegramChatId: p.telegramChatId,
+        telegramChatIdConfigured: Boolean(p.telegramChatId && p.telegramChatId.trim()),
         telegramBotConfigured: Boolean(p.telegramBotTokenEncrypted),
         updatedAt: p.updatedAt,
       },
@@ -2200,11 +2476,11 @@ export function createServerApp(env: ServerEnv) {
   app.put("/api/notifications/preferences", async (req, res) => {
     const { repo } = authOf(res);
     let tokenEnc: string | null | undefined = undefined;
-    if (typeof req.body?.telegramBotToken === "string") {
+    if (req.body?.clearTelegramBotToken === true) {
+      tokenEnc = null;
+    } else if (typeof req.body?.telegramBotToken === "string") {
       const trimmed = req.body.telegramBotToken.trim();
-      if (!trimmed) {
-        tokenEnc = null;
-      } else {
+      if (trimmed) {
         if (!getVaultState().ready) {
           return res.status(400).json({
             error: getVaultState().error ?? "Vault key not ready to encrypt Telegram bot token.",
@@ -2212,6 +2488,13 @@ export function createServerApp(env: ServerEnv) {
         }
         tokenEnc = encryptValue(trimmed);
       }
+    }
+    let chatIdUpdate: string | null | undefined = undefined;
+    if (req.body?.clearTelegramChatId === true) {
+      chatIdUpdate = null;
+    } else if (typeof req.body?.telegramChatId === "string") {
+      const trimmedChat = req.body.telegramChatId.trim();
+      if (trimmedChat) chatIdUpdate = trimmedChat;
     }
     const saved = await repo.setNotificationPreferences({
       minGrade: req.body?.minGrade,
@@ -2221,7 +2504,7 @@ export function createServerApp(env: ServerEnv) {
       categories: req.body?.categories,
       browserPush: req.body?.browserPush,
       telegramEnabled: req.body?.telegramEnabled,
-      telegramChatId: req.body?.telegramChatId,
+      telegramChatId: chatIdUpdate,
       telegramBotTokenEncrypted: tokenEnc,
     });
     res.json({
@@ -2234,7 +2517,7 @@ export function createServerApp(env: ServerEnv) {
         categories: saved.categories,
         browserPush: saved.browserPush,
         telegramEnabled: saved.telegramEnabled,
-        telegramChatId: saved.telegramChatId,
+        telegramChatIdConfigured: Boolean(saved.telegramChatId && saved.telegramChatId.trim()),
         telegramBotConfigured: Boolean(saved.telegramBotTokenEncrypted),
         updatedAt: saved.updatedAt,
       },
@@ -2842,7 +3125,7 @@ export function createServerApp(env: ServerEnv) {
       const metaObj =
         collectedSignalCards.length || collectedSources.length || toolTrace.length
           ? {
-              ...(collectedSignalCards.length ? { signalCards: collectedSignalCards.slice(0, 12) } : {}),
+              ...(collectedSignalCards.length ? { signalCards: collectedSignalCards.slice(0, 24) } : {}),
               ...(collectedSources.length ? { sources: collectedSources.slice(0, 10) } : {}),
               ...(toolTrace.length ? { toolTrace: toolTrace.slice(0, 12) } : {}),
             }

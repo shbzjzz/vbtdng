@@ -48,12 +48,12 @@ export interface TfParam {
 }
 
 export const TF_PARAMS: Record<string, TfParam> = {
-  "5m": { pullback: 10, maxHold: 48, donchian: 20, validationBars: 4000, warmup: 60, rr: 1.5 },
-  "15m": { pullback: 8, maxHold: 32, donchian: 20, validationBars: 4000, warmup: 60, rr: 1.5 },
-  "30m": { pullback: 7, maxHold: 24, donchian: 20, validationBars: 4000, warmup: 60, rr: 1.75 },
-  "1h": { pullback: 6, maxHold: 24, donchian: 20, validationBars: 6000, warmup: 60, rr: 2 },
-  "4h": { pullback: 5, maxHold: 20, donchian: 20, validationBars: 3000, warmup: 60, rr: 2 },
-  "1d": { pullback: 5, maxHold: 15, donchian: 20, validationBars: 1500, warmup: 60, rr: 2 },
+  "5m": { pullback: 8, maxHold: 36, donchian: 20, validationBars: 4000, warmup: 60, rr: 1.35 },
+  "15m": { pullback: 7, maxHold: 28, donchian: 20, validationBars: 4000, warmup: 60, rr: 1.4 },
+  "30m": { pullback: 6, maxHold: 24, donchian: 20, validationBars: 4000, warmup: 60, rr: 1.5 },
+  "1h": { pullback: 6, maxHold: 22, donchian: 20, validationBars: 6000, warmup: 60, rr: 1.6 },
+  "4h": { pullback: 5, maxHold: 20, donchian: 20, validationBars: 3000, warmup: 60, rr: 1.65 },
+  "1d": { pullback: 5, maxHold: 20, donchian: 20, validationBars: 1500, warmup: 60, rr: 1.75 },
 };
 
 export const TIMEFRAMES = Object.keys(TF_PARAMS);

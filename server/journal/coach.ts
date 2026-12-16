@@ -69,7 +69,85 @@ function groupBucket(
   return out;
 }
 
-export function computeJournalAnalytics(entries: JournalEntry[]): JournalAnalytics {
+export function journalEntryFingerprint(e: JournalEntry): string {
+  if (e.orderId) {
+    return `ord:${e.accountId ?? ""}|${e.orderId}`;
+  }
+  const round = (n: number | null | undefined, dp = 6) =>
+    n != null && Number.isFinite(n) ? Number(n).toFixed(dp) : "null";
+  const tsBucket = Math.floor((e.closedAt ?? e.openedAt ?? 0) / 60_000);
+  return [
+    "sig",
+    e.accountId ?? "",
+    e.symbol.toUpperCase(),
+    e.side,
+    round(e.qty, 6),
+    round(e.entryPrice, 6),
+    round(e.exitPrice, 6),
+    round(e.pnlUsd, 2),
+    round(e.rMultiple, 3),
+    String(tsBucket),
+  ].join("|");
+}
+
+function journalRichnessScore(e: JournalEntry): number {
+  let score = 0;
+  if (e.orderId) score += 2;
+  if (e.notes && e.notes.trim()) score += 4;
+  if (e.strategyTag) score += 1;
+  if (e.setupTag) score += 1;
+  if (e.emotion) score += 1;
+  if (e.mistakes && e.mistakes.length) score += 2;
+  if (e.grossPnlUsd != null) score += 1;
+  if (e.rMultiple != null) score += 1;
+  return score;
+}
+
+export function dedupeJournalEntries(entries: JournalEntry[]): JournalEntry[] {
+  const byOrder = new Map<string, number>();
+  const byTradeSig = new Map<string, number>();
+  const result: JournalEntry[] = [];
+
+  for (const e of entries) {
+    const orderKey = e.orderId ? `ord:${e.accountId ?? ""}|${e.orderId}` : null;
+    const round = (n: number | null | undefined, dp = 6) =>
+      n != null && Number.isFinite(n) ? Number(n).toFixed(dp) : "null";
+    const tsBucket = Math.floor((e.closedAt ?? e.openedAt ?? 0) / 60_000);
+    const sigKey = [
+      "sig",
+      e.accountId ?? "",
+      e.symbol.toUpperCase(),
+      e.side,
+      round(e.qty, 6),
+      round(e.entryPrice, 6),
+      round(e.exitPrice, 6),
+      round(e.pnlUsd, 2),
+      round(e.rMultiple, 3),
+      String(tsBucket),
+    ].join("|");
+
+    const existingIdx =
+      (orderKey != null ? byOrder.get(orderKey) : undefined) ?? byTradeSig.get(sigKey);
+    if (existingIdx !== undefined) {
+      if (journalRichnessScore(e) > journalRichnessScore(result[existingIdx])) {
+        result[existingIdx] = e;
+      }
+      if (orderKey != null) byOrder.set(orderKey, existingIdx);
+      byTradeSig.set(sigKey, existingIdx);
+      continue;
+    }
+
+    const idx = result.length;
+    result.push(e);
+    if (orderKey != null) byOrder.set(orderKey, idx);
+    byTradeSig.set(sigKey, idx);
+  }
+
+  return result;
+}
+
+export function computeJournalAnalytics(rawEntries: JournalEntry[]): JournalAnalytics {
+  const entries = dedupeJournalEntries(rawEntries);
   const closed = entries.filter((e) => e.pnlUsd != null);
   const wins = closed.filter((e) => (e.pnlUsd ?? 0) > 0);
   const losses = closed.filter((e) => (e.pnlUsd ?? 0) < 0);

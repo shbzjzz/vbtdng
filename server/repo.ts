@@ -329,6 +329,7 @@ function signalFromRow(r: Record<string, unknown>) {
     costPct: num(r.cost_pct),
     costR,
     dataQuality: dq,
+    pattern5y: parse<Record<string, unknown> | null>(r.pattern_5y, null),
     sessionLabel: str(r.session_label),
     eventRisk: str(r.event_risk),
     factors: parse(r.factors, []),
@@ -1130,6 +1131,58 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       const id = uid();
       const ts = now();
       const targetUser = input.userId ?? userId ?? "";
+      // Prevent duplicate journal rows for the same closing order or identical trade signature
+      if (input.orderId) {
+        const existingByOrder = targetUser
+          ? await first<Record<string, unknown>>(
+              "SELECT * FROM trade_journal WHERE user_id = ? AND order_id = ? LIMIT 1",
+              targetUser,
+              input.orderId,
+            )
+          : await first<Record<string, unknown>>(
+              "SELECT * FROM trade_journal WHERE order_id = ? LIMIT 1",
+              input.orderId,
+            );
+        if (existingByOrder) return journalFromRow(existingByOrder);
+      }
+      if (input.closedAt != null && input.exitPrice != null && input.pnlUsd != null) {
+        const windowStart = input.closedAt - 60_000;
+        const windowEnd = input.closedAt + 60_000;
+        const candidates = targetUser
+          ? await all<Record<string, unknown>>(
+              `SELECT * FROM trade_journal
+               WHERE user_id = ? AND UPPER(symbol) = UPPER(?) AND side = ?
+                 AND closed_at >= ? AND closed_at <= ?
+               LIMIT 10`,
+              targetUser,
+              input.symbol,
+              input.side,
+              windowStart,
+              windowEnd,
+            )
+          : await all<Record<string, unknown>>(
+              `SELECT * FROM trade_journal
+               WHERE UPPER(symbol) = UPPER(?) AND side = ?
+                 AND closed_at >= ? AND closed_at <= ?
+               LIMIT 10`,
+              input.symbol,
+              input.side,
+              windowStart,
+              windowEnd,
+            );
+        const dup = candidates.map(journalFromRow).find(
+          (c) =>
+            (c.accountId ?? null) === (input.accountId ?? null) &&
+            Math.abs(c.qty - input.qty) < 1e-6 &&
+            Math.abs(c.entryPrice - input.entryPrice) < 1e-6 &&
+            c.exitPrice != null &&
+            Math.abs(c.exitPrice - input.exitPrice!) < 1e-6 &&
+            c.pnlUsd != null &&
+            Math.abs(c.pnlUsd - input.pnlUsd!) < 0.01,
+        );
+        if (dup) return dup;
+      }
+
       await run(
         `INSERT INTO trade_journal (
           id, user_id, account_id, order_id, symbol, market, side, qty,
@@ -1378,7 +1431,24 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         `${SIGNAL_WITH_PLAN} WHERE ${dupWhere.join(" AND ")} ORDER BY s.created_at DESC LIMIT 1`,
         ...dupArgs,
       );
-      if (dup) return { ...signalFromRow(dup), duplicate: true };
+      if (dup) {
+        const existingP5 = (dup as Record<string, unknown>).pattern_5y
+          ? parse<Record<string, unknown> | null>((dup as Record<string, unknown>).pattern_5y, null)
+          : null;
+        const incomingP5 = (cand as { pattern5y?: { state?: string } | null }).pattern5y ?? null;
+        if (incomingP5 && (!existingP5 || existingP5.state === "computing") && incomingP5.state !== "computing") {
+          await run(
+            "UPDATE signals SET pattern_5y = ? WHERE id = ?",
+            JSON.stringify(incomingP5),
+            String(dup.id),
+          ).catch(() => {});
+          dup.pattern_5y = JSON.stringify(incomingP5);
+        }
+        return { ...signalFromRow(dup), duplicate: true };
+      }
+      const pattern5yJson = (cand as { pattern5y?: unknown }).pattern5y
+        ? JSON.stringify((cand as { pattern5y?: unknown }).pattern5y)
+        : null;
       await db.batch([
         db
           .prepare(
@@ -1386,8 +1456,8 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
               id, user_id, symbol, market, timeframe, direction, strength, quality_score, regime, grade, setup, setup_label,
               entry, stop_loss, take_profit, risk_reward, time_horizon, stop_atr, trigger, trigger_bar, signal_ts,
               confluence, prob, edge_r, cost_pct, cost_r, data_quality, session_label, event_risk, factors,
-              sentiment, levels, news_used, validation, rationale, source, task_id, status, created_at, analyzed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+              sentiment, levels, news_used, validation, rationale, source, task_id, pattern_5y, status, created_at, analyzed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
           )
           .bind(
             sid,
@@ -1437,6 +1507,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
             cand.rationale,
             source,
             taskId,
+            pattern5yJson,
             ts,
             Date.parse(cand.analyzedAt) || ts,
           ),
@@ -1453,6 +1524,246 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       ]);
       const inserted = await this.getSignal(sid);
       return { ...inserted!, duplicate: false };
+    },
+
+    async updateSignalPattern5y(signalId: string, pattern5y: unknown) {
+      const json = pattern5y ? JSON.stringify(pattern5y) : null;
+      if (userId) {
+        await run("UPDATE signals SET pattern_5y = ? WHERE id = ? AND user_id = ?", json, signalId, userId);
+      } else {
+        await run("UPDATE signals SET pattern_5y = ? WHERE id = ?", json, signalId);
+      }
+    },
+
+    async logShadow5yEntry(entry: {
+      signalId?: string | null;
+      loggedAtDubai: string;
+      symbol: string;
+      timeframe: string;
+      direction: string;
+      grade?: string | null;
+      qualityScore?: number | null;
+      edgeR?: number | null;
+      entry: number;
+      stopLoss: number;
+      takeProfit: number;
+      bias5y?: string | null;
+      bullishPct?: number | null;
+      bearishPct?: number | null;
+      sidewaysPct?: number | null;
+      expectedReturnPct?: number | null;
+      kAnalogs?: number | null;
+      yearsCovered?: number | null;
+      agreementState: string;
+      rawAgreementState?: string | null;
+      timeframeEligible: boolean;
+      quoteAsOf?: string | null;
+      quoteAgeSec?: number | null;
+      stale: boolean;
+      marketOpen: boolean;
+      source?: string | null;
+      gateVersion?: string | null;
+    }) {
+      const id = `sh5y_${uid()}`;
+      const nowTs = Date.now();
+      await run(
+        `INSERT INTO pattern_5y_shadow_log (
+          id, user_id, signal_id, logged_at_dubai, symbol, timeframe, direction, grade, quality_score, edge_r,
+          entry, stop_loss, take_profit, bias_5y, bullish_pct, bearish_pct, sideways_pct, expected_return_pct,
+          k_analogs, years_covered, agreement_state, raw_agreement_state, timeframe_eligible,
+          quote_as_of, quote_age_sec, stale, market_open, source, gate_version, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        userId,
+        entry.signalId ?? null,
+        entry.loggedAtDubai,
+        entry.symbol,
+        entry.timeframe,
+        entry.direction,
+        entry.grade ?? null,
+        entry.qualityScore ?? null,
+        entry.edgeR ?? null,
+        entry.entry,
+        entry.stopLoss,
+        entry.takeProfit,
+        entry.bias5y ?? null,
+        entry.bullishPct ?? null,
+        entry.bearishPct ?? null,
+        entry.sidewaysPct ?? null,
+        entry.expectedReturnPct ?? null,
+        entry.kAnalogs ?? null,
+        entry.yearsCovered ?? null,
+        entry.agreementState,
+        entry.rawAgreementState ?? null,
+        entry.timeframeEligible ? 1 : 0,
+        entry.quoteAsOf ?? null,
+        entry.quoteAgeSec ?? null,
+        entry.stale ? 1 : 0,
+        entry.marketOpen ? 1 : 0,
+        entry.source ?? "scan",
+        entry.gateVersion ?? "v2_quote_only",
+        nowTs,
+      );
+      return id;
+    },
+
+    async backfillComputingShadow5y(
+      symbol: string,
+      evaluateFor: (direction: "buy" | "sell" | "neutral", timeframe: string, signalStale: boolean, signalMarketOpen: boolean) => {
+        state: string;
+        rawState: string;
+        timeframeEligible: boolean;
+        verdict: {
+          bias: string;
+          bullishPct: number;
+          bearishPct: number;
+          sidewaysPct: number;
+          expectedReturnPct: number;
+          k: number;
+          yearsCovered: number;
+          quoteAsOf: string | null;
+          quoteAgeSec: number | null;
+          stale: boolean;
+          marketOpen: boolean;
+        } | null;
+        full: unknown;
+      },
+    ) {
+      const openRows = userId
+        ? await all<Record<string, unknown>>(
+            "SELECT id, direction, timeframe, data_quality, pattern_5y FROM signals WHERE user_id = ? AND symbol = ? AND status = 'open' ORDER BY created_at DESC LIMIT 20",
+            userId,
+            symbol,
+          )
+        : await all<Record<string, unknown>>(
+            "SELECT id, direction, timeframe, data_quality, pattern_5y FROM signals WHERE symbol = ? AND status = 'open' ORDER BY created_at DESC LIMIT 20",
+            symbol,
+          );
+      for (const r of openRows) {
+        const cur = parse<{ state?: string } | null>(r.pattern_5y, null);
+        if (cur && cur.state && cur.state !== "computing") continue;
+        const dq = parse<{ stale?: boolean; marketOpen?: boolean } | null>(r.data_quality, null);
+        const res = evaluateFor(
+          String(r.direction) as "buy" | "sell" | "neutral",
+          String(r.timeframe),
+          Boolean(dq?.stale),
+          dq?.marketOpen !== false,
+        );
+        if (res.state === "computing") continue;
+        await run("UPDATE signals SET pattern_5y = ? WHERE id = ?", JSON.stringify(res.full), String(r.id)).catch(() => {});
+      }
+      const shadowRows = userId
+        ? await all<Record<string, unknown>>(
+            "SELECT id, direction, timeframe, stale, market_open FROM pattern_5y_shadow_log WHERE user_id = ? AND symbol = ? AND agreement_state = 'computing' ORDER BY created_at DESC LIMIT 30",
+            userId,
+            symbol,
+          )
+        : await all<Record<string, unknown>>(
+            "SELECT id, direction, timeframe, stale, market_open FROM pattern_5y_shadow_log WHERE symbol = ? AND agreement_state = 'computing' ORDER BY created_at DESC LIMIT 30",
+            symbol,
+          );
+      for (const sr of shadowRows) {
+        const res = evaluateFor(
+          String(sr.direction) as "buy" | "sell" | "neutral",
+          String(sr.timeframe),
+          Boolean(sr.stale),
+          sr.market_open !== 0,
+        );
+        if (res.state === "computing") continue;
+        const v = res.verdict;
+        await run(
+          `UPDATE pattern_5y_shadow_log
+             SET bias_5y = ?, bullish_pct = ?, bearish_pct = ?, sideways_pct = ?, expected_return_pct = ?,
+                 k_analogs = ?, years_covered = ?, agreement_state = ?, raw_agreement_state = ?,
+                 timeframe_eligible = ?, quote_as_of = ?, quote_age_sec = ?, stale = ?, market_open = ?,
+                 gate_version = ?
+           WHERE id = ?`,
+          v?.bias ?? null,
+          v?.bullishPct ?? null,
+          v?.bearishPct ?? null,
+          v?.sidewaysPct ?? null,
+          v?.expectedReturnPct ?? null,
+          v?.k ?? null,
+          v?.yearsCovered ?? null,
+          res.state,
+          res.rawState,
+          res.timeframeEligible ? 1 : 0,
+          v?.quoteAsOf ?? null,
+          v?.quoteAgeSec ?? null,
+          v?.stale ? 1 : 0,
+          v?.marketOpen === false ? 0 : 1,
+          "v2_quote_only",
+          String(sr.id),
+        ).catch(() => {});
+      }
+    },
+
+    async countShadow5yLogBreakdown() {
+      const rows = userId
+        ? await all<{ gate_version: string | null; cnt: number }>(
+            "SELECT gate_version, COUNT(*) AS cnt FROM pattern_5y_shadow_log WHERE user_id = ? GROUP BY gate_version",
+            userId,
+          )
+        : await all<{ gate_version: string | null; cnt: number }>(
+            "SELECT gate_version, COUNT(*) AS cnt FROM pattern_5y_shadow_log GROUP BY gate_version",
+          );
+      let postFix = 0;
+      let preFix = 0;
+      for (const r of rows) {
+        const n = Number(r.cnt ?? 0);
+        if (String(r.gate_version ?? "") === "v2_quote_only") postFix += n;
+        else preFix += n;
+      }
+      return { total: postFix + preFix, postFix, preFix };
+    },
+
+    async listShadow5yLogs(limit = 100) {
+      const lim = Math.min(Math.max(limit, 1), 500);
+      const rows = userId
+        ? await all<Record<string, unknown>>(
+            "SELECT * FROM pattern_5y_shadow_log WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            userId,
+            lim,
+          )
+        : await all<Record<string, unknown>>(
+            "SELECT * FROM pattern_5y_shadow_log ORDER BY created_at DESC LIMIT ?",
+            lim,
+          );
+      return rows.map((r) => {
+        const gateVersion = str(r.gate_version);
+        return {
+          id: String(r.id),
+          signalId: str(r.signal_id),
+          loggedAtDubai: String(r.logged_at_dubai ?? ""),
+          symbol: String(r.symbol),
+          timeframe: String(r.timeframe),
+          direction: String(r.direction),
+          grade: str(r.grade),
+          qualityScore: num(r.quality_score),
+          edgeR: num(r.edge_r),
+          entry: num0(r.entry),
+          stopLoss: num0(r.stop_loss),
+          takeProfit: num0(r.take_profit),
+          bias5y: str(r.bias_5y),
+          bullishPct: num(r.bullish_pct),
+          bearishPct: num(r.bearish_pct),
+          sidewaysPct: num(r.sideways_pct),
+          expectedReturnPct: num(r.expected_return_pct),
+          kAnalogs: num(r.k_analogs),
+          yearsCovered: num(r.years_covered),
+          agreementState: String(r.agreement_state ?? "neutral"),
+          rawAgreementState: str(r.raw_agreement_state),
+          timeframeEligible: Boolean(r.timeframe_eligible),
+          quoteAsOf: str(r.quote_as_of),
+          quoteAgeSec: num(r.quote_age_sec),
+          stale: Boolean(r.stale),
+          marketOpen: r.market_open !== 0,
+          source: str(r.source),
+          gateVersion,
+          preFix: gateVersion !== "v2_quote_only",
+          createdAt: num0(r.created_at),
+        };
+      });
     },
 
     async listSignals({
@@ -1629,24 +1940,110 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           createdAt: s.createdAt,
           exitTs: s.exitTs,
           strength: s.strength,
+          pattern5y: s.pattern5y ?? null,
         };
       });
       return dedupeSignalRows(mapped);
     },
 
-    // --- Scan Tasks ---
-    async listTasks() {
-      if (userId) {
-        return (
-          await all<Record<string, unknown>>(
-            "SELECT * FROM scan_tasks WHERE user_id = ? ORDER BY created_at DESC",
+    async getSignalsByIds(ids: string[]) {
+      const unique = Array.from(new Set(ids.filter((x) => typeof x === "string" && x.trim().length > 0))).slice(0, 100);
+      if (!unique.length) return [];
+      const placeholders = unique.map(() => "?").join(", ");
+      const rows = userId
+        ? await all<Record<string, unknown>>(
+            `SELECT * FROM signals WHERE user_id = ? AND id IN (${placeholders})`,
             userId,
+            ...unique,
           )
-        ).map(taskFromRow);
-      }
-      return (
-        await all<Record<string, unknown>>("SELECT * FROM scan_tasks ORDER BY created_at DESC")
-      ).map(taskFromRow);
+        : await all<Record<string, unknown>>(
+            `SELECT * FROM signals WHERE id IN (${placeholders})`,
+            ...unique,
+          );
+      return rows.map(signalFromRow);
+    },
+
+    // --- Scan Tasks ---
+    async _loadTaskConfig(id: string): Promise<{
+      autoTrade: boolean;
+      autoTradeAccountId: string | null;
+      autoTradeMinGrade: "A" | "B";
+      autoTradeRiskPct: number;
+      autoTradeMaxTradesPerRun: number;
+      lastRunSummary: string | null;
+    }> {
+      const cfg = (await this.kvGet(`task_cfg:${id}`).catch(() => null)) as Record<
+        string,
+        unknown
+      > | null;
+      const rawGrade = String(cfg?.autoTradeMinGrade ?? "B").toUpperCase();
+      const rawRisk = Number(cfg?.autoTradeRiskPct ?? 1);
+      const rawMax = Number(cfg?.autoTradeMaxTradesPerRun ?? 1);
+      return {
+        autoTrade: Boolean(cfg?.autoTrade),
+        autoTradeAccountId:
+          typeof cfg?.autoTradeAccountId === "string" && cfg.autoTradeAccountId.trim()
+            ? cfg.autoTradeAccountId.trim()
+            : null,
+        autoTradeMinGrade: rawGrade === "A" ? "A" : "B",
+        autoTradeRiskPct: Number.isFinite(rawRisk) ? Math.max(0.1, Math.min(5, rawRisk)) : 1,
+        autoTradeMaxTradesPerRun: Number.isFinite(rawMax)
+          ? Math.max(1, Math.min(5, Math.round(rawMax)))
+          : 1,
+        lastRunSummary:
+          typeof cfg?.lastRunSummary === "string" && cfg.lastRunSummary.trim()
+            ? cfg.lastRunSummary
+            : null,
+      };
+    },
+
+    async _saveTaskConfig(
+      id: string,
+      patch: Partial<{
+        autoTrade: boolean;
+        autoTradeAccountId: string | null;
+        autoTradeMinGrade: "A" | "B";
+        autoTradeRiskPct: number;
+        autoTradeMaxTradesPerRun: number;
+        lastRunSummary: string | null;
+      }>,
+    ) {
+      const prev = await this._loadTaskConfig(id);
+      const next = {
+        ...prev,
+        ...patch,
+        autoTradeMinGrade: (patch.autoTradeMinGrade ?? prev.autoTradeMinGrade) === "A" ? "A" : "B",
+        autoTradeRiskPct: Math.max(
+          0.1,
+          Math.min(5, Number(patch.autoTradeRiskPct ?? prev.autoTradeRiskPct) || 1),
+        ),
+        autoTradeMaxTradesPerRun: Math.max(
+          1,
+          Math.min(5, Math.round(Number(patch.autoTradeMaxTradesPerRun ?? prev.autoTradeMaxTradesPerRun) || 1)),
+        ),
+      };
+      // Store with a 5-year TTL in kv so it works seamlessly on both Postgres & SQLite with zero DDL changes
+      await this.kvSet(`task_cfg:${id}`, next, 5 * 365 * 86_400_000);
+      return next;
+    },
+
+    async listTasks() {
+      const rows = userId
+        ? (
+            await all<Record<string, unknown>>(
+              "SELECT * FROM scan_tasks WHERE user_id = ? ORDER BY created_at DESC",
+              userId,
+            )
+          ).map(taskFromRow)
+        : (
+            await all<Record<string, unknown>>("SELECT * FROM scan_tasks ORDER BY created_at DESC")
+          ).map(taskFromRow);
+      return Promise.all(
+        rows.map(async (t) => ({
+          ...t,
+          ...(await this._loadTaskConfig(t.id)),
+        })),
+      );
     },
 
     async getTask(id: string) {
@@ -1657,7 +2054,12 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
             userId,
           )
         : await first<Record<string, unknown>>("SELECT * FROM scan_tasks WHERE id = ?", id);
-      return r ? taskFromRow(r) : null;
+      if (!r) return null;
+      const base = taskFromRow(r);
+      return {
+        ...base,
+        ...(await this._loadTaskConfig(base.id)),
+      };
     },
 
     async createTask(input: {
@@ -1667,6 +2069,11 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       intervalMin?: number;
       minStrength?: number;
       active?: boolean;
+      autoTrade?: boolean;
+      autoTradeAccountId?: string | null;
+      autoTradeMinGrade?: "A" | "B";
+      autoTradeRiskPct?: number;
+      autoTradeMaxTradesPerRun?: number;
     }) {
       const id = uid();
       const ts = now();
@@ -1683,6 +2090,21 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         ts,
         ts,
       );
+      if (
+        input.autoTrade !== undefined ||
+        input.autoTradeAccountId !== undefined ||
+        input.autoTradeMinGrade !== undefined ||
+        input.autoTradeRiskPct !== undefined ||
+        input.autoTradeMaxTradesPerRun !== undefined
+      ) {
+        await this._saveTaskConfig(id, {
+          autoTrade: Boolean(input.autoTrade),
+          autoTradeAccountId: input.autoTradeAccountId ?? null,
+          autoTradeMinGrade: input.autoTradeMinGrade === "A" ? "A" : "B",
+          autoTradeRiskPct: input.autoTradeRiskPct ?? 1,
+          autoTradeMaxTradesPerRun: input.autoTradeMaxTradesPerRun ?? 1,
+        });
+      }
       return await this.getTask(id);
     },
 
@@ -1696,6 +2118,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         intervalMin: "interval_min",
         minStrength: "min_strength",
       };
+      const cfgPatch: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(patch)) {
         if (v === undefined) continue;
         if (k === "symbols") {
@@ -1708,6 +2131,17 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           vals.push(v ? 1 : 0);
           continue;
         }
+        if (
+          k === "autoTrade" ||
+          k === "autoTradeAccountId" ||
+          k === "autoTradeMinGrade" ||
+          k === "autoTradeRiskPct" ||
+          k === "autoTradeMaxTradesPerRun" ||
+          k === "lastRunSummary"
+        ) {
+          cfgPatch[k] = v;
+          continue;
+        }
         if (k in map) {
           sets.push(`${map[k]} = ?`);
           vals.push(v);
@@ -1717,12 +2151,20 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         vals.push(id);
         await run(`UPDATE scan_tasks SET ${sets.join(", ")} WHERE id = ?`, ...vals);
       }
+      if (Object.keys(cfgPatch).length > 0) {
+        await this._saveTaskConfig(id, cfgPatch as any);
+      }
       return this.getTask(id);
+    },
+
+    async saveTaskRunSummary(id: string, summary: string) {
+      await this._saveTaskConfig(id, { lastRunSummary: summary.slice(0, 300) });
     },
 
     async deleteTask(id: string) {
       if (userId) await run("DELETE FROM scan_tasks WHERE id = ? AND user_id = ?", id, userId);
       else await run("DELETE FROM scan_tasks WHERE id = ?", id);
+      await run("DELETE FROM kv WHERE k = ?", `task_cfg:${id}`).catch(() => {});
     },
 
     async claimDueTasks(limit: number, workerId: string) {
@@ -1852,7 +2294,26 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       return r ? notificationFromRow(r) : null;
     },
 
-    async markNotificationsRead() {
+    async markNotificationsRead(ids?: string[]) {
+      const cleanIds = Array.isArray(ids)
+        ? ids.map((id) => String(id).trim()).filter(Boolean).slice(0, 100)
+        : [];
+      if (cleanIds.length > 0) {
+        const placeholders = cleanIds.map(() => "?").join(",");
+        if (userId) {
+          await run(
+            `UPDATE notifications SET read = 1 WHERE read = 0 AND user_id = ? AND id IN (${placeholders})`,
+            userId,
+            ...cleanIds,
+          );
+        } else {
+          await run(
+            `UPDATE notifications SET read = 1 WHERE read = 0 AND id IN (${placeholders})`,
+            ...cleanIds,
+          );
+        }
+        return;
+      }
       if (userId) {
         await run("UPDATE notifications SET read = 1 WHERE read = 0 AND user_id = ?", userId);
       } else {

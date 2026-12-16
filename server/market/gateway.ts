@@ -185,6 +185,7 @@ export async function getHistory(
   if (deep) deepFetches.push(Date.now());
   const attempts: HistoryAttempt[] = [];
 
+  let bestFallback: HistoryResult | null = null;
   for (const sourceId of getChain(detected.market)) {
     const source = SOURCES[sourceId];
     if (!source || !source.supports(detected.market)) continue;
@@ -211,6 +212,12 @@ export async function getHistory(
       if (!trimmed.length) throw new Error("no bars in range");
       const last = trimmed[trimmed.length - 1];
       const lastBarCloseTs = (last.ts ?? Date.now()) + intervalMs(interval);
+      attempts.push({
+        source: sourceId,
+        ok: true,
+        bars: trimmed.length,
+        ms: Date.now() - started,
+      });
       const result: HistoryResult = {
         symbol: detected.canonical,
         market: detected.market,
@@ -219,26 +226,32 @@ export async function getHistory(
         currency,
         adjusted: adjusted ?? (sourceId === "tencent" || sourceId === "eastmoney"),
         interval,
-        attempts,
+        attempts: attempts.map((a) => ({ ...a })),
         fetchedAt: new Date().toISOString(),
         partial: Boolean(last.partial),
         lastBarTs: last.ts,
         lastBarCloseTs,
         lagSec: Math.max(0, Math.round((Date.now() - lastBarCloseTs) / 1000)),
       };
-      attempts.push({
-        source: sourceId,
-        ok: true,
-        bars: trimmed.length,
-        ms: Date.now() - started,
-      });
-      const untilClose = lastBarCloseTs - Date.now() + 45_000;
+
+      // For deep daily multi-year requests (e.g. 5Y crypto), if the first source returns
+      // truncated history (< 70% of requested bars), check remaining sources and keep the deepest.
+      if (interval === "1d" && deep && trimmed.length < Math.floor(barsWanted * 0.7)) {
+        if (!bestFallback || trimmed.length > bestFallback.bars.length) {
+          bestFallback = result;
+        }
+        continue;
+      }
+
+      const finalResult =
+        bestFallback && bestFallback.bars.length > result.bars.length ? bestFallback : result;
+      const untilClose = (finalResult.lastBarCloseTs ?? Date.now()) - Date.now() + 45_000;
       const ttl =
         barsWanted >= 1000
           ? Math.min(60 * 60_000, Math.max(20_000, untilClose))
           : (HISTORY_TTL[interval] ?? 60_000);
-      cacheSet(key, result, ttl, deep ? ttl + 90 * 60_000 : ttl);
-      return result;
+      cacheSet(key, finalResult, ttl, deep ? ttl + 90 * 60_000 : ttl);
+      return finalResult;
     } catch (err) {
       markFailure(breakerKey);
       attempts.push({
@@ -248,6 +261,12 @@ export async function getHistory(
         ms: Date.now() - started,
       });
     }
+  }
+
+  if (bestFallback) {
+    const ttl = Math.min(30 * 60_000, HISTORY_TTL[interval] ?? 60_000);
+    cacheSet(key, bestFallback, ttl, ttl);
+    return bestFallback;
   }
 
   const summary = attempts.map((a) => `${a.source}: ${a.ok ? "ok" : a.error}`).join("; ");
@@ -269,6 +288,15 @@ export async function getQuote(
 ): Promise<MarketQuote> {
   const detected = detectMarket(rawSymbol);
   const key = `quote:${detected.market}:${detected.canonical}`;
+  const staleLimitSec =
+    detected.market === "crypto"
+      ? 180
+      : detected.market === "forex"
+        ? 600
+        : detected.market === "global"
+          ? 360
+          : 240;
+
   if (!options?.fresh) {
     const cached = cacheGet<MarketQuote>(key);
     if (cached) {
@@ -276,9 +304,16 @@ export async function getQuote(
         cached.asOfTs != null
           ? Math.max(0, Math.round((Date.now() - cached.asOfTs) / 1000))
           : cached.lagSec ?? null;
+      const isLaggedOpen =
+        cached.marketOpen === true && lagSec != null && lagSec > staleLimitSec;
       return {
         ...cached,
         lagSec,
+        cached: true,
+        stale: Boolean(cached.stale) || isLaggedOpen,
+        staleReason: isLaggedOpen
+          ? `Quote is ${lagSec}s old (>${staleLimitSec}s limit, ${cached.source})`
+          : cached.staleReason ?? null,
       };
     }
   }
@@ -299,14 +334,15 @@ export async function getQuote(
     }
     try {
       const quote = await source.fetchQuote(detected.market, detected.canonical);
-      const staleLimitSec = detected.market === "crypto" ? 180 : 300;
       const isLaggedOpen =
         quote.marketOpen === true && quote.lagSec != null && quote.lagSec > staleLimitSec;
       const enriched: MarketQuote = {
         ...quote,
+        cached: false,
+        fetchedAt: new Date().toISOString(),
         stale: Boolean(quote.stale) || isLaggedOpen,
         staleReason: isLaggedOpen
-          ? `Live quote is ${quote.lagSec}s old (${quote.source})`
+          ? `Live quote is ${quote.lagSec}s old (>${staleLimitSec}s limit, ${quote.source})`
           : quote.staleReason ?? null,
       };
       cacheSet(key, enriched, QUOTE_TTL);

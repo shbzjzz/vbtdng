@@ -14,6 +14,12 @@ import {
   type TradePlan,
   tradePlanStatus,
 } from "./plan.ts";
+import {
+  evaluatePatternAgreement,
+  type Pattern5yConfirmation,
+  type Pattern5yVerdict,
+  warmPatternVerdicts,
+} from "./pattern-analog.ts";
 import { getPooledStats } from "./pooled.ts";
 import { getSentiment, type SentimentResult } from "./sentiment.ts";
 import {
@@ -37,7 +43,7 @@ export const QUOTE_STALE_SEC: Record<string, number> = {
   a_share: 240,
   hk: 240,
   global: 360,
-  crypto: 150,
+  crypto: 180,
 };
 
 export function formatDubaiAsOf(isoOrTs?: string | number | null): string {
@@ -170,6 +176,7 @@ export interface SignalCandidate {
     sentiment: number;
     matched: boolean;
   }>;
+  pattern5y?: Pattern5yConfirmation | null;
 }
 
 export function validateAll(
@@ -189,7 +196,7 @@ export function validateAll(
   const key = `${symbol}|${timeframe}|${lastTs}|${poolStamp}|${costPct}`;
   const hit = validationCache.get(key);
   if (hit && Date.now() - hit.at < VALIDATION_TTL) return hit.stats;
-  const replay = { rr: params.rr, atrMult: 1.5, maxHold: params.maxHold, costPct };
+  const replay = { rr: params.rr, atrMult: 1.1, maxHold: params.maxHold, costPct };
   const stats = new Map<string, SetupStats>();
   for (const id of ["trend_pullback", "breakout", "mean_reversion", "momentum_shift"]) {
     for (const dir of [1, -1] as const) {
@@ -451,6 +458,161 @@ function computeSetupQualityScore(input: {
   return Math.max(0, Math.min(100, total));
 }
 
+export interface RealisticLevelsResult {
+  stopLoss: number;
+  takeProfit: number;
+  slDist: number;
+  tpDist: number;
+  riskReward: number;
+  stopAtr: number;
+  tpAtr: number;
+  costR: number;
+  nearestSupport: number | null;
+  nearestResistance: number | null;
+  recentReach: number | null;
+  levelNote: string;
+}
+
+/**
+ * Compute realistic, reachable Stop-Loss and Take-Profit levels anchored to
+ * local swing structure, key Support/Resistance zones, ATR bounds, and the
+ * historical rolling horizon excursion distribution so targets actually close.
+ */
+export function computeRealisticLevels(args: {
+  bars: CandleBar[];
+  price: number;
+  atr: number;
+  dir: 1 | -1;
+  pullbackBars?: number;
+  horizonBars?: number;
+  baseRr?: number;
+  costPct?: number;
+  market: MarketKind;
+  symbol: string;
+}): RealisticLevelsResult {
+  const { bars, price, dir, market, symbol } = args;
+  const atrVal = Math.max(args.atr, price * 0.0005, 1e-9);
+  const pullbackBars = Math.max(3, args.pullbackBars ?? 6);
+  const horizonBars = Math.max(8, Math.min(24, args.horizonBars ?? 20));
+  const baseRr = Math.max(1.2, Math.min(2.0, args.baseRr ?? 1.55));
+  const costPct = Math.max(0, args.costPct ?? 0);
+
+  // Key support & resistance levels around current price
+  const recentForSr = bars.slice(-160);
+  const srTolerance = market === "forex" ? 0.25 : market === "crypto" ? 0.9 : 0.6;
+  const allLevels = recentForSr.length >= 20 ? findLevels(recentForSr, 3, 3, srTolerance) : [];
+  const around = levelsAround(allLevels, price);
+  const supports = around
+    .filter((l) => l.price < price)
+    .sort((a, b) => b.price - a.price); // nearest support first
+  const resistances = around
+    .filter((l) => l.price > price)
+    .sort((a, b) => a.price - b.price); // nearest resistance first
+  const nearestSupport = supports[0]?.price ?? null;
+  const nearestResistance = resistances[0]?.price ?? null;
+
+  // Measure realistic historical favorable reach (70th percentile of rolling horizon moves)
+  const sampleBars = bars.slice(-240);
+  const favMoves: number[] = [];
+  if (sampleBars.length > horizonBars + 10) {
+    for (let idx = 0; idx < sampleBars.length - horizonBars; idx++) {
+      const ref = sampleBars[idx].close;
+      if (!(ref > 0)) continue;
+      let maxFav = 0;
+      for (let j = idx + 1; j <= idx + horizonBars; j++) {
+        const move = dir === 1 ? sampleBars[j].high - ref : ref - sampleBars[j].low;
+        if (move > maxFav) maxFav = move;
+      }
+      if (maxFav > 0) favMoves.push(maxFav);
+    }
+  }
+  favMoves.sort((a, b) => a - b);
+  const recentReach =
+    favMoves.length >= 12 ? favMoves[Math.floor(favMoves.length * 0.7)] : null;
+
+  // 1) Realistic Stop Loss: tight swing invalidation + 0.15 ATR buffer, bounded [0.75 ATR, 1.45 ATR]
+  const winBars = bars.slice(-pullbackBars);
+  const swingStructural =
+    winBars.length > 0
+      ? dir === 1
+        ? price - Math.min(...winBars.map((b) => b.low)) + 0.15 * atrVal
+        : Math.max(...winBars.map((b) => b.high)) - price + 0.15 * atrVal
+      : 1.05 * atrVal;
+
+  let slDist = Math.max(0.75 * atrVal, Math.min(1.45 * atrVal, swingStructural));
+
+  // If a nearby structural S/R invalidation sits cleanly inside [0.75, 1.45] ATR, tuck SL just behind it
+  const invLevel = dir === 1 ? nearestSupport : nearestResistance;
+  let slAnchoredToSr = false;
+  if (invLevel != null) {
+    const srStopDist = Math.abs(price - invLevel) + 0.15 * atrVal;
+    if (srStopDist >= 0.75 * atrVal && srStopDist <= 1.45 * atrVal) {
+      slDist = srStopDist;
+      slAnchoredToSr = true;
+    }
+  }
+
+  // Ensure trading cost doesn't consume an excessive share of stop risk (cap expansion at 1.6 ATR)
+  let costR = slDist > 0 ? (costPct * price) / slDist : 0;
+  if (costR > MAX_COST_R) {
+    slDist = Math.min(1.6 * atrVal, Math.max(slDist, (costPct * price) / MAX_COST_R));
+    costR = slDist > 0 ? (costPct * price) / slDist : 0;
+  }
+
+  // 2) Realistic, Reachable Take Profit:
+  //    Start with slDist * baseRr, cap at 2.4 ATR and 95% of historical 20-bar 70th-percentile reach,
+  //    and front-run the nearest opposing S/R barrier when it sits within reach.
+  const maxAtrTp = 2.4 * atrVal;
+  let tpDist = Math.min(slDist * baseRr, maxAtrTp);
+  if (recentReach != null && recentReach > 0) {
+    const reachCap = Math.max(slDist * 1.15, recentReach * 0.95);
+    tpDist = Math.min(tpDist, reachCap);
+  }
+  tpDist = Math.max(slDist * 1.15, Math.min(tpDist, maxAtrTp));
+
+  const targetBarrier = dir === 1 ? nearestResistance : nearestSupport;
+  let tpSnappedToSr = false;
+  if (targetBarrier != null) {
+    const frontRunDist = Math.abs(targetBarrier - price) - 0.1 * atrVal;
+    if (frontRunDist >= slDist * 1.15 && frontRunDist < tpDist) {
+      tpDist = frontRunDist;
+      tpSnappedToSr = true;
+    }
+  }
+
+  const rawSl = dir === 1 ? price - slDist : price + slDist;
+  const rawTp = dir === 1 ? price + tpDist : price - tpDist;
+  const stopLoss = roundPrice(market, symbol, Math.max(1e-8, rawSl));
+  const takeProfit = roundPrice(market, symbol, Math.max(1e-8, rawTp));
+  const actualSlDist = Math.max(1e-9, Math.abs(price - stopLoss));
+  const actualTpDist = Math.max(1e-9, Math.abs(takeProfit - price));
+  const riskReward = Math.round((actualTpDist / actualSlDist) * 100) / 100;
+  const stopAtr = Math.round((actualSlDist / atrVal) * 100) / 100;
+  const tpAtr = Math.round((actualTpDist / atrVal) * 100) / 100;
+
+  const slReason = slAnchoredToSr
+    ? `SL behind ${dir === 1 ? "support" : "resistance"} (${stopAtr.toFixed(2)} ATR)`
+    : `SL at swing invalidation (${stopAtr.toFixed(2)} ATR)`;
+  const tpReason = tpSnappedToSr
+    ? `TP front-running ${dir === 1 ? "resistance" : "support"} (${riskReward.toFixed(2)}R / ${tpAtr.toFixed(2)} ATR)`
+    : `TP capped within ${horizonBars}-bar reach (${riskReward.toFixed(2)}R / ${tpAtr.toFixed(2)} ATR)`;
+
+  return {
+    stopLoss,
+    takeProfit,
+    slDist: actualSlDist,
+    tpDist: actualTpDist,
+    riskReward,
+    stopAtr,
+    tpAtr,
+    costR,
+    nearestSupport,
+    nearestResistance,
+    recentReach,
+    levelNote: `${slReason} · ${tpReason}`,
+  };
+}
+
 export async function analyzeSymbol(
   rawSymbol: string,
   options?: {
@@ -542,15 +704,20 @@ export async function analyzeSymbol(
         ) / 100
       : null;
 
-  const atrEst =
-    confirmed.length > 20
-      ? Math.max(
-          1e-9,
-          (Math.max(...confirmed.slice(-14).map((b) => b.high)) -
-            Math.min(...confirmed.slice(-14).map((b) => b.low))) /
-            2,
-        )
-      : price * 0.01;
+  const atrEst = (() => {
+    if (confirmed.length < 15) return price * 0.006;
+    const recent = confirmed.slice(-15);
+    let trSum = 0;
+    for (let k = 1; k < recent.length; k++) {
+      const prevC = recent[k - 1].close;
+      trSum += Math.max(
+        recent[k].high - recent[k].low,
+        Math.abs(recent[k].high - prevC),
+        Math.abs(recent[k].low - prevC),
+      );
+    }
+    return Math.max(1e-9, trSum / (recent.length - 1));
+  })();
 
   const staleReasons: string[] = [];
   if (quoteIsFallback) {
@@ -603,10 +770,10 @@ export async function analyzeSymbol(
     regime: "ranging",
     grade: "D",
     entry: roundPrice(market, detected.canonical, price),
-    stopLoss: roundPrice(market, detected.canonical, price - atrEst * 1.5),
-    takeProfit: roundPrice(market, detected.canonical, price + atrEst * 1.5 * params.rr),
+    stopLoss: roundPrice(market, detected.canonical, price - atrEst * 1.1),
+    takeProfit: roundPrice(market, detected.canonical, price + atrEst * 1.1 * params.rr),
     riskReward: params.rr,
-    stopAtr: 1.5,
+    stopAtr: 1.1,
     timeHorizon: HORIZON[timeframe] ?? "intraday",
     setup: null,
     setupLabel: "No setup",
@@ -831,22 +998,22 @@ export async function analyzeSymbol(
     .map((e) => `${(SETUP_LABELS[e.hit.id] ?? e.hit.id).split(" (")[0]} ${e.hit.dir === 1 ? "long" : "short"}`)
     .join(", ");
 
-  const lb = params.pullback;
-  const winBars = confirmed.slice(Math.max(0, best.k - lb + 1), best.k + 1);
-  const structural =
-    dir === 1
-      ? price - Math.min(...winBars.map((b) => b.low)) + 0.25 * atrI
-      : Math.max(...winBars.map((b) => b.high)) - price + 0.25 * atrI;
-
-  let dist = Math.max(1.2 * atrI, Math.min(2.5 * atrI, structural));
-  let costR = (costPct * price) / dist;
-  if (costR > MAX_COST_R) {
-    dist = Math.min(2.5 * atrI, (costPct * price) / MAX_COST_R);
-    costR = (costPct * price) / dist;
-  }
-
-  const stopLoss = dir === 1 ? price - dist : price + dist;
-  const takeProfit = dir === 1 ? price + dist * params.rr : price - dist * params.rr;
+  const levels = computeRealisticLevels({
+    bars: confirmed.slice(0, best.k + 1),
+    price,
+    atr: atrI,
+    dir,
+    pullbackBars: params.pullback,
+    horizonBars: params.maxHold,
+    baseRr: params.rr,
+    costPct,
+    market,
+    symbol: detected.canonical,
+  });
+  const dist = levels.slDist;
+  const costR = levels.costR;
+  const stopLoss = levels.stopLoss;
+  const takeProfit = levels.takeProfit;
   const factors = confluenceFactors(ctx, best.k, hit, timeframe, market, sentiment, dist, price);
   const confluence = weightedConfluence(factors);
   const edge = st?.expectancyR ?? 0;
@@ -927,7 +1094,7 @@ export async function analyzeSymbol(
     `${direction === "buy" ? "Long" : "Short"} ${detected.canonical} on ${timeframe} [Grade ${grade}, Quality ${qualityScore}/100, Regime ${regime.replace("_", " ")}] — ${SETUP_LABELS[hit.id]}: ${hit.trigger}. ` +
     `${SETUP_DESCRIPTIONS[hit.id]} Validation: ${valText}. ` +
     `Confluence ${pct(confluence)}: ${top.map((t) => `${t.name} (${t.detail})`).join("; ")}. ` +
-    `Risk: stop ${dist >= 1 ? dist.toFixed(3) : dist.toPrecision(3)} away (${(dist / atrI).toFixed(2)} ATR), target ${params.rr}R, cost ${formatCostPct(costPct)} = ${costR.toFixed(2)}R. ` +
+    `Risk: ${levels.levelNote}, cost ${formatCostPct(costPct)} = ${costR.toFixed(2)}R. ` +
     (sentiment ? `News ${sentiment.label} (${sentiment.matchedCount} matched headlines). ` : "") +
     (best.k < i ? `Triggered ${i - best.k} bar(s) ago; price remains near entry. ` : "") +
     (setupsFired.includes(",") ? `Other setups fired: ${setupsFired}. ` : "") +
@@ -964,10 +1131,10 @@ export async function analyzeSymbol(
     regime: detectMarketRegime(ctx, best.k),
     grade,
     entry: roundPrice(market, detected.canonical, price),
-    stopLoss: roundPrice(market, detected.canonical, stopLoss),
-    takeProfit: roundPrice(market, detected.canonical, takeProfit),
-    riskReward: round(params.rr, 2) ?? params.rr,
-    stopAtr: Math.round((dist / atrI) * 100) / 100,
+    stopLoss,
+    takeProfit,
+    riskReward: levels.riskReward,
+    stopAtr: levels.stopAtr,
     setup: hit.id,
     setupLabel: SETUP_LABELS[hit.id] ?? hit.id,
     trigger: hit.trigger,
@@ -1265,6 +1432,7 @@ export async function scanWide(
     timeframes?: string[];
     now?: Date;
     includeSentiment?: boolean;
+    quotesOut?: Map<string, MarketQuote | null>;
   },
 ): Promise<SignalCandidate[]> {
   const uniqueSymbols = [...new Set(symbols.map((s) => String(s).trim()).filter(Boolean))];
@@ -1305,6 +1473,10 @@ export async function scanWide(
           : withCap(getSentiment(canonical, { includeWeb: false }), 4_000, null),
       ]);
       sharedBySym.set(sym, { quote, verify, sentiment });
+      if (options?.quotesOut) {
+        options.quotesOut.set(sym, quote);
+        options.quotesOut.set(canonical, quote);
+      }
     }
   };
 
@@ -1349,6 +1521,54 @@ export async function scanWide(
   await Promise.all(Array.from({ length: Math.min(12, tasks.length) }, worker));
   out.sort(gradeRankCompare);
   return out;
+}
+
+/**
+ * Attach shared 5-Year Pattern confirmation context to scanned signals WITHOUT ever altering
+ * A–D grade, qualityScore, strength, edgeR, prob, or trade eligibility.
+ */
+export async function attachPattern5yConfirmation(
+  candidates: SignalCandidate[],
+  options?: {
+    enable?: boolean;
+    maxWaitMs?: number;
+    concurrency?: number;
+    quotesBySymbol?: Map<string, MarketQuote | null>;
+    onResolved?: (canonical: string, verdict: Pattern5yVerdict) => void;
+  },
+): Promise<{
+  candidates: SignalCandidate[];
+  pendingSymbols: string[];
+}> {
+  if (options?.enable === false || !candidates.length) {
+    return { candidates, pendingSymbols: [] };
+  }
+  const uniqueSymbols = [...new Set(candidates.map((c) => detectMarket(c.symbol).canonical))];
+  const { verdicts, pending } = await warmPatternVerdicts(uniqueSymbols, {
+    quotesBySymbol: options?.quotesBySymbol,
+    maxWaitMs: options?.maxWaitMs ?? 800,
+    concurrency: options?.concurrency ?? 5,
+    onResolved: options?.onResolved,
+  });
+  const pendingSet = new Set(pending);
+  const enriched = candidates.map((cand) => {
+    const canonical = detectMarket(cand.symbol).canonical;
+    const verdict = verdicts.get(canonical) ?? null;
+    const computing = !verdict && pendingSet.has(canonical);
+    const pattern5y = evaluatePatternAgreement({
+      direction: cand.direction,
+      timeframe: cand.timeframe,
+      verdict,
+      signalStale: Boolean(cand.dataQuality?.stale),
+      signalMarketOpen: cand.marketOpen,
+      computing,
+    });
+    return {
+      ...cand,
+      pattern5y,
+    };
+  });
+  return { candidates: enriched, pendingSymbols: pending };
 }
 
 export async function scanSymbols(
@@ -1436,6 +1656,7 @@ export function compact(c: SignalCandidate) {
     ),
     rationale: c.rationale,
     levels: c.levels.slice(0, 6),
+    pattern5y: c.pattern5y ?? null,
   };
 }
 
@@ -1554,5 +1775,6 @@ export async function signalCard(
     price: c.price,
     priceSource: c.dataSource,
     analyzedAt: c.analyzedAt,
+    pattern5y: c.pattern5y ?? null,
   };
 }

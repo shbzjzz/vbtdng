@@ -297,6 +297,7 @@ export function nextMarketClose(market: string, from: number): number | null {
 }
 
 export function fxSessions(now = new Date()) {
+  const fxClock = marketClock("forex", now);
   const defs = [
     { name: "Sydney", tz: TZ.sydney, start: 7 * 60, end: 16 * 60, hoursUtc: "21:00-06:00 UTC" },
     { name: "Tokyo", tz: TZ.tokyo, start: 9 * 60, end: 18 * 60, hoursUtc: "00:00-09:00 UTC" },
@@ -309,11 +310,37 @@ export function fxSessions(now = new Date()) {
     const weekday = p.weekday >= 1 && p.weekday <= 5;
     return {
       name: d.name,
-      open: weekday && m >= d.start && m < d.end,
+      open: fxClock.open && weekday && m >= d.start && m < d.end,
       localTime: `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`,
       hoursUtc: d.hoursUtc,
     };
   });
+}
+
+export interface MarketSessionSummary {
+  asOf: string;
+  fxOpen: boolean;
+  fxSessions: ReturnType<typeof fxSessions>;
+  openSessionNames: string[];
+  label: string;
+}
+
+export function getMarketSessionSummary(now = new Date()): MarketSessionSummary {
+  const fxClock = marketClock("forex", now);
+  const sessions = fxSessions(now);
+  const openSessionNames = sessions.filter((s) => s.open).map((s) => s.name);
+  const label = !fxClock.open
+    ? "Closed"
+    : openSessionNames.length > 0
+      ? openSessionNames.join(" + ")
+      : "Between major FX sessions";
+  return {
+    asOf: now.toISOString(),
+    fxOpen: fxClock.open,
+    fxSessions: sessions,
+    openSessionNames,
+    label,
+  };
 }
 
 export function fmtZoned(ts: number, tz: string = TZ.utc): string {

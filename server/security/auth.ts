@@ -1003,7 +1003,6 @@ export async function listWorkspaceUsers(
       mfaEnabled: Number(r.mfa_enabled ?? 0) === 1,
       invitedByInvite: Boolean(r.invited && Number(r.invited) !== 0),
       passwordUpgradeRecommended: isLegacyPasswordHash(hash),
-      passwordHashFormat: describePasswordHashFormat(hash),
       passwordUpdatedAt: r.password_updated_at != null ? Number(r.password_updated_at) : null,
       createdAt: Number(r.created_at),
     };

@@ -1,7 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   BarChart3,
+  Bot,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Edit3,
   ExternalLink,
   Play,
   Plus,
@@ -11,16 +15,25 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, fmtPrice, fmtRelativeTime, fmtTimestamp } from '../lib/api';
+import { formatDisplaySymbol } from '../lib/ticket';
 import type {
   Grade,
+  HistoricalPatternReport,
   MacroOverview,
+  PaperAccount,
   QuoteData,
   ScanTask,
   SentimentData,
+  Shadow5yLogEntry,
   SignalCandidate,
   SignalStats,
   VerifyResult,
 } from '../lib/types';
+import { HistoricalPatternCard } from '../components/HistoricalPatternCard';
+import {
+  evaluatePatternAgreementClient,
+  Pattern5yBadge,
+} from '../components/Pattern5yBadge';
 import type { TradePrefill } from './AgentView';
 
 interface SignalsViewProps {
@@ -89,6 +102,8 @@ export function SignalsView({
 }: SignalsViewProps) {
   const [subTab, setSubTab] = useState<SignalSubTab>('scanner');
   const [macro, setMacro] = useState<MacroOverview | null>(null);
+  const [macroLoaded, setMacroLoaded] = useState(false);
+  const [macroError, setMacroError] = useState('');
   const [calCurrency, setCalCurrency] = useState('');
   const [calImpact, setCalImpact] = useState('');
 
@@ -113,13 +128,14 @@ export function SignalsView({
     C: [],
     D: [],
   });
+  const [pendingPatternSymbols, setPendingPatternSymbols] = useState<string[]>([]);
 
   const flashToast = (text: string, ok = true) => {
     setToast({ text, ok });
     window.setTimeout(() => setToast(null), 5000);
   };
 
-  // Deep MTF state
+  // Deep MTF + Historical Pattern Analog state
   const [deepSymbol, setDeepSymbol] = useState('EURUSD=X');
   const [deepLoading, setDeepLoading] = useState(false);
   const [deepError, setDeepError] = useState('');
@@ -128,24 +144,87 @@ export function SignalsView({
   const [deepAnalyses, setDeepAnalyses] = useState<SignalCandidate[]>([]);
   const [deepSentiment, setDeepSentiment] = useState<SentimentData | null>(null);
   const [deepVerify, setDeepVerify] = useState<VerifyResult | null>(null);
+  const [patternReport, setPatternReport] = useState<HistoricalPatternReport | null>(null);
+  const [patternLoading, setPatternLoading] = useState(false);
+  const [patternError, setPatternError] = useState('');
+  const [deepSections, setDeepSections] = useState<{
+    verdict: boolean;
+    timeframes: boolean;
+    pattern5y: boolean;
+    verifySentiment: boolean;
+    risks: boolean;
+  }>({
+    verdict: true,
+    timeframes: false,
+    pattern5y: false,
+    verifySentiment: false,
+    risks: false,
+  });
+  const [expandedRationales, setExpandedRationales] = useState<Record<string, boolean>>({});
+  const deepReqIdRef = useRef(0);
+  const patternReqIdRef = useRef(0);
 
   // Saved Ledger state
   const [savedSignals, setSavedSignals] = useState<SignalCandidate[]>([]);
+  const [shadowLogs, setShadowLogs] = useState<Shadow5yLogEntry[]>([]);
+  const [outcomeScope, setOutcomeScope] = useState<'all' | 'gradeAB'>('all');
   const [ledgerLoaded, setLedgerLoaded] = useState(false);
+  const [ledgerError, setLedgerError] = useState('');
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState<string>('all');
+  const [ledgerPage, setLedgerPage] = useState(1);
   const [stats, setStats] = useState<SignalStats | null>(null);
   const [verifyingOutcomes, setVerifyingOutcomes] = useState(false);
 
-  // Tasks state
+  // Tasks & Paper Auto-Trade state
   const [tasks, setTasks] = useState<ScanTask[]>([]);
   const [tasksLoaded, setTasksLoaded] = useState(false);
+  const [tasksError, setTasksError] = useState('');
+  const [paperAccounts, setPaperAccounts] = useState<PaperAccount[]>([]);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [taskName, setTaskName] = useState('FX Hourly Watch');
   const [taskSymbols, setTaskSymbols] = useState('EURUSD=X, GBPUSD=X, USDJPY=X');
   const [taskTf, setTaskTf] = useState('1h');
   const [taskInterval, setTaskInterval] = useState(30);
-  const [taskMinStrength, setTaskMinStrength] = useState(45);
+  const [taskMinStrength, setTaskMinStrength] = useState(60);
+  const [taskAutoTrade, setTaskAutoTrade] = useState(false);
+  const [taskAutoAccountId, setTaskAutoAccountId] = useState('');
+  const [taskAutoMinGrade, setTaskAutoMinGrade] = useState<'A' | 'B'>('B');
+  const [taskAutoRiskPct, setTaskAutoRiskPct] = useState(1);
+  const [taskAutoMaxTrades, setTaskAutoMaxTrades] = useState(1);
+  const [savingTask, setSavingTask] = useState(false);
+  const [runningTaskId, setRunningTaskId] = useState<string | null>(null);
+  const taskFormInitializedRef = useRef(false);
+
+  const populateFormFromTask = (t: ScanTask) => {
+    setEditingTaskId(t.id);
+    setTaskName(t.name);
+    setTaskSymbols((t.symbols || []).join(', '));
+    setTaskTf(t.timeframe || '1h');
+    setTaskInterval(Number(t.intervalMin) || 30);
+    setTaskMinStrength(Number(t.minStrength) || 60);
+    setTaskAutoTrade(Boolean(t.autoTrade));
+    setTaskAutoAccountId(t.autoTradeAccountId || paperAccounts[0]?.id || '');
+    setTaskAutoMinGrade(t.autoTradeMinGrade === 'A' ? 'A' : 'B');
+    setTaskAutoRiskPct(Number(t.autoTradeRiskPct) || 1);
+    setTaskAutoMaxTrades(Number(t.autoTradeMaxTradesPerRun) || 1);
+  };
+
+  const resetTaskFormForNew = () => {
+    setEditingTaskId(null);
+    setTaskName('FX Hourly Watch');
+    setTaskSymbols('EURUSD=X, GBPUSD=X, USDJPY=X');
+    setTaskTf('1h');
+    setTaskInterval(30);
+    setTaskMinStrength(60);
+    setTaskAutoTrade(false);
+    setTaskAutoAccountId(paperAccounts[0]?.id || '');
+    setTaskAutoMinGrade('B');
+    setTaskAutoRiskPct(1);
+    setTaskAutoMaxTrades(1);
+  };
 
   const loadMacro = async (ccy = calCurrency, imp = calImpact) => {
+    setMacroError('');
     try {
       setMacro(
         await api.macroOverview({
@@ -154,12 +233,15 @@ export function SignalsView({
           hours: 168,
         }),
       );
-    } catch {
-      // ignore
+    } catch (err) {
+      setMacroError(err instanceof Error ? err.message : 'Market status unavailable');
+    } finally {
+      setMacroLoaded(true);
     }
   };
 
   const loadLedger = async (status = ledgerStatusFilter) => {
+    setLedgerError('');
     try {
       const res = await api.listSignals(300, status);
       const seen = new Set<string>();
@@ -171,19 +253,47 @@ export function SignalsView({
       });
       setSavedSignals(unique);
       setStats(res.stats || null);
-    } catch {
-      // ignore
+      setShadowLogs(res.shadowLogs || []);
+      setLedgerPage((prev) => {
+        const maxPages = Math.max(1, Math.ceil(unique.length / 25));
+        return Math.min(prev, maxPages);
+      });
+    } catch (err) {
+      setLedgerError(err instanceof Error ? err.message : 'Could not load signal track record');
     } finally {
       setLedgerLoaded(true);
     }
   };
 
-  const loadTasks = async () => {
+  const loadTasks = async (syncEditingId?: string | null) => {
+    setTasksError('');
     try {
-      const res = await api.listTasks();
-      setTasks(res.tasks || []);
-    } catch {
-      // ignore
+      const [tasksRes, accRes] = await Promise.all([
+        api.listTasks(),
+        api.listPaperAccounts().catch(() => ({ accounts: [] as PaperAccount[] })),
+      ]);
+      const loadedTasks = tasksRes.tasks || [];
+      setTasks(loadedTasks);
+      const accs = accRes.accounts || [];
+      setPaperAccounts(accs);
+      if (accs.length > 0 && !taskAutoAccountId) {
+        setTaskAutoAccountId(accs[0].id);
+      }
+      if (!taskFormInitializedRef.current && loadedTasks.length > 0) {
+        taskFormInitializedRef.current = true;
+        populateFormFromTask(loadedTasks[0]);
+      } else if (syncEditingId) {
+        const updated = loadedTasks.find((t) => t.id === syncEditingId);
+        if (updated) populateFormFromTask(updated);
+      } else if (editingTaskId && !loadedTasks.some((t) => t.id === editingTaskId)) {
+        if (loadedTasks.length > 0) {
+          populateFormFromTask(loadedTasks[0]);
+        } else {
+          resetTaskFormForNew();
+        }
+      }
+    } catch (err) {
+      setTasksError(err instanceof Error ? err.message : 'Could not load alert rules');
     } finally {
       setTasksLoaded(true);
     }
@@ -196,6 +306,7 @@ export function SignalsView({
         setByGrade(res.snapshot.byGrade);
         setScannedAt(res.snapshot.scannedAt || null);
         setHasScanned(true);
+        setPendingPatternSymbols(res.snapshot.pendingPatternSymbols || []);
       }
     } catch {
       // ignore
@@ -206,6 +317,7 @@ export function SignalsView({
     setScanning(true);
     setHasScanned(true);
     setScanError('');
+    setPendingPatternSymbols([]);
     const syms = customSymbols
       .split(/[,\s]+/)
       .map((s) => s.trim().toUpperCase())
@@ -239,6 +351,7 @@ export function SignalsView({
         },
       );
       setScannedAt(res.scannedAt || new Date().toISOString());
+      setPendingPatternSymbols(res.pendingPatternSymbols || []);
       if (res.error) setScanError(res.error);
       void loadLedger();
     } catch (err) {
@@ -250,12 +363,44 @@ export function SignalsView({
     }
   };
 
+  const runPatternAnalysis = async (sym?: string, forceRefresh = false) => {
+    const target = (sym || deepSymbol).trim().toUpperCase();
+    if (!target) return;
+    const reqId = ++patternReqIdRef.current;
+    setPatternLoading(true);
+    setPatternError('');
+    setPatternReport(null);
+    try {
+      const res = await api.analyzeHistoricalPattern(target, { forceRefresh });
+      if (reqId !== patternReqIdRef.current) return;
+      setPatternReport(res.analysis || null);
+    } catch (err) {
+      if (reqId !== patternReqIdRef.current) return;
+      setPatternReport(null);
+      setPatternError(err instanceof Error ? err.message : 'Historical pattern analysis failed');
+    } finally {
+      if (reqId === patternReqIdRef.current) {
+        setPatternLoading(false);
+      }
+    }
+  };
+
   const runDeepAnalysis = async (sym?: string) => {
     const target = (sym || deepSymbol).trim().toUpperCase();
     if (!target) return;
+    const reqId = ++deepReqIdRef.current;
     setDeepSymbol(target);
     setDeepLoading(true);
     setDeepError('');
+    // Immediately clear all previous symbol's panels so stale data never mixes during load or on error
+    setDeepQuote(null);
+    setDeepAsOf(null);
+    setDeepAnalyses([]);
+    setDeepSentiment(null);
+    setDeepVerify(null);
+    setPatternReport(null);
+    setPatternError('');
+    setPatternLoading(true);
     try {
       let res;
       try {
@@ -268,20 +413,34 @@ export function SignalsView({
           throw firstErr;
         }
       }
+      if (reqId !== deepReqIdRef.current) return;
       setDeepQuote(res.quote || null);
       setDeepAsOf(res.asOf || null);
       setDeepAnalyses(res.analyses || []);
       setDeepSentiment(res.sentiment || null);
       setDeepVerify(res.verify || null);
+      if (res.patternReport) {
+        setPatternReport(res.patternReport);
+        setPatternLoading(false);
+      } else {
+        void runPatternAnalysis(target);
+      }
       if (!res.analyses.length) {
         setDeepError(`No market bars returned for ${target}`);
       }
     } catch (err) {
+      if (reqId !== deepReqIdRef.current) return;
       setDeepError(err instanceof Error ? err.message : 'Deep analysis failed — please retry');
       setDeepQuote(null);
+      setDeepAsOf(null);
       setDeepAnalyses([]);
+      setDeepSentiment(null);
+      setDeepVerify(null);
+      setPatternLoading(false);
     } finally {
-      setDeepLoading(false);
+      if (reqId === deepReqIdRef.current) {
+        setDeepLoading(false);
+      }
     }
   };
 
@@ -299,6 +458,67 @@ export function SignalsView({
       onClearInitialDeep?.();
     }
   }, [initialDeepSymbol]);
+
+  // Non-blocking background poll for any symbols whose 5Y analog search is still computing
+  useEffect(() => {
+    if (!pendingPatternSymbols.length) return;
+    let cancelled = false;
+    let attempts = 0;
+    const maxAttempts = 16;
+
+    const tick = async () => {
+      if (cancelled) return;
+      attempts += 1;
+      try {
+        const res = await api.patternVerdicts(pendingPatternSymbols);
+        if (cancelled) return;
+        const verdicts = res.verdicts || {};
+        if (Object.keys(verdicts).length > 0) {
+          setByGrade((prev) => {
+            const updateList = (arr: SignalCandidate[]) =>
+              arr.map((sig) => {
+                const v = verdicts[sig.symbol] || verdicts[sig.symbol.toUpperCase()];
+                if (!v) return sig;
+                return {
+                  ...sig,
+                  pattern5y: evaluatePatternAgreementClient({
+                    direction: sig.direction,
+                    timeframe: sig.timeframe,
+                    verdict: v,
+                    signalStale: isSignalStale(sig),
+                    signalMarketOpen: sig.dataQuality?.marketOpen !== false,
+                  }),
+                };
+              });
+            return {
+              A: updateList(prev.A || []),
+              B: updateList(prev.B || []),
+              C: updateList(prev.C || []),
+              D: updateList(prev.D || []),
+            };
+          });
+        }
+        const stillPending = res.pending || [];
+        if (!stillPending.length || attempts >= maxAttempts) {
+          setPendingPatternSymbols([]);
+        } else if (stillPending.length !== pendingPatternSymbols.length) {
+          setPendingPatternSymbols(stillPending);
+        }
+      } catch {
+        if (attempts >= maxAttempts && !cancelled) {
+          setPendingPatternSymbols([]);
+        }
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void tick();
+    }, 1600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pendingPatternSymbols]);
 
   const filteredByGrade = useMemo(() => {
     const match = (s: SignalCandidate) =>
@@ -329,7 +549,51 @@ export function SignalsView({
     [filteredByGrade],
   );
 
-  const handleCreateTask = async (e: FormEvent) => {
+  const editingTask = useMemo(
+    () => (editingTaskId ? tasks.find((t) => t.id === editingTaskId) ?? null : null),
+    [tasks, editingTaskId],
+  );
+
+  const isTaskDirty = useMemo(() => {
+    if (!editingTask) return false;
+    const normSyms = (arr: string[]) =>
+      arr
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .join(',');
+    const currentSyms = taskSymbols
+      .split(/[,\s]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+      .join(',');
+    return (
+      taskName.trim() !== (editingTask.name || '').trim() ||
+      currentSyms !== normSyms(editingTask.symbols || []) ||
+      taskTf !== (editingTask.timeframe || '1h') ||
+      Number(taskInterval) !== Number(editingTask.intervalMin) ||
+      Number(taskMinStrength) !== Number(editingTask.minStrength) ||
+      Boolean(taskAutoTrade) !== Boolean(editingTask.autoTrade) ||
+      (taskAutoTrade &&
+        ((taskAutoAccountId || '') !== (editingTask.autoTradeAccountId || '') ||
+          taskAutoMinGrade !== (editingTask.autoTradeMinGrade === 'A' ? 'A' : 'B') ||
+          Number(taskAutoRiskPct) !== Number(editingTask.autoTradeRiskPct ?? 1) ||
+          Number(taskAutoMaxTrades) !== Number(editingTask.autoTradeMaxTradesPerRun ?? 1)))
+    );
+  }, [
+    editingTask,
+    taskName,
+    taskSymbols,
+    taskTf,
+    taskInterval,
+    taskMinStrength,
+    taskAutoTrade,
+    taskAutoAccountId,
+    taskAutoMinGrade,
+    taskAutoRiskPct,
+    taskAutoMaxTrades,
+  ]);
+
+  const handleSaveTask = async (e: FormEvent) => {
     e.preventDefault();
     const syms = taskSymbols
       .split(/[,\s]+/)
@@ -344,61 +608,128 @@ export function SignalsView({
       flashToast('Minimum strength must be between 10 and 95.', false);
       return;
     }
+    const riskPct = Number(taskAutoRiskPct);
+    if (taskAutoTrade && (!Number.isFinite(riskPct) || riskPct < 0.1 || riskPct > 5)) {
+      flashToast('Auto-trade risk % must be between 0.1 and 5.', false);
+      return;
+    }
+    const payload = {
+      name: taskName.trim() || 'Signal Watch',
+      symbols: syms,
+      timeframe: taskTf,
+      intervalMin: Math.max(5, Number(taskInterval) || 30),
+      minStrength: Math.round(minStr),
+      autoTrade: taskAutoTrade,
+      autoTradeAccountId: taskAutoTrade ? taskAutoAccountId || paperAccounts[0]?.id || null : null,
+      autoTradeMinGrade: taskAutoMinGrade,
+      autoTradeRiskPct: Math.min(5, Math.max(0.1, riskPct || 1)),
+      autoTradeMaxTradesPerRun: Math.min(5, Math.max(1, Math.round(Number(taskAutoMaxTrades) || 1))),
+    };
+    setSavingTask(true);
     try {
-      await api.createTask({
-        name: taskName.trim() || 'Signal Watch',
-        symbols: syms,
-        timeframe: taskTf,
-        intervalMin: Math.max(5, Number(taskInterval) || 30),
-        minStrength: Math.round(minStr),
-      });
-      flashToast(`Alert rule "${taskName.trim() || 'Signal Watch'}" created.`, true);
-      void loadTasks();
+      if (editingTaskId) {
+        await api.updateTask(editingTaskId, payload);
+        flashToast(`Saved changes to rule "${payload.name}".`, true);
+        await loadTasks(editingTaskId);
+      } else {
+        const res = await api.createTask(payload);
+        flashToast(
+          `Rule "${payload.name}" created${taskAutoTrade ? ' with Paper Auto-Trade enabled' : ''}.`,
+          true,
+        );
+        await loadTasks(res.task?.id ?? null);
+      }
     } catch (err) {
-      flashToast(err instanceof Error ? err.message : 'Could not create alert rule', false);
+      flashToast(
+        err instanceof Error
+          ? err.message
+          : editingTaskId
+            ? 'Could not save alert rule changes'
+            : 'Could not create alert rule',
+        false,
+      );
+    } finally {
+      setSavingTask(false);
     }
   };
 
-  const openSessions = (macro?.fxSessions ?? []).filter((s) => s.open).map((s) => s.name);
+  const sessionLabel = useMemo(() => {
+    if (!macroLoaded) return 'Loading...';
+    if (macroError && !macro) return 'Unavailable';
+    if (macro?.sessionSummary?.label) return macro.sessionSummary.label;
+    const openSessions = (macro?.fxSessions ?? []).filter((s) => s.open).map((s) => s.name);
+    return openSessions.length ? openSessions.join(', ') : 'Closed';
+  }, [macroLoaded, macroError, macro]);
+
+  const sessionAsOf = macro?.sessionSummary?.asOf ?? macro?.asOf ?? null;
   const nextEvent =
     macro?.calendar?.find((e) => !e.time || Date.parse(e.time) >= Date.now() - 3600_000) ??
     macro?.calendar?.[0];
 
+  const LEDGER_PAGE_SIZE = 25;
+  const totalLedgerPages = Math.max(1, Math.ceil(savedSignals.length / LEDGER_PAGE_SIZE));
+  const pagedSignals = useMemo(() => {
+    const start = (ledgerPage - 1) * LEDGER_PAGE_SIZE;
+    return savedSignals.slice(start, start + LEDGER_PAGE_SIZE);
+  }, [savedSignals, ledgerPage]);
+
+  const primaryDeepVerdict = useMemo(() => {
+    if (!deepAnalyses.length) return null;
+    const gradeRank: Record<Grade, number> = { A: 4, B: 3, C: 2, D: 1 };
+    const sorted = [...deepAnalyses].sort((a, b) => {
+      const aDir = a.direction === 'neutral' ? 0 : 1;
+      const bDir = b.direction === 'neutral' ? 0 : 1;
+      if (aDir !== bDir) return bDir - aDir;
+      const ga = gradeRank[a.grade] ?? 0;
+      const gb = gradeRank[b.grade] ?? 0;
+      if (ga !== gb) return gb - ga;
+      return (b.qualityScore ?? b.strength ?? 0) - (a.qualityScore ?? a.strength ?? 0);
+    });
+    return sorted[0];
+  }, [deepAnalyses]);
+
   return (
-    <div className="max-w-7xl mx-auto p-4 sm:p-6 pb-8 space-y-4">
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-10 space-y-5">
       {toast && (
         <div
           role="status"
           className={`rounded-xl px-4 py-2.5 text-xs border ${
             toast.ok
-              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
-              : 'bg-rose-500/12 border-rose-500/35 text-rose-300'
+              ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+              : 'bg-rose-500/12 border-rose-500/30 text-rose-300'
           }`}
         >
           {toast.text}
         </div>
       )}
-      {/* Sub-navigation + Compact Macro Strip */}
-      <div className="space-y-2.5">
-        <div className="flex items-center gap-1 p-1 rounded-xl bg-[#11161D] border border-white/8 overflow-x-auto no-scrollbar max-w-full sm:w-fit">
+
+      {/* Clean Sub-Navigation (wraps cleanly into 2x2 on 390px mobile — zero horizontal clipping) + Shared Session Context */}
+      <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-3 border-b border-white/[0.07] pb-3">
+        <div
+          role="tablist"
+          aria-label="Signals views"
+          className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-[#121821] border border-white/[0.07] w-full sm:w-auto"
+        >
           {[
-            { id: 'scanner', label: 'A–D Scanner' },
-            { id: 'deep', label: 'Deep MTF' },
+            { id: 'scanner', label: 'Scanner' },
+            { id: 'deep', label: 'Deep Analysis' },
             {
               id: 'ledger',
               label: ledgerLoaded
-                ? `Ledger (${stats?.totalSignals ?? ((stats?.n ?? stats?.resolved ?? 0) + (stats?.open ?? 0))})`
-                : 'Ledger',
+                ? `Track Record (${stats?.totalSignals ?? ((stats?.n ?? stats?.resolved ?? 0) + (stats?.open ?? 0))})`
+                : 'Track Record',
             },
             { id: 'tasks', label: tasksLoaded ? `Alerts (${tasks.length})` : 'Alerts' },
           ].map((tab) => (
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={subTab === tab.id}
               onClick={() => setSubTab(tab.id as SignalSubTab)}
-              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              className={`min-h-[36px] px-3 rounded-lg text-xs font-medium whitespace-nowrap text-center transition-colors cursor-pointer ${
                 subTab === tab.id
-                  ? 'bg-[#171E27] text-emerald-400'
+                  ? 'bg-[#1B2432] text-emerald-400'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -407,101 +738,70 @@ export function SignalsView({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-400">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span>
-              Fear &amp; Greed{' '}
-              <strong className="font-mono-num text-slate-200 font-medium">
-                {macro?.fearGreed ? `${macro.fearGreed.value} (${macro.fearGreed.label})` : '—'}
-              </strong>
-              {macro?.fearGreed && (
-                <span className="text-[11px] text-slate-500 ml-1">
-                  · {macro.fearGreed.source || 'alternative.me'}
-                  {macro.fearGreed.updatedAt || macro.asOf
-                    ? ` (${fmtRelativeTime(macro.fearGreed.updatedAt ?? macro.asOf)})`
-                    : ''}
-                </span>
-              )}
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400">
+          <span>
+            FX Sessions:{' '}
+            <strong className="text-slate-200 font-medium">{sessionLabel}</strong>
+          </span>
+          {sessionAsOf && macroLoaded && (
+            <span className="text-[11px] text-slate-500 font-mono-num">
+              as of {fmtTimestamp(sessionAsOf)}
             </span>
-            <span className="text-slate-700">·</span>
-            <span>
-              Sessions{' '}
-              <strong className="text-slate-200 font-medium">
-                {openSessions.length ? openSessions.join(', ') : 'Closed'}
-              </strong>
-            </span>
-            {nextEvent && (
-              <>
-                <span className="text-slate-700 hidden sm:inline">·</span>
-                <span className="truncate max-w-xs sm:max-w-md text-amber-400/90">
-                  {nextEvent.currency ? `${nextEvent.currency} ` : ''}
-                  {nextEvent.title}
-                </span>
-              </>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <select
-              aria-label="Macro currency"
-              value={calCurrency}
-              onChange={(e) => {
-                setCalCurrency(e.target.value);
-                void loadMacro(e.target.value, calImpact);
-              }}
-              className="h-7 px-2 rounded-md bg-[#11161D] border border-white/10 text-[11px] text-slate-300"
-            >
-              <option value="">All CCY</option>
-              {['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD'].map((c) => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
-            <select
-              aria-label="Macro impact"
-              value={calImpact}
-              onChange={(e) => {
-                setCalImpact(e.target.value);
-                void loadMacro(calCurrency, e.target.value);
-              }}
-              className="h-7 px-2 rounded-md bg-[#11161D] border border-white/10 text-[11px] text-slate-300"
-            >
-              <option value="">All Impact</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => void loadMacro()}
-              aria-label="Refresh macro context"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 cursor-pointer"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          </div>
+          )}
+          {macro?.fearGreed && (
+            <>
+              <span className="text-slate-700">·</span>
+              <span>
+                Mood{' '}
+                <strong className="font-mono-num text-slate-200 font-medium">
+                  {macro.fearGreed.value} ({macro.fearGreed.label})
+                </strong>
+              </span>
+            </>
+          )}
+          {nextEvent && (
+            <>
+              <span className="text-slate-700 hidden sm:inline">·</span>
+              <span className="hidden sm:inline truncate max-w-xs text-amber-400/90">
+                {nextEvent.currency ? `${nextEvent.currency} ` : ''}
+                {nextEvent.title}
+              </span>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadMacro()}
+            aria-label="Refresh market context"
+            className="p-1 rounded-md text-slate-500 hover:text-slate-200 cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
 
       {/* 1. SCANNER */}
       {subTab === 'scanner' && (
         <div className="space-y-4">
-          <div className="rounded-xl bg-[#11161D] border border-white/8 p-3 space-y-2.5">
+          {/* Single-Row Clean Scanner Bar */}
+          <div className="rounded-xl bg-[#121821] border border-white/[0.07] p-3 space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Market universe"
                 value={universe}
                 onChange={(e) => setUniverse(e.target.value)}
-                className="flex-1 min-w-[140px] h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                className="flex-1 min-w-[150px] h-10 px-3 rounded-lg bg-[#0B0F15] border border-white/10 text-xs text-slate-100"
               >
-                <option value="all">All Markets (Wide Scan)</option>
-                <option value="forex">Forex Majors &amp; Crosses</option>
-                <option value="crypto">Crypto Spot</option>
-                <option value="us">US Equities &amp; ETFs</option>
+                <option value="all">All Markets</option>
+                <option value="forex">Forex Pairs</option>
+                <option value="crypto">Crypto</option>
+                <option value="us">US Stocks &amp; ETFs</option>
                 <option value="global">Gold, Oil &amp; Indices</option>
               </select>
               <select
                 aria-label="Timeframe"
                 value={timeframe}
                 onChange={(e) => setTimeframe(e.target.value)}
-                className="w-28 h-10 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs font-mono-num text-slate-100"
+                className="w-28 h-10 px-2.5 rounded-lg bg-[#0B0F15] border border-white/10 text-xs font-mono-num text-slate-100"
               >
                 <option value="multi">All TFs</option>
                 {['15m', '30m', '1h', '4h', '1d'].map((tf) => (
@@ -514,21 +814,21 @@ export function SignalsView({
                 type="button"
                 onClick={() => setShowScanOptions(!showScanOptions)}
                 aria-expanded={showScanOptions}
-                aria-label="Scan options"
-                className={`h-10 px-3 shrink-0 rounded-lg border flex items-center gap-1.5 text-xs font-medium cursor-pointer ${
-                  showScanOptions || customSymbols.trim() || minQuality > 0
-                    ? 'bg-[#171E27] border-emerald-500/40 text-emerald-400'
-                    : 'bg-[#0A0D12] border-white/10 text-slate-400 hover:text-slate-200'
+                aria-label="Filters and scan options"
+                className={`h-10 px-3 shrink-0 rounded-lg border flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors ${
+                  showScanOptions || customSymbols.trim() || minQuality > 0 || dirFilter !== 'ALL' || marketFilter !== 'ALL'
+                    ? 'bg-[#18202C] border-emerald-500/40 text-emerald-400'
+                    : 'bg-[#0B0F15] border-white/10 text-slate-300 hover:text-slate-100'
                 }`}
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Options</span>
+                <span>Filters</span>
               </button>
               <button
                 type="button"
                 onClick={() => void runScan()}
                 disabled={scanning}
-                className="h-10 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-55 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="h-10 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-55 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
               >
                 <Search className="h-3.5 w-3.5" />
                 <span>{scanning ? 'Scanning...' : 'Scan Markets'}</span>
@@ -536,45 +836,69 @@ export function SignalsView({
             </div>
 
             {showScanOptions && (
-              <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-white/6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-3 border-t border-white/[0.06]">
                 <input
                   value={customSymbols}
                   onChange={(e) => setCustomSymbols(e.target.value)}
-                  placeholder="Custom symbols e.g. XAUUSD, BTC-USDT, NVDA"
-                  className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
+                  placeholder="Symbols: XAUUSD, BTC-USDT, NVDA"
+                  className="sm:col-span-2 h-9 px-3 rounded-lg bg-[#0B0F15] border border-white/10 text-xs text-slate-100 placeholder:text-slate-500"
                 />
-                <label className="h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/10 flex items-center gap-2 text-xs text-slate-300 whitespace-nowrap">
-                  <span>Min Quality</span>
-                  <select
-                    aria-label="Minimum quality score"
-                    value={minQuality}
-                    onChange={(e) => setMinQuality(Number(e.target.value))}
-                    className="bg-transparent font-mono-num text-emerald-300 focus:outline-none"
-                  >
-                    <option value={0} className="bg-[#0A0D12]">Any (0+)</option>
-                    <option value={40} className="bg-[#0A0D12]">Q40+ (C+)</option>
-                    <option value={60} className="bg-[#0A0D12]">Q60+ (B+)</option>
-                    <option value={75} className="bg-[#0A0D12]">Q75+ (A)</option>
-                  </select>
-                </label>
-                <label className="h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/10 flex items-center gap-2 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
+                <select
+                  aria-label="Direction filter"
+                  value={dirFilter}
+                  onChange={(e) => setDirFilter(e.target.value as 'ALL' | 'buy' | 'sell')}
+                  className="h-9 px-2.5 rounded-lg bg-[#0B0F15] border border-white/10 text-xs text-slate-200"
+                >
+                  <option value="ALL">Buy &amp; Sell</option>
+                  <option value="buy">Buy Only</option>
+                  <option value="sell">Sell Only</option>
+                </select>
+                <select
+                  aria-label="Market filter"
+                  value={marketFilter}
+                  onChange={(e) => setMarketFilter(e.target.value)}
+                  className="h-9 px-2.5 rounded-lg bg-[#0B0F15] border border-white/10 text-xs text-slate-200"
+                >
+                  <option value="ALL">All Asset Types</option>
+                  <option value="forex">Forex</option>
+                  <option value="crypto">Crypto</option>
+                  <option value="us">US Equities</option>
+                  <option value="global">Commodities / Indices</option>
+                </select>
+                <select
+                  aria-label="Minimum quality score"
+                  value={minQuality}
+                  onChange={(e) => setMinQuality(Number(e.target.value))}
+                  className="h-9 px-2.5 rounded-lg bg-[#0B0F15] border border-white/10 text-xs text-slate-200"
+                >
+                  <option value={0}>Quality: Any</option>
+                  <option value={40}>Quality: 40+ (C+)</option>
+                  <option value={60}>Quality: 60+ (B+)</option>
+                  <option value={75}>Quality: 75+ (A)</option>
+                </select>
+                <label className="sm:col-span-2 lg:col-span-5 inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer pt-0.5">
                   <input
                     type="checkbox"
                     checked={includeSentiment}
                     onChange={(e) => setIncludeSentiment(e.target.checked)}
                     className="accent-emerald-500"
                   />
-                  <span>News sentiment</span>
+                  <span>Include live news sentiment check</span>
                 </label>
               </div>
             )}
 
             {scannedAt && (
-              <div className="text-[11px] text-slate-500 flex items-center justify-between pt-1">
-                <span>Last scan snapshot: {fmtRelativeTime(scannedAt)}</span>
-                {minQuality > 0 && (
-                  <span className="text-emerald-400 font-mono-num">Filter: Q &ge; {minQuality}</span>
-                )}
+              <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Updated {fmtRelativeTime(scannedAt)}
+                  {pendingPatternSymbols.length > 0 && (
+                    <span className="ml-2 text-sky-400">
+                      · checking 5Y history ({pendingPatternSymbols.length} left…)
+                    </span>
+                  )}
+                </span>
+                <span>5Y history is context only — does not change A–D grades</span>
               </div>
             )}
           </div>
@@ -585,138 +909,99 @@ export function SignalsView({
             </div>
           )}
 
-          {/* Grade + Direction + Market Filters */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-              {(['ALL', ...GRADES] as const).map((g) => {
-                const count = g === 'ALL' ? counts.total : counts[g];
-                const active = gradeFilter === g;
-                return (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => setGradeFilter(g)}
-                    className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
-                      active
-                        ? 'bg-[#171E27] border-emerald-500/40 text-slate-50'
-                        : 'bg-[#11161D] border-white/8 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {g === 'ALL' ? `All (${count})` : `Grade ${g} (${count})`}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <select
-                aria-label="Direction filter"
-                value={dirFilter}
-                onChange={(e) => setDirFilter(e.target.value as 'ALL' | 'buy' | 'sell')}
-                className="h-9 px-2.5 rounded-lg bg-[#11161D] border border-white/8 text-xs text-slate-200"
-              >
-                <option value="ALL">All Sides</option>
-                <option value="buy">Buy Only</option>
-                <option value="sell">Sell Only</option>
-              </select>
-              <select
-                aria-label="Market filter"
-                value={marketFilter}
-                onChange={(e) => setMarketFilter(e.target.value)}
-                className="h-9 px-2.5 rounded-lg bg-[#11161D] border border-white/8 text-xs text-slate-200"
-              >
-                <option value="ALL">All Markets</option>
-                <option value="forex">Forex</option>
-                <option value="crypto">Crypto</option>
-                <option value="us">US Equities</option>
-                <option value="global">Commodities / Indices</option>
-              </select>
-            </div>
+          {/* Grade Filter Chips — wrap cleanly on narrow mobile viewports without clipping */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['ALL', ...GRADES] as const).map((g) => {
+              const count = g === 'ALL' ? counts.total : counts[g];
+              const active = gradeFilter === g;
+              return (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => setGradeFilter(g)}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#18202C] text-slate-50 border border-emerald-500/35'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04] border border-transparent'
+                  }`}
+                >
+                  {g === 'ALL' ? `All (${count})` : `Grade ${g} (${count})`}
+                </button>
+              );
+            })}
           </div>
 
           {!hasScanned && counts.total === 0 ? (
-            <div className="rounded-xl bg-[#11161D] border border-white/8 p-10 text-center space-y-2">
-              <p className="text-sm font-medium text-slate-200">Scanner ready</p>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Choose a market universe and timeframe above, then click &ldquo;Scan Markets&rdquo; to evaluate setups with quality score, regime detection, and cost-adjusted edge.
+            <div className="rounded-xl bg-[#121821] border border-white/[0.07] p-12 text-center space-y-3">
+              <p className="text-base font-medium text-slate-100">Ready to find trade setups</p>
+              <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+                Pick a market above and click <strong>Scan Markets</strong> to see ranked Grade A–D trade ideas with entry, stop loss, and take profit levels.
               </p>
             </div>
           ) : scanning && counts.total === 0 ? (
-            <div className="rounded-xl bg-[#11161D] border border-white/8 p-10 text-center text-xs text-slate-400">
-              Running multi-factor scan across live feeds...
+            <div className="rounded-xl bg-[#121821] border border-white/[0.07] p-12 text-center text-xs text-slate-400">
+              Scanning live markets for setups...
             </div>
           ) : counts.total === 0 ? (
-            <div className="rounded-xl bg-[#11161D] border border-white/8 p-10 text-center">
-              <p className="text-sm font-medium text-slate-200">No directional signals found</p>
-              <p className="text-xs text-slate-500 mt-1">
-                Try broadening the market universe, timeframe, or filters above.
+            <div className="rounded-xl bg-[#121821] border border-white/[0.07] p-12 text-center space-y-1.5">
+              <p className="text-sm font-medium text-slate-200">No signals match your filter</p>
+              <p className="text-xs text-slate-500">
+                Try switching to All Markets or clearing filters above.
               </p>
             </div>
           ) : (
-            <div className="space-y-5">
+            <div className="space-y-6">
               {(gradeFilter === 'ALL'
                 ? GRADES.filter((g) => filteredByGrade[g].length > 0)
                 : [gradeFilter]
               ).map((grade) => {
                 const list = filteredByGrade[grade] || [];
                 return (
-                  <section key={grade} className="space-y-2.5">
-                    <div className="flex items-center justify-between border-b border-white/8 pb-2">
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className={`px-2 py-0.5 rounded-md border text-xs font-semibold ${gradeStyle(grade)}`}
-                        >
+                  <section key={grade} className="space-y-3">
+                    <div className="flex items-center justify-between border-b border-white/[0.07] pb-2">
+                      <div className="flex items-center gap-2.5 text-xs">
+                        <span className={`font-semibold ${gradeStyle(grade)} px-2 py-0.5 rounded-md border`}>
                           Grade {grade}
                         </span>
-                        <span className="text-xs text-slate-400">
+                        <span className="text-slate-400 hidden sm:inline">
                           {GRADE_DESCRIPTIONS[grade]}
                         </span>
                       </div>
                       <span className="font-mono-num text-xs text-slate-500">
-                        {list.length} setup{list.length === 1 ? '' : 's'}
+                        {list.length} {list.length === 1 ? 'setup' : 'setups'}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
                       {list.map((sig) => {
                         const isBuy = sig.direction === 'buy';
-                        const regimeLabel = formatRegime(sig.regime);
-                        const stale = isSignalStale(sig);
-                        const tradeBlocked = isWatchlistOnly(sig);
-                        const marketClosed = sig.dataQuality?.marketOpen === false;
+                        const marketClosed =
+                          sig.dataQuality?.marketOpen === false ||
+                          sig.pattern5y?.freshnessGate?.marketOpen === false;
+                        const stale =
+                          isSignalStale(sig) ||
+                          sig.pattern5y?.state === 'stale' ||
+                          Boolean(sig.pattern5y?.freshnessGate?.stale);
+                        const tradeBlocked = isWatchlistOnly(sig) || stale || marketClosed;
                         const quoteSource = sig.dataQuality?.quoteSource || sig.dataSource || null;
                         return (
                           <div
                             key={`${sig.symbol}-${sig.timeframe}-${sig.setup}`}
-                            className="rounded-xl bg-[#11161D] border border-white/8 p-4 flex flex-col justify-between gap-3"
+                            className="rounded-xl bg-[#121821] border border-white/[0.07] p-4 flex flex-col justify-between gap-3.5 hover:border-white/[0.14] transition-colors"
                           >
+                            {/* Header: Clean Symbol + Direction */}
                             <div>
                               <div className="flex items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                                  <span className="text-base font-semibold text-slate-50">
-                                    {sig.symbol}
+                                <div className="flex items-baseline gap-2 min-w-0">
+                                  <span className="text-[15px] font-semibold text-slate-50 truncate" title={sig.symbol}>
+                                    {formatDisplaySymbol(sig.symbol)}
                                   </span>
-                                  <span className="text-xs text-slate-500">·</span>
-                                  <span className="font-mono-num text-xs text-slate-400">
+                                  <span className="font-mono-num text-xs text-slate-400 shrink-0">
                                     {sig.timeframe}
                                   </span>
-                                  {sig.qualityScore != null && (
-                                    <span className="px-1.5 py-0.5 rounded bg-[#0A0D12] border border-white/10 font-mono-num text-[10px] text-slate-200">
-                                      Q{sig.qualityScore}
-                                    </span>
-                                  )}
-                                  {marketClosed ? (
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-300">
-                                      Market Closed
-                                    </span>
-                                  ) : stale ? (
-                                    <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-semibold text-rose-300">
-                                      Stale — Do Not Trade
-                                    </span>
-                                  ) : null}
                                 </div>
                                 <span
-                                  className={`text-xs font-semibold shrink-0 ${
+                                  className={`text-xs font-bold tracking-wide shrink-0 ${
                                     isBuy ? 'text-emerald-400' : 'text-rose-400'
                                   }`}
                                 >
@@ -724,29 +1009,29 @@ export function SignalsView({
                                 </span>
                               </div>
 
+                              {/* Clean unboxed metadata line */}
                               <div className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                                <span>{sig.setupLabel || sig.setup || 'Directional structure'}</span>
-                                {regimeLabel && (
-                                  <>
-                                    <span>·</span>
-                                    <span className="text-sky-300">{regimeLabel}</span>
-                                  </>
-                                )}
-                                <span>·</span>
-                                <span className="font-mono-num text-slate-200">
+                                <span className="text-slate-300">
+                                  {sig.setupLabel || sig.setup || 'Trend setup'}
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span className="font-mono-num">
                                   {sig.prob != null
-                                    ? `${Math.round(sig.prob * 100)}% prob`
+                                    ? `${Math.round(sig.prob * 100)}% win est.`
                                     : `Score ${sig.strength}`}
                                 </span>
-                                {sig.probCalibration === 'uncalibrated_low_sample' && (
-                                  <span className="text-[10px] text-amber-400">(low sample)</span>
+                                {sig.qualityScore != null && (
+                                  <>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="font-mono-num text-slate-500">Q{sig.qualityScore}</span>
+                                  </>
                                 )}
                                 {sig.edgeR != null && (
                                   <>
-                                    <span>·</span>
+                                    <span className="text-slate-600">·</span>
                                     <span
                                       className={`font-mono-num ${
-                                        sig.edgeR >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                        sig.edgeR >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
                                       }`}
                                     >
                                       {sig.edgeR >= 0 ? '+' : ''}
@@ -757,67 +1042,88 @@ export function SignalsView({
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2 font-mono-num text-xs">
-                              <div>
-                                <div className="text-[10px] text-slate-500">Entry</div>
-                                <div className="text-slate-100">{fmtPrice(sig.entry, sig.symbol)}</div>
+                            {/* Price Levels: Flat hairline row (no nested dark box!) */}
+                            {stale || marketClosed ? (
+                              <div className="py-2.5 border-y border-white/[0.06] text-xs text-amber-300">
+                                {marketClosed
+                                  ? 'Market closed — levels hidden until open'
+                                  : 'Stale quote — do not trade (levels hidden)'}
                               </div>
-                              <div>
-                                <div className="text-[10px] text-slate-500">Stop</div>
-                                <div className="text-rose-400">{fmtPrice(sig.stopLoss, sig.symbol)}</div>
-                              </div>
-                              <div>
-                                <div className="text-[10px] text-slate-500">Target</div>
-                                <div className="text-emerald-400">{fmtPrice(sig.takeProfit, sig.symbol)}</div>
-                              </div>
-                              <div>
-                                <div className="text-[10px] text-slate-500">R:R</div>
-                                <div className="text-slate-200">{sig.riskReward.toFixed(1)}R</div>
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-                              <span>
-                                {quoteSource ? `Source: ${quoteSource}` : 'Live quote'}
-                                {sig.quoteAsOf ? ` · as of ${fmtTimestamp(sig.quoteAsOf)}` : ''}
-                              </span>
-                              {sig.sentimentLabel && sig.sentimentLabel !== 'n/a' && (
-                                <span>
-                                  Sentiment: <span className="text-slate-200">{sig.sentimentLabel}</span>
-                                  {sig.matchedNewsCount != null && ` (${sig.matchedNewsCount})`}
-                                </span>
-                              )}
-                            </div>
-
-                            {(sig.dataQuality?.staleReason || sig.dataQuality?.blockedBy || sig.dataQuality?.note) && (
-                              <div className={`text-xs leading-snug ${stale ? 'text-rose-300' : 'text-amber-400/90'}`}>
-                                {sig.dataQuality?.staleReason || sig.dataQuality?.blockedBy || sig.dataQuality?.note}
+                            ) : (
+                              <div className="grid grid-cols-3 gap-2 py-2.5 border-y border-white/[0.06] font-mono-num text-xs">
+                                <div>
+                                  <div className="text-[11px] text-slate-500 font-sans">Entry</div>
+                                  <div className="text-slate-100 font-medium mt-0.5">
+                                    {fmtPrice(sig.entry, sig.symbol)}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-[11px] text-slate-500 font-sans">Stop Loss</div>
+                                  <div className="text-rose-400 font-medium mt-0.5">
+                                    {fmtPrice(sig.stopLoss, sig.symbol)}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-[11px] text-slate-500 font-sans">
+                                    Target ({sig.riskReward.toFixed(1)}R)
+                                  </div>
+                                  <div className="text-emerald-400 font-medium mt-0.5">
+                                    {fmtPrice(sig.takeProfit, sig.symbol)}
+                                  </div>
+                                </div>
                               </div>
                             )}
 
-                            <div className="flex items-center gap-2 pt-1">
+                            {/* 5Y Confirmation & Quiet Timestamp */}
+                            <div className="space-y-1.5">
+                              <Pattern5yBadge
+                                confirmation={sig.pattern5y}
+                                onClick={() => {
+                                  setDeepSections((prev) => ({ ...prev, pattern5y: true }));
+                                  setSubTab('deep');
+                                  void runDeepAnalysis(sig.symbol);
+                                }}
+                              />
+                              <div className="text-[11px] text-slate-500 flex items-center justify-between gap-2">
+                                <span className="truncate">
+                                  {quoteSource || 'Live'}
+                                  {sig.quoteAsOf ? ` · ${fmtTimestamp(sig.quoteAsOf)}` : ''}
+                                </span>
+                                {sig.sentimentLabel && sig.sentimentLabel !== 'n/a' && (
+                                  <span className="shrink-0">News: {sig.sentimentLabel}</span>
+                                )}
+                              </div>
+                              {(sig.dataQuality?.staleReason || sig.dataQuality?.blockedBy) && (
+                                <div className={`text-[11px] leading-snug ${stale ? 'text-rose-300' : 'text-amber-400/90'}`}>
+                                  {sig.dataQuality?.staleReason || sig.dataQuality?.blockedBy}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Clean Action Row */}
+                            <div className="flex items-center gap-2 pt-0.5">
                               <button
                                 type="button"
                                 onClick={() => {
                                   setSubTab('deep');
                                   void runDeepAnalysis(sig.symbol);
                                 }}
-                                className="flex-1 h-9 rounded-lg bg-[#171E27] hover:bg-white/10 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+                                className="flex-1 h-9 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap transition-colors"
                               >
-                                Deep MTF
+                                Details
                               </button>
                               {tradeBlocked ? (
                                 <span
-                                  className={`flex-1 h-9 rounded-lg border text-[11px] font-medium flex items-center justify-center whitespace-nowrap ${
+                                  className={`flex-1 h-9 rounded-lg text-[11px] font-medium flex items-center justify-center whitespace-nowrap ${
                                     stale
-                                      ? 'bg-rose-500/12 border-rose-500/35 text-rose-300'
-                                      : 'bg-[#0A0D12] border-white/10 text-slate-400'
+                                      ? 'bg-rose-500/10 text-rose-300'
+                                      : 'bg-white/[0.03] text-slate-500'
                                   }`}
                                 >
                                   {marketClosed
-                                    ? 'Market Closed — Watchlist'
+                                    ? 'Market Closed'
                                     : stale
-                                      ? 'Stale — Do Not Trade'
+                                      ? 'Stale — Blocked'
                                       : 'Watchlist Only'}
                                 </span>
                               ) : (
@@ -833,13 +1139,13 @@ export function SignalsView({
                                       note: `Grade ${sig.grade} ${sig.setup || ''} ${sig.timeframe}`,
                                     })
                                   }
-                                  className={`flex-1 h-9 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                                  className={`flex-1 h-9 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                                     isBuy
                                       ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                                       : 'bg-rose-500 hover:bg-rose-400 text-white'
                                   }`}
                                 >
-                                  Chart &amp; Trade
+                                  Paper Trade
                                 </button>
                               )}
                             </div>
@@ -873,109 +1179,202 @@ export function SignalsView({
             />
             <button
               type="submit"
-              disabled={deepLoading}
+              disabled={deepLoading || patternLoading}
               className="h-10 px-5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-55 text-slate-950 font-semibold text-xs flex items-center gap-2 cursor-pointer"
             >
               <BarChart3 className="h-4 w-4" />
-              <span>{deepLoading ? 'Analyzing...' : 'Analyze 15m / 1h / 4h / 1d'}</span>
+              <span>
+                {deepLoading || patternLoading
+                  ? 'Analyzing...'
+                  : 'Analyze MTF + 5-Year Pattern'}
+              </span>
             </button>
           </form>
 
           {deepError && (
-            <div className="rounded-xl bg-rose-500/12 border border-rose-500/30 px-4 py-2.5 text-xs text-rose-300">
-              {deepError}
+            <div className="rounded-xl bg-rose-500/12 border border-rose-500/30 px-4 py-3 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
+              <span>{deepError}</span>
+              <button
+                type="button"
+                onClick={() => void runDeepAnalysis(deepSymbol)}
+                className="h-7 px-2.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </button>
+            </div>
+          )}
+
+          {deepLoading && !deepQuote && (
+            <div className="space-y-3">
+              <div className="rounded-xl bg-[#11161D] border border-white/8 px-4 py-3 flex items-center justify-between text-xs text-slate-400">
+                <span>Loading live quote, multi-timeframe signals, verification &amp; news for {deepSymbol}...</span>
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div key={idx} className="h-44 rounded-xl bg-[#11161D] border border-white/8 animate-pulse" />
+                ))}
+              </div>
             </div>
           )}
 
           {deepQuote && (
             <div className="rounded-xl bg-[#11161D] border border-white/8 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2.5">
-                <span className="font-semibold text-slate-100">{deepQuote.symbol}</span>
+                <span className="font-semibold text-slate-100" title={deepQuote.symbol}>
+                  {formatDisplaySymbol(deepQuote.symbol)}
+                </span>
                 <span className="font-mono-num text-sm font-semibold text-emerald-300">
                   {fmtPrice(deepQuote.price, deepQuote.symbol)}
                 </span>
-                {deepQuote.stale && (
+                {deepQuote.marketOpen === false ? (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-300">
+                    Market Closed
+                  </span>
+                ) : deepQuote.stale ? (
                   <span className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-semibold text-rose-300">
                     Stale — Do Not Trade
+                    {deepQuote.lagSec != null ? ` (${Math.round(deepQuote.lagSec)}s old)` : ''}
                   </span>
-                )}
+                ) : null}
               </div>
               <div className="text-[11px] text-slate-400 font-mono-num">
-                Source: {deepQuote.source || 'live'} · as of {fmtTimestamp(deepQuote.asOf ?? deepAsOf)}
+                Source: {deepQuote.source || 'quote'} (
+                {deepQuote.marketOpen === false
+                  ? 'market closed'
+                  : deepQuote.stale
+                    ? 'stale'
+                    : deepQuote.cached
+                      ? 'cached'
+                      : 'live'}
+                {deepQuote.lagSec != null ? `, ${Math.max(0, Math.round(deepQuote.lagSec))}s old` : ''}) · as of{' '}
+                {fmtTimestamp(deepQuote.asOf ?? deepAsOf)}
               </div>
             </div>
           )}
 
-          {deepAnalyses.length > 0 && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {deepAnalyses.map((item) => {
-                const isBuy = item.direction === 'buy';
-                const regimeLabel = formatRegime(item.regime);
-                const stale = isSignalStale(item);
-                const watchOnly = isWatchlistOnly(item);
-                const qSrc = item.dataQuality?.quoteSource || item.dataSource || deepQuote?.source;
-                return (
-                  <div
-                    key={item.timeframe}
-                    className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-3"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono-num text-sm font-semibold text-slate-50">
-                          {item.timeframe.toUpperCase()}
-                        </span>
-                        <span className={`px-2 py-0.5 rounded border text-xs font-semibold ${gradeStyle(item.grade)}`}>
-                          Grade {item.grade}
-                        </span>
-                        {item.qualityScore != null && (
-                          <span className="font-mono-num text-xs text-slate-300">
-                            Q{item.qualityScore}
-                          </span>
-                        )}
-                        {item.direction !== 'neutral' && (
-                          <span className={`text-xs font-semibold ${isBuy ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {item.direction.toUpperCase()}
-                          </span>
-                        )}
-                        {stale && (
-                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-semibold text-rose-300">
-                            Stale
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-xs text-sky-300">
-                        {regimeLabel || `Strength ${item.strength}/100`}
+          {/* Collapsible Section 1: Verdict & Key Levels (open by default) */}
+          {primaryDeepVerdict && (() => {
+            const item = primaryDeepVerdict;
+            const isBuy = item.direction === 'buy';
+            const marketClosed =
+              isMarketClosed(item) ||
+              deepQuote?.marketOpen === false ||
+              patternReport?.marketOpen === false ||
+              item.pattern5y?.freshnessGate?.marketOpen === false;
+            const stale =
+              isSignalStale(item) ||
+              Boolean(deepQuote?.stale) ||
+              Boolean(patternReport?.stale) ||
+              item.pattern5y?.state === 'stale' ||
+              Boolean(item.pattern5y?.freshnessGate?.stale);
+            const levelsBlocked = stale || marketClosed;
+            const watchOnly = isWatchlistOnly(item) || levelsBlocked;
+            const shortRationale =
+              item.rationale && item.rationale.length > 180
+                ? `${item.rationale.slice(0, 177).trimEnd()}…`
+                : item.rationale;
+            const showFullVerdictText = Boolean(expandedRationales['verdict']);
+            return (
+              <section className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
+                <button
+                  type="button"
+                  aria-expanded={deepSections.verdict}
+                  onClick={() =>
+                    setDeepSections((s) => ({ ...s, verdict: !s.verdict }))
+                  }
+                  className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-white/[0.02] cursor-pointer"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {deepSections.verdict ? (
+                      <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                    )}
+                    <span className="text-sm font-semibold text-slate-100">
+                      Verdict &amp; Key Levels
+                    </span>
+                    <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${gradeStyle(item.grade)}`}>
+                      Grade {item.grade}
+                    </span>
+                    <span className="font-mono-num text-xs text-slate-400">
+                      {item.timeframe.toUpperCase()}
+                      {item.qualityScore != null ? ` · Q${item.qualityScore}` : ''}
+                    </span>
+                    {item.direction !== 'neutral' && !levelsBlocked && (
+                      <span className={`text-xs font-bold ${isBuy ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {item.direction.toUpperCase()}
                       </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2 font-mono-num text-xs">
-                      <div>
-                        <div className="text-[10px] text-slate-500">Entry</div>
-                        <div>{fmtPrice(item.entry, item.symbol)}</div>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-400 shrink-0">
+                    {levelsBlocked
+                      ? marketClosed
+                        ? 'Market Closed'
+                        : 'Stale'
+                      : watchOnly
+                        ? 'Watchlist Only'
+                        : 'Actionable'}
+                  </span>
+                </button>
+                {deepSections.verdict && (
+                  <div className="px-4 pb-4 pt-1 border-t border-white/[0.06] space-y-3">
+                    {levelsBlocked ? (
+                      <div className="rounded-lg bg-[#0A0D12] border border-amber-500/25 px-3 py-2.5 text-xs text-amber-300">
+                        {marketClosed
+                          ? 'Market Closed — No Exact Levels (Entry, Stop, and Target blocked until the regular session reopens).'
+                          : 'Stale — Do Not Trade (exact Entry, Stop, and Target blocked until a fresh quote is available).'}
                       </div>
-                      <div>
-                        <div className="text-[10px] text-slate-500">Stop</div>
-                        <div className="text-rose-400">{fmtPrice(item.stopLoss, item.symbol)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] text-slate-500">Target</div>
-                        <div className="text-emerald-400">{fmtPrice(item.takeProfit, item.symbol)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] text-slate-500">Edge / Prob</div>
-                        <div className={item.edgeR != null && item.edgeR < 0 ? 'text-rose-400' : 'text-slate-200'}>
-                          {item.edgeR != null ? `${item.edgeR >= 0 ? '+' : ''}${item.edgeR.toFixed(2)}R` : '—'}
-                          {item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2.5 font-mono-num text-xs">
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Entry</div>
+                          <div className="text-slate-100 font-semibold">{fmtPrice(item.entry, item.symbol)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Stop Loss</div>
+                          <div className="text-rose-400 font-semibold">{fmtPrice(item.stopLoss, item.symbol)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Target</div>
+                          <div className="text-emerald-400 font-semibold">{fmtPrice(item.takeProfit, item.symbol)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Edge / Win Est.</div>
+                          <div className={item.edgeR != null && item.edgeR < 0 ? 'text-rose-400' : 'text-slate-200'}>
+                            {item.edgeR != null ? `${item.edgeR >= 0 ? '+' : ''}${item.edgeR.toFixed(2)}R` : '—'}
+                            {item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
+                          </div>
                         </div>
                       </div>
-                    </div>
+                    )}
 
-                    <div className="text-[11px] text-slate-500 font-mono-num">
-                      {qSrc ? `Quote: ${qSrc}` : 'Live quote'}
-                      {item.quoteAsOf ? ` · as of ${fmtTimestamp(item.quoteAsOf)}` : ''}
-                    </div>
+                    {item.direction !== 'neutral' && item.pattern5y && (
+                      <Pattern5yBadge compact confirmation={item.pattern5y} />
+                    )}
 
-                    <p className="text-xs text-slate-300 leading-relaxed">{item.rationale}</p>
+                    {item.rationale && (
+                      <div className="space-y-1">
+                        <p className="text-xs text-slate-300 leading-relaxed">
+                          {showFullVerdictText ? item.rationale : shortRationale}
+                        </p>
+                        {item.rationale.length > 180 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedRationales((prev) => ({
+                                ...prev,
+                                verdict: !prev.verdict,
+                              }))
+                            }
+                            className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                          >
+                            {showFullVerdictText ? 'Show less' : 'Read full rationale'}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {item.direction !== 'neutral' &&
                       (watchOnly ? (
@@ -986,9 +1385,11 @@ export function SignalsView({
                               : 'bg-[#0A0D12] border-white/10 text-slate-400'
                           }`}
                         >
-                          {stale
-                            ? 'Stale — Do Not Trade'
-                            : `Watchlist Only (Grade ${item.grade}${item.edgeR != null && item.edgeR <= 0 ? ` · ${item.edgeR.toFixed(2)}R` : ''})`}
+                          {marketClosed
+                            ? 'Market Closed — Do Not Trade'
+                            : stale
+                              ? 'Stale — Do Not Trade'
+                              : `Watchlist Only (Grade ${item.grade}${item.edgeR != null && item.edgeR <= 0 ? ` · ${item.edgeR.toFixed(2)}R` : ''})`}
                         </div>
                       ) : (
                         <button
@@ -1003,121 +1404,525 @@ export function SignalsView({
                               note: `Deep MTF ${item.timeframe} Grade ${item.grade}`,
                             })
                           }
-                          className="w-full h-9 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                          className="w-full sm:w-auto px-4 h-9 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
                         >
-                          Open {item.symbol} Chart &amp; Trade ({item.timeframe})
+                          Open {formatDisplaySymbol(item.symbol)} Paper Trade ({item.timeframe})
                         </button>
                       ))}
                   </div>
-                );
-              })}
-            </div>
-          )}
+                )}
+              </section>
+            );
+          })()}
 
-          {deepVerify && (
-            <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-2">
-              <div className="text-xs font-semibold text-slate-200">
-                Cross-Source Price Verification · {deepVerify.status} ({deepVerify.freshSources} fresh sources
-                {deepVerify.spreadPct != null ? `, ${deepVerify.spreadPct.toFixed(3)}% spread` : ''})
-              </div>
-              {(deepVerify as any).disagreementDetail && (
-                <div className="text-xs text-rose-300">
-                  Source disagreement: {(deepVerify as any).disagreementDetail}
+          {/* Collapsible Section 2: Multi-Timeframe Breakdown */}
+          {deepAnalyses.length > 0 && (
+            <section className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={deepSections.timeframes}
+                onClick={() =>
+                  setDeepSections((s) => ({ ...s, timeframes: !s.timeframes }))
+                }
+                className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-white/[0.02] cursor-pointer"
+              >
+                <div className="flex items-center gap-2">
+                  {deepSections.timeframes ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-100">
+                    Timeframes ({deepAnalyses.length})
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono-num">
+                  {deepAnalyses.map((tf) => (
+                    <span
+                      key={tf.timeframe}
+                      className={`px-1.5 py-0.5 rounded border ${gradeStyle(tf.grade)}`}
+                    >
+                      {tf.timeframe.toUpperCase()} {tf.grade}
+                    </span>
+                  ))}
+                </div>
+              </button>
+              {deepSections.timeframes && (
+                <div className="p-4 pt-3 border-t border-white/[0.06] grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {deepAnalyses.map((item) => {
+                    const isBuy = item.direction === 'buy';
+                    const regimeLabel = formatRegime(item.regime);
+                    const marketClosed =
+                      isMarketClosed(item) ||
+                      deepQuote?.marketOpen === false ||
+                      patternReport?.marketOpen === false ||
+                      item.pattern5y?.freshnessGate?.marketOpen === false;
+                    const stale =
+                      isSignalStale(item) ||
+                      Boolean(deepQuote?.stale) ||
+                      Boolean(patternReport?.stale) ||
+                      item.pattern5y?.state === 'stale' ||
+                      Boolean(item.pattern5y?.freshnessGate?.stale);
+                    const levelsBlocked = stale || marketClosed;
+                    const watchOnly = isWatchlistOnly(item) || levelsBlocked;
+                    const qSrc = item.dataQuality?.quoteSource || item.dataSource || deepQuote?.source;
+                    const tfKey = `tf-${item.timeframe}`;
+                    const showFull = Boolean(expandedRationales[tfKey]);
+                    const shortText =
+                      item.rationale && item.rationale.length > 150
+                        ? `${item.rationale.slice(0, 147).trimEnd()}…`
+                        : item.rationale;
+                    return (
+                      <div
+                        key={item.timeframe}
+                        className="rounded-xl bg-[#0D1219] border border-white/8 p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono-num text-sm font-semibold text-slate-50">
+                              {item.timeframe.toUpperCase()}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded border text-xs font-semibold ${gradeStyle(item.grade)}`}>
+                              Grade {item.grade}
+                            </span>
+                            {item.qualityScore != null && (
+                              <span className="font-mono-num text-xs text-slate-300">
+                                Q{item.qualityScore}
+                              </span>
+                            )}
+                            {item.direction !== 'neutral' && !levelsBlocked && (
+                              <span className={`text-xs font-semibold ${isBuy ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                {item.direction.toUpperCase()}
+                              </span>
+                            )}
+                            {marketClosed ? (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-300">
+                                Market Closed
+                              </span>
+                            ) : stale ? (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-semibold text-rose-300">
+                                Stale
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="text-xs text-sky-300">
+                            {regimeLabel || `Strength ${item.strength}/100`}
+                          </span>
+                        </div>
+
+                        {levelsBlocked ? (
+                          <div className="rounded-lg bg-[#0A0D12] border border-amber-500/25 px-3 py-2 text-xs text-amber-300">
+                            {marketClosed
+                              ? 'Market Closed — No Exact Levels.'
+                              : 'Stale — Do Not Trade (levels blocked).'}
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2 font-mono-num text-xs">
+                            <div>
+                              <div className="text-[10px] text-slate-500">Entry</div>
+                              <div>{fmtPrice(item.entry, item.symbol)}</div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500">Stop</div>
+                              <div className="text-rose-400">{fmtPrice(item.stopLoss, item.symbol)}</div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500">Target</div>
+                              <div className="text-emerald-400">{fmtPrice(item.takeProfit, item.symbol)}</div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500">Edge / Prob</div>
+                              <div className={item.edgeR != null && item.edgeR < 0 ? 'text-rose-400' : 'text-slate-200'}>
+                                {item.edgeR != null ? `${item.edgeR >= 0 ? '+' : ''}${item.edgeR.toFixed(2)}R` : '—'}
+                                {item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {item.direction !== 'neutral' && item.pattern5y && (
+                          <Pattern5yBadge compact confirmation={item.pattern5y} />
+                        )}
+
+                        <div className="text-[11px] text-slate-500 font-mono-num">
+                          {qSrc ? `Quote: ${qSrc}` : 'Quote'}
+                          {marketClosed ? ' (market closed)' : stale ? ' (stale)' : ''}
+                          {item.quoteAsOf ? ` · as of ${fmtTimestamp(item.quoteAsOf)}` : ''}
+                        </div>
+
+                        {item.rationale && (
+                          <div className="space-y-1">
+                            <p className="text-xs text-slate-300 leading-relaxed">
+                              {showFull ? item.rationale : shortText}
+                            </p>
+                            {item.rationale.length > 150 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedRationales((prev) => ({
+                                    ...prev,
+                                    [tfKey]: !prev[tfKey],
+                                  }))
+                                }
+                                className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                              >
+                                {showFull ? 'Show less' : 'More'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {item.direction !== 'neutral' &&
+                          (watchOnly ? (
+                            <div
+                              className={`w-full h-9 rounded-lg border text-xs flex items-center justify-center ${
+                                stale
+                                  ? 'bg-rose-500/12 border-rose-500/35 text-rose-300'
+                                  : 'bg-[#0A0D12] border-white/10 text-slate-400'
+                              }`}
+                            >
+                              {marketClosed
+                                ? 'Market Closed — Do Not Trade'
+                                : stale
+                                  ? 'Stale — Do Not Trade'
+                                  : `Watchlist Only (Grade ${item.grade}${item.edgeR != null && item.edgeR <= 0 ? ` · ${item.edgeR.toFixed(2)}R` : ''})`}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenTrade({
+                                  symbol: item.symbol,
+                                  side: isBuy ? 'buy' : 'sell',
+                                  entry: item.entry,
+                                  stopLoss: item.stopLoss,
+                                  takeProfit: item.takeProfit,
+                                  note: `Deep MTF ${item.timeframe} Grade ${item.grade}`,
+                                })
+                              }
+                              className="w-full h-9 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                            >
+                              Open {formatDisplaySymbol(item.symbol)} Chart &amp; Trade ({item.timeframe})
+                            </button>
+                          ))}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                {(deepVerify.sources ?? []).map((src) => (
-                  <div key={src.source} className="rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2">
-                    <div className="text-slate-400">{src.source}</div>
-                    <div className="font-mono-num text-slate-100 mt-0.5">
-                      {src.price != null ? fmtPrice(src.price, deepSymbol) : src.error || 'n/a'}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+            </section>
           )}
 
-          {deepSentiment && (
-            <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-semibold text-slate-100">
-                  News Sentiment · {deepSentiment.label} ({deepSentiment.matchedCount} matched of {deepSentiment.newsCount})
+          {/* Collapsible Section 3: 5-Year Historical Pattern */}
+          {(patternLoading || patternReport || patternError) && (
+            <section className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={deepSections.pattern5y}
+                onClick={() =>
+                  setDeepSections((s) => ({ ...s, pattern5y: !s.pattern5y }))
+                }
+                className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-white/[0.02] cursor-pointer"
+              >
+                <div className="flex items-center gap-2">
+                  {deepSections.pattern5y ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-100">
+                    5-Year Historical Pattern
+                  </span>
                 </div>
-                <div className="font-mono-num text-xs text-slate-400">
-                  Confidence {Math.round(deepSentiment.confidence * 100)}%
+                <span className="text-xs font-mono-num text-slate-400">
+                  {patternLoading
+                    ? 'Computing…'
+                    : patternError
+                      ? 'Unavailable'
+                      : patternReport?.stale || patternReport?.marketOpen === false
+                        ? patternReport.marketOpen === false
+                          ? 'Market Closed'
+                          : 'Stale — Blocked'
+                        : patternReport
+                          ? `${patternReport.forecast.bias.toUpperCase()} · ${
+                              patternReport.forecast.expectedReturnPct >= 0 ? '+' : ''
+                            }${patternReport.forecast.expectedReturnPct.toFixed(2)}% (${patternReport.forecast.horizonBars}d)`
+                          : 'Context only'}
+                </span>
+              </button>
+              {deepSections.pattern5y && (
+                <div className="p-3 border-t border-white/[0.06]">
+                  <HistoricalPatternCard
+                    symbol={deepSymbol}
+                    report={patternReport}
+                    loading={patternLoading}
+                    error={patternError}
+                    onRefresh={() => void runPatternAnalysis(deepSymbol, true)}
+                    onOpenTrade={onOpenTrade}
+                  />
                 </div>
-              </div>
-              <div className="divide-y divide-white/6">
-                {(deepSentiment.news ?? []).slice(0, 6).map((h, i) => (
-                  <a
-                    key={i}
-                    href={h.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="py-2.5 flex items-start justify-between gap-3 hover:text-emerald-300 transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-200">{h.title}</div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        {h.source || 'News'} {h.published ? `· ${h.published}` : ''}
+              )}
+            </section>
+          )}
+
+          {/* Collapsible Section 4: Verification & Sentiment */}
+          {(deepVerify || deepSentiment) && (
+            <section className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={deepSections.verifySentiment}
+                onClick={() =>
+                  setDeepSections((s) => ({ ...s, verifySentiment: !s.verifySentiment }))
+                }
+                className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-white/[0.02] cursor-pointer"
+              >
+                <div className="flex items-center gap-2">
+                  {deepSections.verifySentiment ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-100">
+                    Verification &amp; Sentiment
+                  </span>
+                </div>
+                <span className="text-xs text-slate-400">
+                  {deepVerify ? `${deepVerify.freshSources} fresh sources` : ''}
+                  {deepVerify && deepSentiment ? ' · ' : ''}
+                  {deepSentiment ? `News: ${deepSentiment.label}` : ''}
+                </span>
+              </button>
+              {deepSections.verifySentiment && (
+                <div className="p-4 pt-3 border-t border-white/[0.06] space-y-4">
+                  {deepVerify && (() => {
+                    const pricedCount =
+                      deepVerify.pricedSources ??
+                      (deepVerify.sources ?? []).filter((s) => s.price != null).length;
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="font-semibold text-slate-200">
+                            Cross-Source Price Verification · {deepVerify.status.replace(/_/g, ' ')} ({deepVerify.freshSources} fresh of {pricedCount} priced source{pricedCount === 1 ? '' : 's'}
+                            {deepVerify.spreadPct != null ? `, ${deepVerify.spreadPct.toFixed(3)}% spread` : ''})
+                          </div>
+                          <span className="text-[11px] text-slate-500">
+                            Only fresh, open-market liquid quotes count toward multi-source confirmation
+                          </span>
+                        </div>
+                        {deepVerify.disagreementDetail && (
+                          <div className="text-xs text-rose-300">
+                            Source disagreement: {deepVerify.disagreementDetail}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                          {(deepVerify.sources ?? []).map((src) => {
+                            const isFresh = src.price != null && !src.stale;
+                            const isClosedSrc = Boolean(src.note && /market closed/i.test(src.note));
+                            const statusLabel =
+                              src.price == null
+                                ? src.error || 'Unavailable'
+                                : src.stale
+                                  ? src.note
+                                    ? `Excluded: ${src.note}`
+                                    : src.lagSec != null
+                                      ? `Stale (${Math.round(src.lagSec)}s)`
+                                      : 'Stale'
+                                  : src.lagSec != null
+                                    ? `Fresh (${Math.max(0, Math.round(src.lagSec))}s)`
+                                    : 'Fresh';
+                            return (
+                              <div key={src.source} className="rounded-lg bg-[#0A0D12] border border-white/6 px-3 py-2 space-y-1">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-slate-300 font-medium">{src.label || src.source}</span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                      isFresh
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : src.price != null
+                                          ? 'bg-amber-500/15 text-amber-300'
+                                          : 'bg-white/5 text-slate-500'
+                                    }`}
+                                  >
+                                    {isFresh ? 'Fresh' : isClosedSrc ? 'Closed' : src.price != null ? 'Stale' : 'N/A'}
+                                  </span>
+                                </div>
+                                <div className="font-mono-num text-slate-100">
+                                  {src.price != null ? fmtPrice(src.price, deepQuote?.symbol || deepSymbol) : '—'}
+                                </div>
+                                <div className="text-[10px] text-slate-500 truncate" title={statusLabel}>
+                                  {statusLabel}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {deepSentiment && (
+                    <div className="space-y-3 pt-2 border-t border-white/[0.06]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-sm font-semibold text-slate-100">
+                          News Sentiment · {deepSentiment.label} ({deepSentiment.matchedCount} matched of {deepSentiment.newsCount})
+                        </div>
+                        <div className="font-mono-num text-xs text-slate-400">
+                          Confidence {Math.round(deepSentiment.confidence * 100)}%
+                        </div>
+                      </div>
+                      <div className="divide-y divide-white/6">
+                        {(deepSentiment.news ?? []).slice(0, 6).map((h, i) => (
+                          <a
+                            key={i}
+                            href={h.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="py-2.5 flex items-start justify-between gap-3 hover:text-emerald-300 transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium text-slate-200">{h.title}</div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {h.source || 'News'} {h.published ? `· ${h.published}` : ''}
+                              </div>
+                            </div>
+                            <ExternalLink className="h-3.5 w-3.5 text-slate-500 shrink-0 mt-0.5" />
+                          </a>
+                        ))}
                       </div>
                     </div>
-                    <ExternalLink className="h-3.5 w-3.5 text-slate-500 shrink-0 mt-0.5" />
-                  </a>
-                ))}
-              </div>
-            </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Collapsible Section 5: Risks & Methodology */}
+          {deepAnalyses.length > 0 && (
+            <section className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
+              <button
+                type="button"
+                aria-expanded={deepSections.risks}
+                onClick={() =>
+                  setDeepSections((s) => ({ ...s, risks: !s.risks }))
+                }
+                className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-white/[0.02] cursor-pointer"
+              >
+                <div className="flex items-center gap-2">
+                  {deepSections.risks ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-100">
+                    Risks &amp; Methodology
+                  </span>
+                </div>
+                <span className="text-xs text-slate-400">
+                  Grading rules &amp; data caveats
+                </span>
+              </button>
+              {deepSections.risks && (
+                <div className="px-4 pb-4 pt-2 border-t border-white/[0.06] space-y-2 text-xs text-slate-300 leading-relaxed">
+                  <p>
+                    Only <strong>Grade A and Grade B</strong> setups with fresh live quotes, open market sessions, and positive expected edge can be loaded into Paper Trade. Grade C and D setups are watchlist-only.
+                  </p>
+                  <p className="text-slate-400">
+                    The 5-Year Historical Pattern check is displayed as context only and does not alter A–D grades, quality scores, or trade eligibility. Exact Entry, Stop Loss, and Take Profit levels are blocked whenever live quotes are stale or the underlying market is closed.
+                  </p>
+                  {deepAnalyses.some((a) => a.blockedBy || a.dataQuality?.staleReason) && (
+                    <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11px] text-amber-200 space-y-1">
+                      {deepAnalyses
+                        .filter((a) => a.blockedBy || a.dataQuality?.staleReason)
+                        .map((a) => (
+                          <div key={a.timeframe}>
+                            <strong className="font-mono-num">{a.timeframe.toUpperCase()}:</strong>{' '}
+                            {a.dataQuality?.staleReason || a.blockedBy}
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
           )}
         </div>
       )}
 
-      {/* 3. SAVED LEDGER */}
+      {/* 3. SAVED LEDGER / TRACK RECORD */}
       {subTab === 'ledger' && (
         <div className="space-y-4">
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
-                <div className="text-[11px] text-slate-400 truncate">Resolved</div>
-                <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
-                  {stats?.n ?? stats?.resolved ?? 0} ({stats?.open ?? 0} open)
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
-                <div className="text-[11px] text-slate-400 truncate">Win Rate</div>
-                <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
-                  {stats?.winRate != null ? `${stats.winRate.toFixed(1)}%` : '—'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
-                <div className="text-[11px] text-slate-400 truncate">Net R</div>
-                <div
-                  className={`font-mono-num text-sm sm:text-base font-semibold truncate ${
-                    stats?.netR == null
-                      ? 'text-slate-100'
-                      : stats.netR > 0
-                        ? 'text-emerald-400'
-                        : stats.netR < 0
-                          ? 'text-rose-400'
-                          : 'text-slate-200'
-                  }`}
-                >
-                  {stats?.netR != null ? `${stats.netR >= 0 ? '+' : ''}${stats.netR.toFixed(2)}R` : '—'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
-                <div className="text-[11px] text-slate-400 truncate">Profit Factor</div>
-                <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
-                  {stats?.profitFactor != null ? stats.profitFactor.toFixed(2) : '—'}
-                </div>
-              </div>
+          {ledgerError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-500/12 border border-rose-500/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200"
+            >
+              <span>Could not load track record: {ledgerError}</span>
+              <button
+                type="button"
+                onClick={() => void loadLedger()}
+                className="h-7 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold cursor-pointer"
+              >
+                Retry
+              </button>
             </div>
+          )}
+
+          <div className="space-y-3">
+            {!ledgerLoaded && !ledgerError ? (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 animate-pulse" aria-label="Loading track record KPIs">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-3 space-y-2">
+                    <div className="h-3 w-16 rounded bg-white/[0.06]" />
+                    <div className="h-5 w-20 rounded bg-white/[0.08]" />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
+                  <div className="text-[11px] text-slate-400 truncate">Resolved</div>
+                  <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
+                    {stats?.n ?? stats?.resolved ?? 0} ({stats?.open ?? 0} open)
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
+                  <div className="text-[11px] text-slate-400 truncate">Win Rate</div>
+                  <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
+                    {stats?.winRate != null ? `${stats.winRate.toFixed(1)}%` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
+                  <div className="text-[11px] text-slate-400 truncate">Net R</div>
+                  <div
+                    className={`font-mono-num text-sm sm:text-base font-semibold truncate ${
+                      stats?.netR == null
+                        ? 'text-slate-100'
+                        : stats.netR > 0
+                          ? 'text-emerald-400'
+                          : stats.netR < 0
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                    }`}
+                  >
+                    {stats?.netR != null ? `${stats.netR >= 0 ? '+' : ''}${stats.netR.toFixed(2)}R` : '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
+                  <div className="text-[11px] text-slate-400 truncate">Profit Factor</div>
+                  <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
+                    {stats?.profitFactor != null ? stats.profitFactor.toFixed(2) : '—'}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Ledger status"
                 value={ledgerStatusFilter}
                 onChange={(e) => {
                   setLedgerStatusFilter(e.target.value);
+                  setLedgerPage(1);
                   void loadLedger(e.target.value);
                 }}
                 className="h-10 px-2.5 rounded-lg bg-[#11161D] border border-white/10 text-xs text-slate-200"
@@ -1169,232 +1974,852 @@ export function SignalsView({
                 </span>
               )}
             </div>
+
+            {stats?.byPattern5y && (() => {
+              const p5 = stats.byPattern5y;
+              const buckets = outcomeScope === 'gradeAB' ? p5.gradeAB : p5.all;
+              const rows: Array<{
+                key: 'confirmed' | 'contradicts' | 'neutral' | 'stale' | 'preFixExcluded' | 'untracked';
+                label: string;
+                tone: string;
+              }> = [
+                { key: 'confirmed', label: '5Y Confirmed (4H/1D)', tone: 'text-emerald-300' },
+                { key: 'contradicts', label: '5Y Contradicts (4H/1D)', tone: 'text-amber-300' },
+                { key: 'neutral', label: '5Y Neutral / 15M–1H Context', tone: 'text-slate-300' },
+                { key: 'stale', label: '5Y Stale / Closed', tone: 'text-slate-400' },
+              ];
+              if ((buckets.preFixExcluded?.n ?? 0) > 0) {
+                rows.push({
+                  key: 'preFixExcluded',
+                  label: 'Pre-Fix Gate (Excluded)',
+                  tone: 'text-amber-400/80',
+                });
+              }
+              if (buckets.untracked.n > 0) {
+                rows.push({ key: 'untracked', label: 'Untracked (Pre-5Y)', tone: 'text-slate-500' });
+              }
+              const postFixCount =
+                p5.postFixShadowSnapshots ?? shadowLogs.filter((l) => !l.preFix).length;
+              const preFixCount =
+                p5.excludedPreFixSnapshots ?? shadowLogs.filter((l) => Boolean(l.preFix)).length;
+              return (
+                <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-semibold text-slate-100">
+                        5Y Confirmation Outcome Report (Shadow Log)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Confirmed resolved:{' '}
+                        <span className="font-mono-num text-slate-200">
+                          {p5.confirmedResolvedCount} / {p5.minSampleForGradeInfluence} minimum
+                        </span>
+                        {' · '}
+                        {postFixCount} post-fix scan snapshots logged (Asia/Dubai)
+                        {preFixCount > 0 ? ` · ${preFixCount} pre-fix excluded` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0A0D12] border border-white/8 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setOutcomeScope('all')}
+                        className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                          outcomeScope === 'all'
+                            ? 'bg-[#171E27] text-emerald-400'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        All Grades
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOutcomeScope('gradeAB')}
+                        className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                          outcomeScope === 'gradeAB'
+                            ? 'bg-[#171E27] text-emerald-400'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Grade A/B Only
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mobile-friendly cards for 5Y Outcome breakdown (no crushed/clipped columns) */}
+                  <div className="sm:hidden space-y-2">
+                    {rows.map((row) => {
+                      const b = buckets[row.key];
+                      if (!b) return null;
+                      const netVal = b.totalNetR ?? b.netR;
+                      return (
+                        <div
+                          key={row.key}
+                          className="rounded-lg bg-[#0A0D12] border border-white/6 p-3 space-y-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={`font-semibold ${row.tone}`}>{row.label}</span>
+                            <span className="font-mono-num text-slate-300">n={b.n}</span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-2 font-mono-num text-[11px]">
+                            <div>
+                              <div className="text-[10px] text-slate-500 font-sans">W / L / Exp</div>
+                              <div className="text-slate-200">
+                                {b.wins}/{b.losses}/{b.expired}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500 font-sans">Win Rate</div>
+                              <div className="text-slate-200">
+                                {b.winRate != null && b.n > 0 ? `${b.winRate.toFixed(1)}%` : '—'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500 font-sans">Avg R</div>
+                              <div
+                                className={
+                                  b.avgR == null
+                                    ? 'text-slate-400'
+                                    : b.avgR > 0
+                                      ? 'text-emerald-400'
+                                      : b.avgR < 0
+                                        ? 'text-rose-400'
+                                        : 'text-slate-300'
+                                }
+                              >
+                                {b.avgR != null ? `${b.avgR >= 0 ? '+' : ''}${b.avgR.toFixed(2)}R` : '—'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500 font-sans">Net R</div>
+                              <div
+                                className={
+                                  netVal == null
+                                    ? 'text-slate-400'
+                                    : netVal > 0
+                                      ? 'text-emerald-400'
+                                      : netVal < 0
+                                        ? 'text-rose-400'
+                                        : 'text-slate-300'
+                                }
+                              >
+                                {netVal != null ? `${netVal >= 0 ? '+' : ''}${netVal.toFixed(2)}R` : '—'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] text-slate-500 font-sans">Profit Factor</div>
+                              <div className="text-slate-200">
+                                {b.profitFactor != null ? b.profitFactor.toFixed(2) : '—'}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop table with sticky first column */}
+                  <div className="hidden sm:block overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-white/8 text-slate-400">
+                        <tr>
+                          <th className="py-2 pr-3 font-medium sticky left-0 bg-[#11161D] z-10">5Y Agreement State</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Resolved (n)</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">W / L / Exp</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Win Rate</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Avg R</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Net R</th>
+                          <th className="py-2 pl-2.5 font-medium text-right whitespace-nowrap">Profit Factor</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/6 font-mono-num">
+                        {rows.map((row) => {
+                          const b = buckets[row.key];
+                          if (!b) return null;
+                          return (
+                            <tr key={row.key}>
+                              <td className={`py-2 pr-3 font-sans font-medium sticky left-0 bg-[#11161D] z-10 whitespace-nowrap ${row.tone}`}>
+                                {row.label}
+                              </td>
+                              <td className="py-2 px-2.5 text-right text-slate-200">{b.n}</td>
+                              <td className="py-2 px-2.5 text-right text-slate-300 whitespace-nowrap">
+                                {b.wins} / {b.losses} / {b.expired}
+                              </td>
+                              <td className="py-2 px-2.5 text-right text-slate-200 whitespace-nowrap">
+                                {b.winRate != null && b.n > 0
+                                  ? `${b.winRate.toFixed(1)}% (n=${b.n})`
+                                  : `— (n=${b.n})`}
+                              </td>
+                              <td
+                                className={`py-2 px-2.5 text-right whitespace-nowrap ${
+                                  b.avgR == null
+                                    ? 'text-slate-400'
+                                    : b.avgR > 0
+                                      ? 'text-emerald-400'
+                                      : b.avgR < 0
+                                        ? 'text-rose-400'
+                                        : 'text-slate-300'
+                                }`}
+                              >
+                                {b.avgR != null ? `${b.avgR >= 0 ? '+' : ''}${b.avgR.toFixed(2)}R` : '—'}
+                              </td>
+                              <td
+                                className={`py-2 px-2.5 text-right whitespace-nowrap ${
+                                  (b.totalNetR ?? b.netR) == null
+                                    ? 'text-slate-400'
+                                    : (b.totalNetR ?? b.netR)! > 0
+                                      ? 'text-emerald-400'
+                                      : (b.totalNetR ?? b.netR)! < 0
+                                        ? 'text-rose-400'
+                                        : 'text-slate-300'
+                                }`}
+                              >
+                                {(b.totalNetR ?? b.netR) != null
+                                  ? `${(b.totalNetR ?? b.netR)! >= 0 ? '+' : ''}${(b.totalNetR ?? b.netR)!.toFixed(2)}R`
+                                  : '—'}
+                              </td>
+                              <td className="py-2 pl-2.5 text-right text-slate-200">
+                                {b.profitFactor != null ? b.profitFactor.toFixed(2) : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {p5.preFixExclusionNote && (
+                    <div className="rounded-lg bg-amber-500/8 border border-amber-500/25 px-3 py-2 text-[11px] text-amber-200/90 leading-relaxed">
+                      {p5.preFixExclusionNote}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-slate-400 leading-relaxed">
+                    {p5.methodNote}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
-            {!ledgerLoaded ? (
-              <div className="p-8 text-center text-xs text-slate-400">Loading signal ledger...</div>
+            {!ledgerLoaded && !ledgerError ? (
+              <div className="p-6 space-y-3 animate-pulse" aria-label="Loading signal ledger">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="flex items-center justify-between gap-3">
+                    <div className="h-4 w-32 rounded bg-white/[0.08]" />
+                    <div className="h-4 w-24 rounded bg-white/[0.06]" />
+                  </div>
+                ))}
+              </div>
+            ) : ledgerError && savedSignals.length === 0 ? (
+              <div className="p-8 text-center space-y-2">
+                <p className="text-xs text-rose-300">{ledgerError}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadLedger()}
+                  className="h-8 px-3 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-100 font-semibold text-xs cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
             ) : savedSignals.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 Saved Grade A, B, and C signals appear here with live forward outcome tracking.
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/8 text-slate-400">
-                    <tr>
-                      <th className="py-3 px-4 font-medium">Instrument</th>
-                      <th className="py-3 px-3 font-medium">Grade / Quality</th>
-                      <th className="py-3 px-3 font-medium">Side</th>
-                      <th className="py-3 px-3 font-medium text-right">Entry</th>
-                      <th className="py-3 px-3 font-medium text-right">SL / TP</th>
-                      <th className="py-3 px-3 font-medium">Status</th>
-                      <th className="py-3 px-4 font-medium text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/6">
-                    {savedSignals.map((s, idx) => (
-                      <tr key={s.id || idx} className="hover:bg-white/[0.02]">
-                        <td className="py-2.5 px-4 font-medium text-slate-100">
-                          {s.symbol} <span className="text-slate-500">· {s.timeframe}</span>
-                        </td>
-                        <td className="py-2.5 px-3">
+              <>
+                {/* Mobile Card Layout for Ledger Rows */}
+                <div className="sm:hidden divide-y divide-white/6">
+                  {pagedSignals.map((s, idx) => (
+                    <div key={s.id || idx} className="p-3.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-semibold text-slate-100 truncate" title={s.symbol}>
+                            {formatDisplaySymbol(s.symbol)}
+                          </span>
+                          <span className="text-slate-500 font-mono-num">{s.timeframe}</span>
                           <span className={`font-semibold ${gradeStyle(s.grade).split(' ')[0]}`}>
                             {s.grade}
+                            {s.qualityScore != null ? ` Q${s.qualityScore}` : ''}
                           </span>
-                          {s.qualityScore != null && (
-                            <span className="text-slate-400 font-mono-num ml-1.5">Q{s.qualityScore}</span>
-                          )}
-                        </td>
-                        <td className={`py-2.5 px-3 font-semibold ${s.direction === 'buy' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        </div>
+                        <span className={`font-semibold shrink-0 ${s.direction === 'buy' ? 'text-emerald-400' : 'text-rose-400'}`}>
                           {s.direction.toUpperCase()}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono-num text-right text-slate-200">
-                          {fmtPrice(s.entry, s.symbol)}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono-num text-right text-slate-400">
-                          {fmtPrice(s.stopLoss, s.symbol)} / {fmtPrice(s.takeProfit, s.symbol)}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-300">
-                          {s.status !== 'open'
-                            ? `${s.exitReason || s.status} (${s.netR != null ? `${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R` : ''})`
-                            : 'open'}
-                        </td>
-                        <td className="py-2.5 px-4 text-right">
-                          {s.status !== 'open' ? (
-                            <span className="text-[11px] text-slate-500 capitalize">
-                              Resolved ({s.status})
-                            </span>
-                          ) : isWatchlistOnly(s) ? (
-                            <span className="text-[11px] text-slate-500">
-                              {isMarketClosed(s) ? 'Closed' : isSignalStale(s) ? 'Stale' : 'Watchlist'}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onOpenTrade({
-                                  symbol: s.symbol,
-                                  side: s.direction === 'sell' ? 'sell' : 'buy',
-                                  entry: s.entry,
-                                  stopLoss: s.stopLoss,
-                                  takeProfit: s.takeProfit,
-                                })
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 font-mono-num text-[11px]">
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Entry</div>
+                          <div className="text-slate-200">{fmtPrice(s.entry, s.symbol)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">SL</div>
+                          <div className="text-rose-400">{fmtPrice(s.stopLoss, s.symbol)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">TP</div>
+                          <div className="text-emerald-400">{fmtPrice(s.takeProfit, s.symbol)}</div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+                        <div className="flex items-center gap-2 text-slate-300">
+                          <span>
+                            {s.status !== 'open'
+                              ? `${s.exitReason || s.status}${s.netR != null ? ` (${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R)` : ''}`
+                              : 'Open'}
+                          </span>
+                          {s.pattern5y && (
+                            <span
+                              className={
+                                s.pattern5y.state === 'confirmed'
+                                  ? 'text-emerald-400'
+                                  : s.pattern5y.state === 'contradicts'
+                                    ? 'text-amber-400'
+                                    : 'text-slate-400'
                               }
-                              className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
                             >
-                              Trade
-                            </button>
+                              · 5Y:{' '}
+                              {s.pattern5y.state === 'confirmed'
+                                ? 'Confirmed'
+                                : s.pattern5y.state === 'contradicts'
+                                  ? 'Contradicts'
+                                  : s.pattern5y.state === 'stale'
+                                    ? 'Stale/Closed'
+                                    : 'Context'}
+                            </span>
                           )}
-                        </td>
+                        </div>
+                        {s.status !== 'open' ? (
+                          <span className="text-slate-500 capitalize">Resolved</span>
+                        ) : isWatchlistOnly(s) ? (
+                          <span className="text-slate-500">
+                            {isMarketClosed(s) ? 'Closed' : isSignalStale(s) ? 'Stale' : 'Watchlist'}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenTrade({
+                                symbol: s.symbol,
+                                side: s.direction === 'sell' ? 'sell' : 'buy',
+                                entry: s.entry,
+                                stopLoss: s.stopLoss,
+                                takeProfit: s.takeProfit,
+                              })
+                            }
+                            className="px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-semibold cursor-pointer"
+                          >
+                            Trade
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desktop Table with Sticky First Column */}
+                <div className="hidden sm:block overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/8 text-slate-400">
+                      <tr>
+                        <th className="py-3 px-4 font-medium sticky left-0 bg-[#11161D] z-10">Instrument</th>
+                        <th className="py-3 px-3 font-medium whitespace-nowrap">Grade / Quality</th>
+                        <th className="py-3 px-3 font-medium whitespace-nowrap">5Y</th>
+                        <th className="py-3 px-3 font-medium">Side</th>
+                        <th className="py-3 px-3 font-medium text-right">Entry</th>
+                        <th className="py-3 px-3 font-medium text-right whitespace-nowrap">SL / TP</th>
+                        <th className="py-3 px-3 font-medium">Status</th>
+                        <th className="py-3 px-4 font-medium text-right">Action</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-white/6">
+                      {pagedSignals.map((s, idx) => (
+                        <tr key={s.id || idx} className="hover:bg-white/[0.02]">
+                          <td className="py-2.5 px-4 font-medium text-slate-100 sticky left-0 bg-[#11161D] z-10 whitespace-nowrap" title={s.symbol}>
+                            {formatDisplaySymbol(s.symbol)} <span className="text-slate-500">· {s.timeframe}</span>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className={`font-semibold ${gradeStyle(s.grade).split(' ')[0]}`}>
+                              {s.grade}
+                            </span>
+                            {s.qualityScore != null && (
+                              <span className="text-slate-400 font-mono-num ml-1.5">Q{s.qualityScore}</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {s.pattern5y ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeepSections((prev) => ({ ...prev, pattern5y: true }));
+                                  setSubTab('deep');
+                                  void runDeepAnalysis(s.symbol);
+                                }}
+                                title={s.pattern5y.contextText}
+                                className={`text-[11px] font-medium cursor-pointer hover:underline ${
+                                  s.pattern5y.state === 'confirmed'
+                                    ? 'text-emerald-400'
+                                    : s.pattern5y.state === 'contradicts'
+                                      ? 'text-amber-400'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {s.pattern5y.state === 'confirmed'
+                                  ? '✓ Confirmed'
+                                  : s.pattern5y.state === 'contradicts'
+                                    ? '⚠ Contradicts'
+                                    : s.pattern5y.state === 'stale'
+                                      ? 'Stale/Closed'
+                                      : s.pattern5y.state === 'computing'
+                                        ? 'Computing…'
+                                        : s.pattern5y.timeframeEligible
+                                          ? 'Neutral'
+                                          : 'Context'}
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-600">—</span>
+                            )}
+                          </td>
+                          <td className={`py-2.5 px-3 font-semibold ${s.direction === 'buy' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {s.direction.toUpperCase()}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-right text-slate-200 whitespace-nowrap">
+                            {fmtPrice(s.entry, s.symbol)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-right text-slate-400 whitespace-nowrap">
+                            {fmtPrice(s.stopLoss, s.symbol)} / {fmtPrice(s.takeProfit, s.symbol)}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                            {s.status !== 'open'
+                              ? `${s.exitReason || s.status} (${s.netR != null ? `${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R` : ''})`
+                              : 'open'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            {s.status !== 'open' ? (
+                              <span className="text-[11px] text-slate-500 capitalize">
+                                Resolved ({s.status})
+                              </span>
+                            ) : isWatchlistOnly(s) ? (
+                              <span className="text-[11px] text-slate-500">
+                                {isMarketClosed(s) ? 'Closed' : isSignalStale(s) ? 'Stale' : 'Watchlist'}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenTrade({
+                                    symbol: s.symbol,
+                                    side: s.direction === 'sell' ? 'sell' : 'buy',
+                                    entry: s.entry,
+                                    stopLoss: s.stopLoss,
+                                    takeProfit: s.takeProfit,
+                                  })
+                                }
+                                className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                              >
+                                Trade
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Pagination Bar (25 rows/page) */}
+                {savedSignals.length > LEDGER_PAGE_SIZE && (
+                  <div className="px-4 py-3 border-t border-white/8 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                    <span className="font-mono-num">
+                      Showing {(ledgerPage - 1) * LEDGER_PAGE_SIZE + 1}–
+                      {Math.min(ledgerPage * LEDGER_PAGE_SIZE, savedSignals.length)} of{' '}
+                      {savedSignals.length} · Page {ledgerPage} of {totalLedgerPages}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={ledgerPage <= 1}
+                        onClick={() => setLedgerPage((p) => Math.max(1, p - 1))}
+                        className="h-8 px-3 rounded-lg bg-[#171E27] hover:bg-white/10 disabled:opacity-40 text-slate-200 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={ledgerPage >= totalLedgerPages}
+                        onClick={() => setLedgerPage((p) => Math.min(totalLedgerPages, p + 1))}
+                        className="h-8 px-3 rounded-lg bg-[#171E27] hover:bg-white/10 disabled:opacity-40 text-slate-200 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
       )}
 
-      {/* 4. AUTO-SCAN TASKS */}
+      {/* 4. AUTO-SCAN & PAPER AUTO-TRADE TASKS */}
       {subTab === 'tasks' && (
         <div className="space-y-4">
+          {tasksError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-500/12 border border-rose-500/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200"
+            >
+              <span>Could not load alert rules: {tasksError}</span>
+              <button
+                type="button"
+                onClick={() => void loadTasks()}
+                className="h-7 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           <form
-            onSubmit={(e) => void handleCreateTask(e)}
-            className="rounded-xl bg-[#11161D] border border-white/8 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end"
+            onSubmit={(e) => void handleSaveTask(e)}
+            className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-3"
           >
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Rule Name</label>
-              <input
-                value={taskName}
-                onChange={(e) => setTaskName(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
-              />
-            </div>
-            <div className="lg:col-span-2">
-              <label className="block text-[11px] text-slate-400 mb-1">Symbols</label>
-              <input
-                value={taskSymbols}
-                onChange={(e) => setTaskSymbols(e.target.value)}
-                className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Timeframe / Every (min)</label>
-              <div className="flex gap-1.5">
-                <select
-                  value={taskTf}
-                  onChange={(e) => setTaskTf(e.target.value)}
-                  className="flex-1 h-10 px-2 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
-                >
-                  {['15m', '1h', '4h', '1d'].map((tf) => (
-                    <option key={tf} value={tf}>{tf}</option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  min={5}
-                  value={taskInterval}
-                  onChange={(e) => setTaskInterval(Number(e.target.value))}
-                  className="w-16 h-10 px-2 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 font-mono-num"
-                />
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-100">
+                  {editingTask ? `Editing saved rule: ${editingTask.name}` : 'Create New Alert Rule'}
+                </span>
+                {isTaskDirty && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-300">
+                    Unsaved changes
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {editingTask && isTaskDirty && (
+                  <button
+                    type="button"
+                    onClick={() => populateFormFromTask(editingTask)}
+                    className="h-7 px-2.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-[11px] text-slate-300 cursor-pointer"
+                  >
+                    Discard edits
+                  </button>
+                )}
+                {editingTask ? (
+                  <button
+                    type="button"
+                    onClick={resetTaskFormForNew}
+                    className="h-7 px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[11px] font-medium text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>New Rule</span>
+                  </button>
+                ) : tasks.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => populateFormFromTask(tasks[0])}
+                    className="h-7 px-2.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-[11px] text-slate-300 cursor-pointer"
+                  >
+                    Edit saved rule
+                  </button>
+                ) : null}
               </div>
             </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Min Strength</label>
-              <input
-                type="number"
-                min={10}
-                max={95}
-                value={taskMinStrength}
-                onChange={(e) => setTaskMinStrength(Number(e.target.value))}
-                className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 font-mono-num"
-              />
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Rule Name</label>
+                <input
+                  value={taskName}
+                  onChange={(e) => setTaskName(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                />
+              </div>
+              <div className="lg:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-1">Symbols</label>
+                <input
+                  value={taskSymbols}
+                  onChange={(e) => setTaskSymbols(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Timeframe / Every (min)</label>
+                <div className="flex gap-1.5">
+                  <select
+                    value={taskTf}
+                    onChange={(e) => setTaskTf(e.target.value)}
+                    className="flex-1 h-10 px-2 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                  >
+                    {['15m', '1h', '4h', '1d'].map((tf) => (
+                      <option key={tf} value={tf}>{tf}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    min={5}
+                    value={taskInterval}
+                    onChange={(e) => setTaskInterval(Number(e.target.value))}
+                    className="w-16 h-10 px-2 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 font-mono-num"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Min Strength</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={95}
+                  value={taskMinStrength}
+                  onChange={(e) => setTaskMinStrength(Number(e.target.value))}
+                  className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 font-mono-num"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingTask || (Boolean(editingTask) && !isTaskDirty)}
+                className="h-10 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                {editingTask ? (
+                  <span>{savingTask ? 'Saving…' : 'Save Rule Changes'}</span>
+                ) : (
+                  <>
+                    <Plus className="h-4 w-4" />
+                    <span>{savingTask ? 'Adding…' : taskAutoTrade ? 'Add Auto-Trade Rule' : 'Add Alert Rule'}</span>
+                  </>
+                )}
+              </button>
             </div>
-            <button
-              type="submit"
-              className="h-10 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add Alert Rule</span>
-            </button>
+
+            {/* Paper Auto-Trade configuration */}
+            <div className="pt-3 border-t border-white/6 flex flex-wrap items-end gap-3">
+              <label className="h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/10 flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={taskAutoTrade}
+                  onChange={(e) => setTaskAutoTrade(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <Bot className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Auto-Execute Paper Trades on Good Signals</span>
+              </label>
+
+              {taskAutoTrade && (
+                <>
+                  <div className="min-w-[150px]">
+                    <label className="block text-[10px] text-slate-400 mb-1">Paper Account</label>
+                    <select
+                      aria-label="Paper account for auto-trade"
+                      value={taskAutoAccountId}
+                      onChange={(e) => setTaskAutoAccountId(e.target.value)}
+                      className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                    >
+                      {paperAccounts.length === 0 ? (
+                        <option value="">Default Paper Account</option>
+                      ) : (
+                        paperAccounts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-slate-400 mb-1">Min Grade</label>
+                    <select
+                      aria-label="Minimum grade for auto-trade"
+                      value={taskAutoMinGrade}
+                      onChange={(e) => setTaskAutoMinGrade(e.target.value === 'A' ? 'A' : 'B')}
+                      className="h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100"
+                    >
+                      <option value="B">Grade A &amp; B</option>
+                      <option value="A">Grade A only</option>
+                    </select>
+                  </div>
+                  <div className="w-24">
+                    <label className="block text-[10px] text-slate-400 mb-1">Risk % (0.1–5)</label>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={5}
+                      step={0.1}
+                      value={taskAutoRiskPct}
+                      onChange={(e) => setTaskAutoRiskPct(Number(e.target.value))}
+                      className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 font-mono-num"
+                    />
+                  </div>
+                  <div className="w-28">
+                    <label className="block text-[10px] text-slate-400 mb-1">Max Trades/Run</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      step={1}
+                      value={taskAutoMaxTrades}
+                      onChange={(e) => setTaskAutoMaxTrades(Number(e.target.value))}
+                      className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 font-mono-num"
+                    />
+                  </div>
+                  <span className="text-[11px] text-slate-400 pb-2">
+                    Paper only · requires fresh quote, open market, positive edge, and attaches realistic SL/TP.
+                  </span>
+                </>
+              )}
+            </div>
           </form>
 
           <div className="space-y-2">
-            {tasks.length === 0 ? (
+            {!tasksLoaded && !tasksError ? (
+              <div className="rounded-xl bg-[#11161D] border border-white/8 p-6 space-y-3 animate-pulse" aria-label="Loading alert rules">
+                <div className="h-4 w-48 rounded bg-white/[0.08]" />
+                <div className="h-3.5 w-72 rounded bg-white/[0.06]" />
+              </div>
+            ) : tasks.length === 0 ? (
               <div className="rounded-xl bg-[#11161D] border border-white/8 p-8 text-center text-xs text-slate-500">
-                Create an auto-scan rule above to push qualifying signal alerts to the top notifications menu.
+                Create an auto-scan rule above to push qualifying signal alerts — or enable Paper Auto-Trade to automatically open risk-sized paper positions with realistic SL &amp; TP.
               </div>
             ) : (
-              tasks.map((t) => (
-                <div
-                  key={t.id}
-                  className="rounded-xl bg-[#11161D] border border-white/8 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="flex items-center gap-2 text-sm font-medium text-slate-100">
-                      <span>{t.name}</span>
-                      <span className={t.active ? 'text-xs text-emerald-400' : 'text-xs text-slate-500'}>
-                        {t.active ? 'Active' : 'Paused'}
-                      </span>
+              tasks.map((t) => {
+                const accountName =
+                  paperAccounts.find((a) => a.id === t.autoTradeAccountId)?.name || 'Default Paper';
+                const isRunning = runningTaskId === t.id;
+                const isBeingEdited = editingTaskId === t.id;
+                return (
+                  <div
+                    key={t.id}
+                    className={`rounded-xl bg-[#11161D] border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+                      isBeingEdited ? 'border-emerald-500/40' : 'border-white/8'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-100">
+                        <span>{t.name}</span>
+                        <span className={t.active ? 'text-xs text-emerald-400' : 'text-xs text-slate-500'}>
+                          {t.active ? 'Active' : 'Paused'}
+                        </span>
+                        {isBeingEdited && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[10px] font-medium text-emerald-300">
+                            Loaded in form
+                          </span>
+                        )}
+                        {t.autoTrade && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/35 text-[11px] font-medium text-emerald-300">
+                            <Bot className="h-3 w-3" />
+                            Paper Auto-Trade · {accountName} · &ge;{t.autoTradeMinGrade || 'B'} · {t.autoTradeRiskPct ?? 1}% risk
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-400 font-mono-num">
+                        {t.symbols.map(formatDisplaySymbol).join(', ')} · {t.timeframe} · every {t.intervalMin}m · min {t.minStrength}
+                        {t.lastRunAt && ` · last run ${fmtRelativeTime(t.lastRunAt)}`}
+                      </div>
+                      {t.lastRunSummary && (
+                        <div className="text-[11px] text-slate-300">{t.lastRunSummary}</div>
+                      )}
+                      {t.lastError && (
+                        <div className="text-[11px] text-rose-300">Last error: {t.lastError}</div>
+                      )}
                     </div>
-                    <div className="text-xs text-slate-400 mt-0.5 font-mono-num">
-                      {t.symbols.join(', ')} · {t.timeframe} · every {t.intervalMin}m · min {t.minStrength}
-                      {t.lastRunAt && ` · last run ${fmtRelativeTime(t.lastRunAt)}`}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void api
-                          .runTaskNow(t.id)
-                          .then((r) => {
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => populateFormFromTask(t)}
+                        className={`h-9 px-3 rounded-lg text-xs inline-flex items-center gap-1 cursor-pointer ${
+                          isBeingEdited
+                            ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300'
+                            : 'bg-[#171E27] hover:bg-white/10 text-slate-200'
+                        }`}
+                      >
+                        <Edit3 className="h-3 w-3" />
+                        <span>{isBeingEdited ? 'Editing' : 'Edit'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={async () => {
+                          setRunningTaskId(t.id);
+                          try {
+                            const r = await api.runTaskNow(t.id);
                             flashToast(
-                              r.error || `Rule "${t.name}" ran: ${r.found ?? 0} found, ${r.saved ?? 0} saved.`,
+                              r.error ||
+                                r.summary ||
+                                `Rule "${t.name}" ran: ${r.found ?? 0} found, ${r.saved ?? 0} saved.`,
                               !r.error,
                             );
+                            await loadTasks();
+                          } catch (err) {
+                            flashToast(err instanceof Error ? err.message : 'Run failed', false);
+                          } finally {
+                            setRunningTaskId(null);
+                          }
+                        }}
+                        className="h-9 px-3 rounded-lg bg-[#171E27] hover:bg-white/10 disabled:opacity-50 text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Play className="h-3 w-3" />
+                        <span>{isRunning ? 'Running...' : 'Run now'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .updateTask(t.id, {
+                              autoTrade: !t.autoTrade,
+                              ...(!t.autoTrade && !t.autoTradeAccountId && paperAccounts[0]?.id
+                                ? { autoTradeAccountId: paperAccounts[0].id }
+                                : {}),
+                            })
+                            .then(() => {
+                              flashToast(
+                                t.autoTrade
+                                  ? `Disabled Paper Auto-Trade on "${t.name}".`
+                                  : `Enabled Paper Auto-Trade on "${t.name}".`,
+                                true,
+                              );
+                              void loadTasks(isBeingEdited ? t.id : undefined);
+                            })
+                        }
+                        className={`h-9 px-3 rounded-lg border text-xs inline-flex items-center gap-1 cursor-pointer ${
+                          t.autoTrade
+                            ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/20'
+                            : 'bg-[#171E27] border-white/8 text-slate-300 hover:bg-white/10'
+                        }`}
+                      >
+                        <Bot className="h-3 w-3" />
+                        <span>{t.autoTrade ? 'Auto-Trade: ON' : 'Auto-Trade: OFF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api.updateTask(t.id, { active: !t.active }).then(() => {
+                            flashToast(t.active ? `Paused "${t.name}".` : `Resumed "${t.name}".`, true);
+                            void loadTasks(isBeingEdited ? t.id : undefined);
+                          })
+                        }
+                        className="h-9 px-3 rounded-lg bg-[#171E27] hover:bg-white/10 text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Clock className="h-3 w-3" />
+                        <span>{t.active ? 'Pause' : 'Resume'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api.deleteTask(t.id).then(() => {
+                            flashToast(`Deleted alert rule "${t.name}".`, true);
                             void loadTasks();
                           })
-                          .catch((err) =>
-                            flashToast(err instanceof Error ? err.message : 'Run failed', false),
-                          )
-                      }
-                      className="h-9 px-3 rounded-lg bg-[#171E27] hover:bg-white/10 text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Play className="h-3 w-3" />
-                      <span>Run now</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void api.updateTask(t.id, { active: !t.active }).then(() => {
-                          flashToast(t.active ? `Paused "${t.name}".` : `Resumed "${t.name}".`, true);
-                          void loadTasks();
-                        })
-                      }
-                      className="h-9 px-3 rounded-lg bg-[#171E27] hover:bg-white/10 text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Clock className="h-3 w-3" />
-                      <span>{t.active ? 'Pause' : 'Resume'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void api.deleteTask(t.id).then(() => {
-                          flashToast(`Deleted alert rule "${t.name}".`, true);
-                          void loadTasks();
-                        })
-                      }
-                      className="h-9 px-2.5 rounded-lg bg-[#171E27] hover:text-rose-400 text-slate-400 cursor-pointer"
-                      aria-label="Delete rule"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                        }
+                        className="h-9 px-2.5 rounded-lg bg-[#171E27] hover:text-rose-400 text-slate-400 cursor-pointer"
+                        aria-label="Delete rule"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

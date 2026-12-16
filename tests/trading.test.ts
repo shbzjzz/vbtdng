@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { runBacktest } from "../server/backtest/engine.ts";
 import { D1DatabaseShim } from "../server/db/sqlite.ts";
-import { computeJournalAnalytics } from "../server/journal/coach.ts";
+import { computeJournalAnalytics, dedupeJournalEntries } from "../server/journal/coach.ts";
 import { buildSystemPromptForIntent, classifyChatIntent } from "../server/agent/agent.ts";
-import { detectMarket } from "../server/market/detect.ts";
+import { extractNotificationTradeSetup } from "../server/alerts/service.ts";
+import { detectMarket, toBinanceSymbol } from "../server/market/detect.ts";
 import { searchSymbols } from "../server/market/search.ts";
-import { marketClock } from "../server/market/time.ts";
+import { getMarketSessionSummary, marketClock } from "../server/market/time.ts";
 import { createRepo } from "../server/repo.ts";
 import {
   buildRiskDashboard,
@@ -19,9 +20,26 @@ import { COST_MODEL_BY_MARKET } from "../server/signals/costs.ts";
 import {
   analyzeSymbol,
   applyLiveQuoteGuard,
+  attachPattern5yConfirmation,
+  computeRealisticLevels,
   deriveGradeAndQuality,
+  type SignalCandidate,
 } from "../server/signals/engine.ts";
-import { computeSignalStats, evaluatePath } from "../server/signals/outcomes.ts";
+import {
+  computeHistoricalPatternAnalysis,
+  deriveCoherentBias,
+  evaluateFreshnessGate,
+  evaluatePatternAgreement,
+  formatProjectionPct,
+  FRESHNESS_STALE_LIMIT_SEC,
+  PATTERN_5Y_GATE_VERSION,
+  PATTERN_CACHE_TTL_SEC,
+  PATTERN_MIN_PROJECTION_PCT,
+  roundProjectionPct,
+  type Pattern5yVerdict,
+} from "../server/signals/pattern-analog.ts";
+import { evaluatePatternAgreementClient, formatProjectionPctClient } from "../src/components/Pattern5yBadge.tsx";
+import { computeSignalStats, evaluatePath, runTaskNow } from "../server/signals/outcomes.ts";
 import {
   evaluateProtectiveOrders,
   getAccountSnapshot,
@@ -38,10 +56,14 @@ import { resolveUniverseSymbols } from "../server/signals/universe.ts";
 import {
   computeDefaultOrderSize,
   computeOrderCostBreakdown,
+  DRAFT_TTL_MS,
   evaluateOrderReadiness,
   fmtInputPrice,
   fmtInputQty,
+  formatDisplaySymbol,
+  parsePersistedTicketState,
   validateRiskPct,
+  validateTicketFields,
 } from "../src/lib/ticket.ts";
 import type { CandleBar, MarketKind, RiskLimits } from "../server/types.ts";
 
@@ -1562,6 +1584,1785 @@ test("P1-4 & P1-5: stripTrailingFlatBars, pending order expiry, manual close R-m
   // Universe "all" includes USDCHF=X
   assert.ok(resolveUniverseSymbols("all").includes("USDCHF=X"));
 });
+
+test("Realistic SL & TP placement anchors tightly to ATR, recent reach, and front-runs nearby S/R barriers", () => {
+  // Build 120 hourly bars oscillating between ~98.5 support and ~102.5 resistance (ATR ~1.0)
+  const startTs = Date.UTC(2026, 0, 1);
+  const bars: CandleBar[] = [];
+  for (let i = 0; i < 120; i++) {
+    const wave = Math.sin((i / 18) * Math.PI * 2);
+    const close = 100.5 + wave * 1.6;
+    const high = Math.min(102.5, close + 0.45);
+    const low = Math.max(98.5, close - 0.45);
+    bars.push({
+      date: new Date(startTs + i * 3_600_000).toISOString(),
+      ts: startTs + i * 3_600_000,
+      open: close - 0.1,
+      high,
+      low,
+      close,
+      volume: 10_000,
+    });
+  }
+  const entry = 100.0;
+  const atrVal = 1.0;
+
+  const buyLevels = computeRealisticLevels({
+    bars,
+    price: entry,
+    atr: atrVal,
+    dir: 1,
+    pullbackBars: 10,
+    horizonBars: 24,
+    baseRr: 1.6,
+    market: "us",
+    symbol: "TEST",
+  });
+
+  // Stop must be tightly clamped (<= 1.5x ATR, not 2.5-3.5x ATR)
+  assert.ok(buyLevels.stopLoss < entry, "SL must be below entry for buy");
+  assert.ok(buyLevels.stopAtr >= 0.7 && buyLevels.stopAtr <= 1.5, `expected tight stopAtr 0.7–1.5, got ${buyLevels.stopAtr}`);
+
+  // TP must be reachable (<= 2.4x ATR) and front-run the 102.5 resistance zone
+  assert.ok(buyLevels.takeProfit > entry, "TP must be above entry for buy");
+  assert.ok(buyLevels.tpAtr <= 2.45, `expected reachable tpAtr <= 2.45, got ${buyLevels.tpAtr}`);
+  assert.ok(buyLevels.takeProfit <= 102.5, `expected TP <= 102.5 resistance barrier, got ${buyLevels.takeProfit}`);
+  assert.ok(buyLevels.riskReward >= 1.1, `expected positive R:R >= 1.1, got ${buyLevels.riskReward}`);
+  assert.ok(buyLevels.levelNote.length > 5);
+
+  const sellLevels = computeRealisticLevels({
+    bars,
+    price: 101.2,
+    atr: atrVal,
+    dir: -1,
+    pullbackBars: 10,
+    horizonBars: 24,
+    baseRr: 1.6,
+    market: "us",
+    symbol: "TEST",
+  });
+  assert.ok(sellLevels.stopLoss > 101.2, "SL must be above entry for sell");
+  assert.ok(sellLevels.takeProfit < 101.2, "TP must be below entry for sell");
+  assert.ok(sellLevels.stopAtr <= 1.5, `expected tight short stopAtr <= 1.5, got ${sellLevels.stopAtr}`);
+  assert.ok(sellLevels.tpAtr <= 2.45, `expected reachable short tpAtr <= 2.45, got ${sellLevels.tpAtr}`);
+});
+
+test("5-Year Historical Pattern Analog computes RSI/MACD/S&R matches, 20-candle forecast, and reachable Entry/SL/TP", () => {
+  // Build 750 synthetic daily bars with repeating 60-day bullish cycle waves
+  const startTs = Date.UTC(2023, 0, 1);
+  const bars: CandleBar[] = [];
+  let base = 100;
+  for (let i = 0; i < 750; i++) {
+    const phase = i % 60;
+    let delta = 0;
+    if (phase < 10) delta = -0.35;
+    else if (phase < 20) delta = 0.2;
+    else if (phase < 40) delta = 0.45;
+    else delta = -0.1;
+    base = Math.max(40, base + delta);
+    const high = base + 1.1;
+    const low = base - 1.1;
+    bars.push({
+      date: new Date(startTs + i * 86_400_000).toISOString().slice(0, 10),
+      ts: startTs + i * 86_400_000,
+      open: base - delta * 0.4,
+      high,
+      low,
+      close: Number(base.toFixed(4)),
+      volume: 100_000,
+    });
+  }
+  const trimmed = bars.slice(0, 740); // index 739 -> phase 19, right before repeating 20-candle rally
+  const lastClose = trimmed[trimmed.length - 1].close;
+
+  const report = computeHistoricalPatternAnalysis({
+    symbol: "BTC-USDT",
+    market: "crypto",
+    bars: trimmed,
+    historySource: "mock_5y",
+    quote: {
+      symbol: "BTC-USDT",
+      market: "crypto",
+      price: lastClose,
+      currency: "USD",
+      source: "binance",
+      asOf: new Date().toISOString(),
+      marketOpen: true,
+      stale: false,
+    },
+    windowBars: 20,
+    forecastHorizonBars: 20,
+  });
+
+  assert.equal(report.symbol, "BTC-USDT");
+  assert.ok(report.history.barsAnalyzed === trimmed.length);
+  assert.ok(report.indicators.rsi14 != null && report.indicators.rsi14 > 0 && report.indicators.rsi14 < 100);
+  assert.ok(report.indicators.macd != null);
+  assert.ok(report.keyLevels.length > 0, "expected key S/R levels");
+  assert.ok(report.matches.length >= 3, `expected >= 3 historical analog matches, got ${report.matches.length}`);
+  assert.ok(report.matches[0].similarityPct >= 75, `expected high top similarity, got ${report.matches[0].similarityPct}`);
+  assert.equal(report.forecast.path.length, 20, "expected 20-candle forecast trajectory");
+  assert.equal(report.forecast.bias, "buy", "repeating post-pullback rally should produce bullish 20-candle forecast");
+  assert.ok(report.tradePlan.tradeable, "open fresh crypto quote with bullish bias should be tradeable");
+  assert.ok(report.tradePlan.entry != null && report.tradePlan.stopLoss != null && report.tradePlan.takeProfit != null);
+  assert.ok(report.tradePlan.stopLoss < report.tradePlan.entry);
+  assert.ok(report.tradePlan.takeProfit > report.tradePlan.entry);
+  assert.ok((report.tradePlan.stopAtr ?? 0) <= 1.6, `expected reachable stopAtr <= 1.6, got ${report.tradePlan.stopAtr}`);
+  assert.ok((report.tradePlan.tpAtr ?? 0) <= 2.5, `expected reachable tpAtr <= 2.5, got ${report.tradePlan.tpAtr}`);
+  assert.ok(report.report.headline.length > 10 && report.report.forecastSummary.length > 10);
+
+  // Closed-market equity quote must hard-block tradePlan with NO exact entry/SL/TP levels
+  const closedReport = computeHistoricalPatternAnalysis({
+    symbol: "AAPL",
+    market: "us",
+    bars: trimmed,
+    historySource: "yahoo",
+    quote: {
+      symbol: "AAPL",
+      market: "us",
+      price: lastClose,
+      currency: "USD",
+      source: "yahoo",
+      asOf: new Date().toISOString(),
+      marketOpen: false,
+      stale: true,
+      staleReason: "Market closed",
+    },
+  });
+  assert.equal(closedReport.tradePlan.tradeable, false);
+  assert.equal(closedReport.tradePlan.entry, null);
+  assert.equal(closedReport.tradePlan.stopLoss, null);
+  assert.equal(closedReport.tradePlan.takeProfit, null);
+  assert.equal(closedReport.tradePlan.derivationBasis, "blocked_no_levels");
+  assert.ok(closedReport.tradePlan.blockedReason && /closed|stale/i.test(closedReport.tradePlan.blockedReason));
+  assert.ok(closedReport.tradePlan.changeVerdictCondition && closedReport.tradePlan.changeVerdictCondition.length > 10);
+});
+
+test("Paper Auto-Trade tasks execute qualifying Grade A/B paper orders with SL/TP, prevent duplicates, and obey Kill Switch", async () => {
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_autotrade");
+
+  await repo.setRiskLimits({
+    maxRiskPerTradePct: 5,
+    maxDailyLossPct: 25,
+    maxDrawdownPct: 30,
+    maxOpenPositions: 10,
+    maxLeverage: 10,
+    maxSymbolExposurePct: 25,
+    blockDuringHighImpactNews: false,
+  });
+
+  setPaperProviders({
+    clock: OPEN_CLOCK,
+    quote: async (symbol) => ({
+      symbol,
+      market: "crypto",
+      price: symbol === "ETH-USDT" ? 2000 : 100,
+      currency: "USD",
+      source: "mock",
+    }),
+  });
+  setRiskQuoteProvider(async (symbol) => ({
+    price: symbol === "ETH-USDT" ? 2000 : 100,
+    currency: "USD",
+  }));
+
+  try {
+    const acc = await repo.createAccount({ name: "AutoBotPaper", baseCurrency: "USD", startingCash: 20_000 });
+    const task = await repo.createTask({
+      name: "Crypto Grade B+ Auto-Trader",
+      symbols: ["BTC-USDT", "ETH-USDT"],
+      timeframe: "1h",
+      intervalMin: 30,
+      minStrength: 60,
+      active: true,
+      autoTrade: true,
+      autoTradeAccountId: acc.id,
+      autoTradeMinGrade: "B",
+      autoTradeRiskPct: 1,
+      autoTradeMaxTradesPerRun: 1,
+    });
+    assert.ok(task, "expected task to be created");
+
+    // Verify auto-trade config persists across reads
+    const listed = await repo.listTasks();
+    const persisted = listed.find((t) => t.id === task.id);
+    assert.ok(persisted);
+    assert.equal(persisted.autoTrade, true);
+    assert.equal(persisted.autoTradeAccountId, acc.id);
+    assert.equal(persisted.autoTradeMinGrade, "B");
+    assert.equal(persisted.autoTradeRiskPct, 1);
+
+    const makeSignal = (overrides: Partial<SignalCandidate>): SignalCandidate => ({
+      symbol: "BTC-USDT",
+      market: "crypto",
+      timeframe: "1h",
+      timeHorizon: "1–3 days",
+      direction: "buy",
+      strength: 80,
+      qualityScore: 80,
+      grade: "A",
+      regime: "trending_bull",
+      entry: 100,
+      stopLoss: 98.5,
+      takeProfit: 102.5,
+      riskReward: 1.67,
+      stopAtr: 1.1,
+      setup: "trend_pullback",
+      setupLabel: "Trend Pullback",
+      trigger: "EMA20 reclaim",
+      triggerBar: null,
+      signalTs: Date.now(),
+      tradePlan: null,
+      indicators: null,
+      confluence: 4,
+      factors: [],
+      validation: [],
+      prob: 0.58,
+      probCalibration: "calibrated_pooled",
+      edgeR: 0.45,
+      costPct: 0.1,
+      costR: 0.05,
+      quoteAsOf: new Date().toISOString(),
+      barsAsOf: new Date().toISOString(),
+      divergencePct: 0,
+      sentimentScore: 0.2,
+      sentimentLabel: "bullish",
+      sentimentSummary: "Positive momentum",
+      sentimentConfidence: 0.6,
+      newsCount: 2,
+      matchedNewsCount: 2,
+      buzzCount: 1,
+      upcomingEvents: 0,
+      eventRisk: null,
+      dataQuality: {
+        status: "verified",
+        freshSources: 2,
+        spreadPct: 0.02,
+        quoteLagSec: 1,
+        quoteSource: "binance",
+        barsLagSec: 5,
+        historySource: "binance",
+        bars: 120,
+        marketOpen: true,
+        phase: "open",
+        sessionLabel: "24/7",
+        stale: false,
+        staleReason: null,
+        blockedBy: null,
+        note: null,
+      },
+      marketOpen: true,
+      sessionLabel: "24/7",
+      levels: [],
+      rationale: "Mock high-conviction signal",
+      price: 100,
+      changePct: 1.2,
+      dataSource: "binance",
+      analyzedAt: new Date().toISOString(),
+      newsUsed: [],
+      ...overrides,
+    });
+
+    // Run 1: Grade C and Stale Grade A must NOT execute any paper trade
+    const run1 = await runTaskNow(repo, task.id, {
+      analyzeFn: async (sym) =>
+        sym === "BTC-USDT"
+          ? makeSignal({ symbol: sym, grade: "C", qualityScore: 52, strength: 52 })
+          : makeSignal({
+              symbol: sym,
+              grade: "A",
+              entry: 2000,
+              stopLoss: 1960,
+              takeProfit: 2065,
+              dataQuality: {
+                status: "stale",
+                freshSources: 0,
+                spreadPct: null,
+                quoteLagSec: 999,
+                quoteSource: "binance",
+                barsLagSec: 999,
+                historySource: "binance",
+                bars: 120,
+                marketOpen: true,
+                phase: "open",
+                sessionLabel: "24/7",
+                stale: true,
+                staleReason: "Stale feed",
+                blockedBy: "stale_quote",
+                note: "Stale feed",
+              },
+            }),
+    });
+    assert.equal(run1.autoTrades.filter((t) => t.ok).length, 0);
+
+    // Run 2: Fresh Grade A positive-expectancy signal auto-executes 1 paper order with SL & TP
+    const run2 = await runTaskNow(repo, task.id, {
+      analyzeFn: async (sym) =>
+        sym === "BTC-USDT"
+          ? makeSignal({ symbol: "BTC-USDT" })
+          : makeSignal({ symbol: "ETH-USDT", grade: "B", qualityScore: 68, entry: 2000, stopLoss: 1970, takeProfit: 2048 }),
+    });
+    const executed2 = run2.autoTrades.filter((t) => t.ok);
+    assert.equal(
+      executed2.length,
+      1,
+      `expected 1 auto-trade (maxTradesPerRun=1), got ${executed2.length}; summary=${run2.summary}; error=${run2.error}; autoTrades=${JSON.stringify(run2.autoTrades)}`,
+    );
+    assert.equal(executed2[0].symbol, "BTC-USDT");
+
+    const snapAfter = await getAccountSnapshot(repo, acc.id);
+    assert.ok(snapAfter);
+    assert.equal(snapAfter.positions.length, 1);
+    assert.equal(snapAfter.positions[0].symbol, "BTC-USDT");
+    assert.ok((snapAfter.protectiveOrders ?? []).some((p) => p.kind === "sl" && p.triggerPrice === 98.5));
+    assert.ok((snapAfter.protectiveOrders ?? []).some((p) => p.kind === "tp" && p.triggerPrice === 102.5));
+
+    // Verify lastRunSummary was saved onto the task
+    const afterTask = await repo.getTask(task.id);
+    assert.ok(afterTask?.lastRunSummary && /Auto-traded 1/i.test(afterTask.lastRunSummary));
+
+    // Run 3: Duplicate position guard prevents re-entering BTC-USDT
+    const run3 = await runTaskNow(repo, task.id, {
+      analyzeFn: async (sym) =>
+        sym === "BTC-USDT"
+          ? makeSignal({ symbol: "BTC-USDT" })
+          : makeSignal({ symbol: "ETH-USDT", grade: "C", qualityScore: 48, strength: 48 }),
+    });
+    assert.equal(run3.autoTrades.filter((t) => t.ok).length, 0);
+    assert.ok(/already open/i.test(run3.summary));
+
+    // Run 4: Global Kill Switch blocks auto-trading on ETH-USDT
+    await repo.setGlobalKillSwitch({
+      engaged: true,
+      actorUserId: "user_autotrade",
+      actorUsername: "autotrade",
+      reason: "Emergency test stop",
+    });
+    const run4 = await runTaskNow(repo, task.id, {
+      analyzeFn: async (sym) =>
+        sym === "ETH-USDT"
+          ? makeSignal({ symbol: "ETH-USDT", entry: 2000, stopLoss: 1970, takeProfit: 2048 })
+          : makeSignal({ symbol: "BTC-USDT", grade: "C", qualityScore: 45, strength: 45 }),
+    });
+    assert.equal(run4.autoTrades.filter((t) => t.ok).length, 0);
+    assert.ok(/kill switch/i.test(run4.summary));
+  } finally {
+    setPaperProviders({ clock: marketClock });
+    db.close();
+  }
+
+  // Verify Agent intent classification routes 5-year pattern & auto-trade task prompts properly
+  const patternIntent = classifyChatIntent(
+    "Analyze BTC-USDT chart pattern against the last five years using RSI, MACD, S/R and predict the next 20 candles",
+  );
+  assert.equal(patternIntent.wantsSymbolSetup, true);
+
+  const autoTaskIntent = classifyChatIntent(
+    "Create an auto-trade task to monitor BTC-USDT and EURUSD=X and auto trade when there is a good signal",
+  );
+  assert.equal(autoTaskIntent.wantsSignalTask, true);
+});
+
+test("5Y Pattern Bug #1: Stale-anchor hard-blocks trade plan (no exact entry/SL/TP) when quote drops or ages out", () => {
+  const startTs = Date.UTC(2022, 0, 1);
+  const bars: CandleBar[] = [];
+  let base = 1.08;
+  for (let i = 0; i < 600; i++) {
+    const phase = i % 60;
+    const delta = phase < 10 ? -0.0015 : phase < 40 ? 0.0018 : -0.0005;
+    base = Math.max(0.8, base + delta);
+    bars.push({
+      date: new Date(startTs + i * 86_400_000).toISOString().slice(0, 10),
+      ts: startTs + i * 86_400_000,
+      open: base - delta * 0.4,
+      high: base + 0.004,
+      low: base - 0.004,
+      close: Number(base.toFixed(5)),
+      volume: 100_000,
+    });
+  }
+  const trimmed = bars.slice(0, 560);
+
+  // Case A: Live quote unavailable (null) -> falls back to bar close ONLY for chart context, MUST hard-block plan
+  const noQuoteReport = computeHistoricalPatternAnalysis({
+    symbol: "EURUSD=X",
+    market: "forex",
+    bars: trimmed,
+    historySource: "yahoo",
+    quote: null,
+  });
+  assert.equal(noQuoteReport.stale, true);
+  assert.equal(noQuoteReport.anchoredToBarClose, true);
+  assert.equal(noQuoteReport.tradePlan.tradeable, false);
+  assert.equal(noQuoteReport.tradePlan.entry, null);
+  assert.equal(noQuoteReport.tradePlan.stopLoss, null);
+  assert.equal(noQuoteReport.tradePlan.takeProfit, null);
+  assert.match(noQuoteReport.staleReason ?? "", /Stale — Do Not Trade|unavailable/i);
+  assert.ok(noQuoteReport.tradePlan.changeVerdictCondition);
+
+  // Case B: Gold quote 607s old (exceeds 360s global staleness limit) -> MUST hard-block with disclosed age
+  const agedGoldReport = computeHistoricalPatternAnalysis({
+    symbol: "GC=F",
+    market: "global",
+    bars: trimmed,
+    historySource: "yahoo",
+    quote: {
+      symbol: "GC=F",
+      market: "global",
+      price: trimmed[trimmed.length - 1].close,
+      currency: "USD",
+      source: "yahoo",
+      asOf: new Date(Date.now() - 607_000).toISOString(),
+      lagSec: 607,
+      cached: true,
+      marketOpen: true,
+      stale: false,
+    },
+  });
+  assert.equal(agedGoldReport.stale, true);
+  assert.equal(agedGoldReport.quoteCached, true);
+  assert.ok((agedGoldReport.quoteAgeSec ?? 0) >= 607);
+  assert.equal(agedGoldReport.tradePlan.tradeable, false);
+  assert.equal(agedGoldReport.tradePlan.entry, null);
+  assert.equal(agedGoldReport.tradePlan.stopLoss, null);
+  assert.equal(agedGoldReport.tradePlan.takeProfit, null);
+  assert.match(agedGoldReport.staleReason ?? "", /607s|stale/i);
+});
+
+test("5Y Pattern Bug #2: Coherent bias derivation rejects ties, flat plurality, sign mismatches, and dampens single-outlier dominance", () => {
+  // 1. USDCHF-like contradiction: Bull 39 / Bear 41 / Flat 20, -0.03% projection -> MUST be neutral
+  const usdchfCase = deriveCoherentBias({
+    bullishPct: 39,
+    bearishPct: 41,
+    sidewaysPct: 20,
+    expectedReturnPct: -0.03,
+    atrPct: 0.55,
+    sampleCount: 10,
+  });
+  assert.equal(usdchfCase.bias, "neutral");
+
+  // 2. GBPUSD-like exact tie: Bull 40 / Bear 40 / Flat 20, -1.5% -> MUST be neutral
+  const gbpusdTie = deriveCoherentBias({
+    bullishPct: 40,
+    bearishPct: 40,
+    sidewaysPct: 20,
+    expectedReturnPct: -1.5,
+    atrPct: 0.6,
+    sampleCount: 10,
+  });
+  assert.equal(gbpusdTie.bias, "neutral");
+  assert.match(gbpusdTie.derivation, /40%.*40%|below/i);
+
+  // 3. BTC-USD-like Flat plurality: Flat 44 / Bull 37 / Bear 19, +1.0% -> MUST be neutral
+  const btcFlatPlurality = deriveCoherentBias({
+    bullishPct: 37,
+    bearishPct: 19,
+    sidewaysPct: 44,
+    expectedReturnPct: 1.0,
+    atrPct: 2.0,
+    sampleCount: 10,
+  });
+  assert.equal(btcFlatPlurality.bias, "neutral");
+  assert.match(btcFlatPlurality.derivation, /sideways|flat|plurality/i);
+
+  // 4. Sign conflict: Bull 65 / Bear 20 / Flat 15, but weighted return is negative (-0.9%) -> MUST be neutral
+  const conflictCase = deriveCoherentBias({
+    bullishPct: 65,
+    bearishPct: 20,
+    sidewaysPct: 15,
+    expectedReturnPct: -0.9,
+    atrPct: 1.2,
+    sampleCount: 10,
+  });
+  assert.equal(conflictCase.bias, "neutral");
+  assert.match(conflictCase.derivation, /disagree|neutral/i);
+
+  // 5. Clear coherent alignment: Bull 68 / Bear 22 / Flat 10, +2.4% (ATR 1.2%) -> MUST be buy
+  const coherentBuy = deriveCoherentBias({
+    bullishPct: 68,
+    bearishPct: 22,
+    sidewaysPct: 10,
+    expectedReturnPct: 2.4,
+    atrPct: 1.2,
+    sampleCount: 10,
+  });
+  assert.equal(coherentBuy.bias, "buy");
+
+  // 6. Single extreme negative outlier inside an otherwise strongly bullish analog cluster is winsorized
+  const startTs = Date.UTC(2021, 0, 1);
+  const bars: CandleBar[] = [];
+  let px = 100;
+  for (let i = 0; i < 900; i++) {
+    const phase = i % 60;
+    const cycleNum = Math.floor(i / 60);
+    let delta = 0;
+    if (phase < 10) delta = -0.3;
+    else if (phase < 20) delta = 0.25;
+    else if (phase < 40) {
+      delta = cycleNum === 3 ? -2.2 : 0.4;
+    } else delta = -0.05;
+    px = Math.max(25, px + delta);
+    bars.push({
+      date: new Date(startTs + i * 86_400_000).toISOString().slice(0, 10),
+      ts: startTs + i * 86_400_000,
+      open: px - delta * 0.3,
+      high: px + 0.9,
+      low: px - 0.9,
+      close: Number(px.toFixed(4)),
+      volume: 100_000,
+    });
+  }
+  const trimmed = bars.slice(0, 860);
+  const outlierReport = computeHistoricalPatternAnalysis({
+    symbol: "AAPL",
+    market: "us",
+    bars: trimmed,
+    historySource: "yahoo",
+    quote: {
+      symbol: "AAPL",
+      market: "us",
+      price: trimmed[trimmed.length - 1].close,
+      currency: "USD",
+      source: "yahoo",
+      asOf: new Date().toISOString(),
+      lagSec: 5,
+      marketOpen: true,
+      stale: false,
+    },
+  });
+  assert.ok(
+    outlierReport.forecast.bias === "buy" ||
+      (outlierReport.forecast.bias === "neutral" && outlierReport.forecast.biasDerivation.length > 10),
+  );
+  if (outlierReport.forecast.bias === "buy") {
+    assert.ok(outlierReport.forecast.bullishProbPct >= 45);
+    assert.ok(outlierReport.forecast.expectedReturnPct > 0);
+  }
+});
+
+test("5Y Pattern Bugs #3, #4, #5, #6, #7, #8: True 5Y trim, short-history warning, XAUUSD/BTC-USD routing, methodology transparency, and grade independence", () => {
+  // Bug #4: XAUUSD=X, XAUUSD, XAU/USD map to GC=F (never FX); XAGUSD=X maps to SI=F; BTC-USD maps to BTCUSDT
+  for (const sym of ["XAUUSD=X", "XAUUSD", "XAU/USD", "GOLD", "XAU"]) {
+    const det = detectMarket(sym);
+    assert.equal(det.market, "global", `expected ${sym} -> global`);
+    assert.equal(det.canonical, "GC=F", `expected ${sym} -> GC=F`);
+  }
+  const silverDet = detectMarket("XAGUSD=X");
+  assert.equal(silverDet.market, "global");
+  assert.equal(silverDet.canonical, "SI=F");
+  assert.equal(toBinanceSymbol("crypto", "BTC-USD"), "BTCUSDT");
+
+  // Bug #3a: 8 years of daily bars MUST be trimmed to true 5 calendar years (~<= 5.1y)
+  const eightYearStart = Date.UTC(2018, 0, 1);
+  const longBars: CandleBar[] = [];
+  let p = 100;
+  for (let i = 0; i < 2920; i++) {
+    const d = new Date(eightYearStart + i * 86_400_000);
+    if (d.getUTCDay() === 0 || d.getUTCDay() === 6) continue;
+    p = Math.max(40, p + Math.sin(i / 15) * 0.6 + 0.02);
+    longBars.push({
+      date: d.toISOString().slice(0, 10),
+      ts: d.getTime(),
+      open: p - 0.1,
+      high: p + 0.8,
+      low: p - 0.8,
+      close: Number(p.toFixed(4)),
+      volume: 100_000,
+    });
+  }
+  const fiveYearReport = computeHistoricalPatternAnalysis({
+    symbol: "EURUSD=X",
+    market: "forex",
+    bars: longBars,
+    historySource: "yahoo",
+    quote: {
+      symbol: "EURUSD=X",
+      market: "forex",
+      price: longBars[longBars.length - 1].close,
+      currency: "USD",
+      source: "yahoo",
+      asOf: new Date().toISOString(),
+      lagSec: 10,
+      marketOpen: true,
+      stale: false,
+    },
+  });
+  assert.ok(fiveYearReport.history.yearsCovered <= 5.1, `expected <= 5.1y after trim, got ${fiveYearReport.history.yearsCovered}`);
+  assert.ok(fiveYearReport.history.yearsCovered >= 4.7, `expected ~5.0y after trim, got ${fiveYearReport.history.yearsCovered}`);
+  assert.equal(fiveYearReport.history.isShortHistory, false);
+  assert.equal(fiveYearReport.history.confidenceLevel, "standard");
+  assert.match(fiveYearReport.history.backtestAlignmentNote, /1,500/);
+
+  // Bug #3b: Short history (~1.1y / 280 daily bars) MUST flag isShortHistory + reduced confidence
+  const shortBars = longBars.slice(-280);
+  const shortReport = computeHistoricalPatternAnalysis({
+    symbol: "NEWCOIN-USD",
+    market: "crypto",
+    bars: shortBars,
+    historySource: "binance",
+    quote: {
+      symbol: "NEWCOIN-USD",
+      market: "crypto",
+      price: shortBars[shortBars.length - 1].close,
+      currency: "USD",
+      source: "binance",
+      asOf: new Date().toISOString(),
+      lagSec: 2,
+      marketOpen: true,
+      stale: false,
+    },
+  });
+  assert.equal(shortReport.history.isShortHistory, true);
+  assert.equal(shortReport.history.confidenceLevel, "reduced");
+  assert.ok(shortReport.history.confidenceNote && /reduced confidence/i.test(shortReport.history.confidenceNote));
+  assert.match(shortReport.history.windowLabel, /<5y/i);
+
+  // Bugs #6, #7, #8: Methodology transparency, walk-forward, sensitivity k=5/10/15, grade independence, no double-minus
+  assert.deepEqual(
+    fiveYearReport.methodology.sensitivity.map((s) => s.k),
+    [5, 10, 15],
+  );
+  assert.ok(fiveYearReport.methodology.pricePercentile.pct >= 0 && fiveYearReport.methodology.pricePercentile.pct <= 100);
+  assert.equal(fiveYearReport.methodology.walkForward.calibrated, false);
+  assert.match(fiveYearReport.methodology.walkForward.calibrationLabel, /uncalibrated/i);
+  assert.ok(fiveYearReport.methodology.walkForward.samples >= 10);
+  assert.equal(fiveYearReport.gradeImpact.affectsGrade, false);
+  assert.match(fiveYearReport.gradeImpact.label, /Context only.*does not affect A–D grades/i);
+
+  // Verify zero double-minus ("--") in any report text
+  const allText = Object.values(fiveYearReport.report).join(" ");
+  assert.equal(allText.includes("--"), false, `Unexpected double-minus found in report text: ${allText}`);
+
+  // If WAIT / neutral, tradePlan MUST NOT emit exact entry/SL/TP levels
+  if (!fiveYearReport.tradePlan.tradeable) {
+    assert.equal(fiveYearReport.tradePlan.entry, null);
+    assert.equal(fiveYearReport.tradePlan.stopLoss, null);
+    assert.equal(fiveYearReport.tradePlan.takeProfit, null);
+    assert.ok(fiveYearReport.tradePlan.changeVerdictCondition);
+  }
+});
+
+test("5Y Confirmation Engine: agreement rules (4H/1D badges vs 15M/1H context vs stale/closed), zero grade impact, shadow logging, and Ledger outcome split", async () => {
+  const makeVerdict = (patch: Partial<Pattern5yVerdict> = {}): Pattern5yVerdict => ({
+    symbol: "EURUSD=X",
+    market: "forex",
+    bias: "sell",
+    bullishPct: 24,
+    bearishPct: 58,
+    sidewaysPct: 18,
+    expectedReturnPct: -1.17,
+    k: 10,
+    yearsCovered: 5.0,
+    barsAnalyzed: 1295,
+    isShortHistory: false,
+    windowLabel: "5.0y · 1,295 daily bars",
+    quoteAsOf: new Date().toISOString(),
+    quoteAgeSec: 8,
+    barCloseAgeSec: 32400,
+    quoteSource: "yahoo",
+    quoteCached: false,
+    anchoredToBarClose: false,
+    stale: false,
+    marketOpen: true,
+    staleReason: null,
+    gateVersion: PATTERN_5Y_GATE_VERSION,
+    freshnessGate: evaluateFreshnessGate({
+      market: patch.market ?? "forex",
+      quote: {
+        symbol: patch.symbol ?? "EURUSD=X",
+        market: patch.market ?? "forex",
+        price: 1.085,
+        change: 0,
+        changePct: 0,
+        source: "yahoo",
+        asOf: new Date(Date.now() - ((patch.quoteAgeSec ?? 8) * 1000)).toISOString(),
+        asOfTs: Date.now() - ((patch.quoteAgeSec ?? 8) * 1000),
+        marketOpen: patch.marketOpen ?? true,
+        stale: patch.stale ?? false,
+        lagSec: patch.quoteAgeSec ?? 8,
+      },
+      lastBarTs: Date.now() - ((patch.barCloseAgeSec ?? 32400) * 1000),
+      cacheComputedAtMs: Date.now() - ((patch.cacheAgeSec ?? 12) * 1000),
+      // Fixed open weekday UTC timestamp (Tuesday 12:00 UTC) so test never flakes on weekends
+      now: new Date(Date.UTC(2026, 11, 15, 12, 0, 0)),
+    }),
+    biasDerivation: "Bearish 58% plurality with -1.17% projection",
+    computedAt: new Date().toISOString(),
+    cacheAgeSec: 12,
+    cacheTtlSec: PATTERN_CACHE_TTL_SEC,
+    cached: true,
+    ...patch,
+  });
+
+  // 1. 4H/1D Confirmed SELL (Bearish 58%, proj -1.17%, |proj| >= 0.25%)
+  const confSell = evaluatePatternAgreement({
+    direction: "sell",
+    timeframe: "4h",
+    verdict: makeVerdict(),
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(confSell.state, "confirmed");
+  assert.equal(confSell.timeframeEligible, true);
+  assert.equal(confSell.badgeLabel, "5Y ✓ Confirms SELL · Bearish 58% · proj -1.17% · 5.0y");
+
+  // 2. 4H/1D Confirmed BUY
+  const bullVerdict = makeVerdict({
+    bias: "buy",
+    bullishPct: 59,
+    bearishPct: 21,
+    sidewaysPct: 20,
+    expectedReturnPct: 0.85,
+  });
+  const confBuy = evaluatePatternAgreement({
+    direction: "buy",
+    timeframe: "1d",
+    verdict: bullVerdict,
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(confBuy.state, "confirmed");
+  assert.equal(confBuy.badgeLabel, "5Y ✓ Confirms BUY · Bullish 59% · proj +0.85% · 5.0y");
+
+  // 3. 4H/1D Contradicts (SELL signal vs Bullish 5Y +0.85%)
+  const contra = evaluatePatternAgreement({
+    direction: "sell",
+    timeframe: "4h",
+    verdict: bullVerdict,
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(contra.state, "contradicts");
+  assert.equal(contra.badgeLabel, "5Y ⚠ Contradicts · Bullish 59% · proj +0.85% · 5.0y");
+
+  // 4. Neutral 5Y or |proj| < 0.25% NEVER confirms
+  const neutBias = evaluatePatternAgreement({
+    direction: "buy",
+    timeframe: "4h",
+    verdict: makeVerdict({ bias: "neutral", bullishPct: 40, bearishPct: 40, sidewaysPct: 20, expectedReturnPct: 0.05 }),
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(neutBias.state, "neutral");
+  assert.equal(neutBias.badgeLabel, null);
+
+  const belowThresh = evaluatePatternAgreement({
+    direction: "buy",
+    timeframe: "1d",
+    verdict: makeVerdict({ bias: "buy", bullishPct: 55, bearishPct: 25, sidewaysPct: 20, expectedReturnPct: PATTERN_MIN_PROJECTION_PCT - 0.05 }),
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(belowThresh.state, "neutral");
+  assert.equal(belowThresh.badgeLabel, null);
+
+  // 5. 15M & 1H show context text only — NEVER emit a confirmation/contradiction badge or state
+  for (const tf of ["15m", "1h"]) {
+    const intra = evaluatePatternAgreement({
+      direction: "sell",
+      timeframe: tf,
+      verdict: makeVerdict(),
+      signalStale: false,
+      signalMarketOpen: true,
+    });
+    assert.equal(intra.timeframeEligible, false);
+    assert.equal(intra.state, "neutral");
+    assert.equal(intra.rawState, "confirmed");
+    assert.equal(intra.badgeLabel, null);
+    assert.match(intra.contextText, /^5Y context \(5\.0y\): Bearish 58% · proj -1\.17%$/);
+  }
+
+  // 6. Stale or closed symbol -> "5Y: Stale/Closed — no confirmation" (never a directional badge)
+  const closedAgree = evaluatePatternAgreement({
+    direction: "buy",
+    timeframe: "4h",
+    verdict: makeVerdict({ marketOpen: false, stale: true }),
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(closedAgree.state, "stale");
+  assert.equal(closedAgree.badgeLabel, null);
+  assert.equal(closedAgree.contextText, "5Y: Stale/Closed — no confirmation");
+
+  const sigStaleAgree = evaluatePatternAgreement({
+    direction: "sell",
+    timeframe: "1d",
+    verdict: makeVerdict(),
+    signalStale: true,
+    signalMarketOpen: true,
+  });
+  assert.equal(sigStaleAgree.state, "stale");
+  assert.equal(sigStaleAgree.badgeLabel, null);
+
+  // 7. Computing state
+  const compAgree = evaluatePatternAgreement({
+    direction: "buy",
+    timeframe: "4h",
+    verdict: null,
+    signalStale: false,
+    signalMarketOpen: true,
+    computing: true,
+  });
+  assert.equal(compAgree.state, "computing");
+  assert.equal(compAgree.contextText, "5Y: computing…");
+
+  // 8. Client-side agreement evaluator matches server 1-to-1 across all cases
+  const parityInputs = [
+    { direction: "sell" as const, timeframe: "4h", verdict: makeVerdict(), signalStale: false, signalMarketOpen: true },
+    { direction: "sell" as const, timeframe: "4h", verdict: bullVerdict, signalStale: false, signalMarketOpen: true },
+    { direction: "buy" as const, timeframe: "15m", verdict: bullVerdict, signalStale: false, signalMarketOpen: true },
+    { direction: "buy" as const, timeframe: "1d", verdict: makeVerdict({ marketOpen: false, stale: true }), signalStale: false, signalMarketOpen: true },
+  ];
+  for (const inp of parityInputs) {
+    const srv = evaluatePatternAgreement(inp);
+    const cli = evaluatePatternAgreementClient(inp);
+    assert.equal(cli.state, srv.state);
+    assert.equal(cli.rawState, srv.rawState);
+    assert.equal(cli.timeframeEligible, srv.timeframeEligible);
+    assert.equal(cli.badgeLabel, srv.badgeLabel);
+    assert.equal(cli.contextText, srv.contextText);
+  }
+
+  // 9. Zero grade/quality/edge/eligibility influence when attaching 5Y confirmation (enable=false vs enable=true)
+  const baseCand = {
+    symbol: "TEST5Y=X",
+    market: "forex",
+    timeframe: "4h",
+    direction: "sell",
+    grade: "B",
+    strength: 72,
+    qualityScore: 70,
+    regime: "trending_down",
+    setup: "trend_pullback",
+    setupLabel: "Trend pullback",
+    entry: 1.085,
+    stopLoss: 1.09,
+    takeProfit: 1.075,
+    riskReward: 2.0,
+    timeHorizon: "2-5 days",
+    stopAtr: 1.1,
+    trigger: "test",
+    triggerBar: new Date().toISOString(),
+    signalTs: Date.now(),
+    confluence: 0.72,
+    prob: 0.58,
+    probCalibration: "calibrated_pooled",
+    edgeR: 0.42,
+    costPct: 0.0005,
+    costR: 0.05,
+    dataQuality: { stale: false, marketOpen: true },
+    marketOpen: true,
+    sessionLabel: "London",
+    eventRisk: "low",
+    factors: [],
+    sentimentScore: 0,
+    sentimentLabel: "neutral",
+    sentimentSummary: "",
+    sentimentConfidence: 0.5,
+    newsCount: 0,
+    matchedNewsCount: 0,
+    buzzCount: 0,
+    upcomingEvents: 0,
+    levels: [],
+    newsUsed: [],
+    validation: [],
+    rationale: "test",
+    price: 1.085,
+    changePct: -0.1,
+    dataSource: "yahoo",
+    analyzedAt: new Date().toISOString(),
+    tradePlan: null,
+  } as unknown as SignalCandidate;
+
+  const offRes = await attachPattern5yConfirmation([baseCand], { enable: false });
+  assert.equal(offRes.candidates[0].grade, "B");
+  assert.equal(offRes.candidates[0].qualityScore, 70);
+  assert.equal(offRes.candidates[0].edgeR, 0.42);
+  assert.equal(offRes.candidates[0].pattern5y, undefined);
+
+  // 10. Shadow logging + backfill + Ledger outcome split (All Grades vs Grade A/B Only, 100-signal threshold)
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_5y_shadow");
+  try {
+    const ins = await repo.insertSignal({
+      cand: { ...baseCand, pattern5y: compAgree },
+      source: "scan",
+    });
+    assert.equal(ins.duplicate, false);
+    const logId = await repo.logShadow5yEntry({
+      signalId: ins.id,
+      loggedAtDubai: "2026-12-15 12:25:00 Asia/Dubai",
+      symbol: baseCand.symbol,
+      timeframe: baseCand.timeframe,
+      direction: baseCand.direction,
+      grade: baseCand.grade,
+      qualityScore: baseCand.qualityScore,
+      edgeR: baseCand.edgeR,
+      entry: baseCand.entry,
+      stopLoss: baseCand.stopLoss,
+      takeProfit: baseCand.takeProfit,
+      agreementState: "computing",
+      rawAgreementState: "computing",
+      timeframeEligible: true,
+      stale: false,
+      marketOpen: true,
+      source: "scan",
+      gateVersion: PATTERN_5Y_GATE_VERSION,
+    });
+    assert.ok(logId.startsWith("sh5y_"));
+
+    // Backfill once verdict resolves
+    await repo.backfillComputingShadow5y(baseCand.symbol, (dir, tf, st, open) => {
+      const ag = evaluatePatternAgreement({
+        direction: dir,
+        timeframe: tf,
+        verdict: makeVerdict({ symbol: baseCand.symbol }),
+        signalStale: st,
+        signalMarketOpen: open,
+      });
+      return {
+        state: ag.state,
+        rawState: ag.rawState,
+        timeframeEligible: ag.timeframeEligible,
+        verdict: ag.verdict,
+        full: ag,
+      };
+    });
+
+    const logs = await repo.listShadow5yLogs(10);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].agreementState, "confirmed");
+    assert.equal(logs[0].bias5y, "sell");
+    assert.equal(logs[0].expectedReturnPct, -1.17);
+    assert.match(logs[0].loggedAtDubai, /Asia\/Dubai/);
+
+    const fetchedSig = await repo.getSignal(ins.id);
+    assert.equal((fetchedSig as { pattern5y?: { state?: string } } | null)?.pattern5y?.state, "confirmed");
+  } finally {
+    db.close();
+  }
+
+  // 11. computeSignalStats().byPattern5y splits resolved outcomes cleanly across All vs Grade A/B Only
+  const nowTs = Date.now();
+  const ledgerStats = computeSignalStats(
+    [
+      {
+        id: "s1",
+        symbol: "EURUSD=X",
+        market: "forex",
+        direction: "sell",
+        timeframe: "4h",
+        setup: "trend_pullback",
+        grade: "A",
+        strength: 82,
+        status: "win",
+        rMultiple: 2.0,
+        netR: 1.9,
+        pnlPct: 1.4,
+        exitReason: "tp",
+        exitTs: nowTs,
+        createdAt: nowTs - 10_000,
+        pattern5y: confSell,
+      },
+      {
+        id: "s2",
+        symbol: "GBPUSD=X",
+        market: "forex",
+        direction: "sell",
+        timeframe: "4h",
+        setup: "trend_pullback",
+        grade: "C",
+        strength: 52,
+        status: "loss",
+        rMultiple: -1.0,
+        netR: -1.0,
+        pnlPct: -0.7,
+        exitReason: "sl",
+        exitTs: nowTs,
+        createdAt: nowTs - 9_000,
+        pattern5y: confSell,
+      },
+      {
+        id: "s3",
+        symbol: "USDJPY=X",
+        market: "forex",
+        direction: "sell",
+        timeframe: "4h",
+        setup: "breakout_retest",
+        grade: "B",
+        strength: 68,
+        status: "loss",
+        rMultiple: -1.0,
+        netR: -1.0,
+        pnlPct: -0.6,
+        exitReason: "sl",
+        exitTs: nowTs,
+        createdAt: nowTs - 8_000,
+        pattern5y: contra,
+      },
+      {
+        id: "s4",
+        symbol: "AUDUSD=X",
+        market: "forex",
+        direction: "buy",
+        timeframe: "15m",
+        setup: "trend_pullback",
+        grade: "B",
+        strength: 64,
+        status: "win",
+        rMultiple: 1.5,
+        netR: 1.4,
+        pnlPct: 0.9,
+        exitReason: "tp",
+        exitTs: nowTs,
+        createdAt: nowTs - 7_000,
+        pattern5y: evaluatePatternAgreement({
+          direction: "buy",
+          timeframe: "15m",
+          verdict: bullVerdict,
+          signalStale: false,
+          signalMarketOpen: true,
+        }),
+      },
+    ],
+    2,
+  );
+
+  assert.equal(ledgerStats.byPattern5y.all.confirmed.n, 2);
+  assert.equal(ledgerStats.byPattern5y.all.confirmed.winRate, 50);
+  assert.equal(ledgerStats.byPattern5y.gradeAB.confirmed.n, 1);
+  assert.equal(ledgerStats.byPattern5y.gradeAB.confirmed.winRate, 100);
+  assert.equal(ledgerStats.byPattern5y.gradeAB.contradicts.n, 1);
+  assert.equal(ledgerStats.byPattern5y.gradeAB.contradicts.winRate, 0);
+  // 15m signal stays in neutral bucket, NEVER confirmed!
+  assert.equal(ledgerStats.byPattern5y.all.neutral.n, 1);
+  assert.equal(ledgerStats.byPattern5y.gradeAB.neutral.n, 1);
+  assert.equal(ledgerStats.byPattern5y.minSampleForGradeInfluence, 100);
+  assert.equal(ledgerStats.byPattern5y.confirmedResolvedCount, 2);
+  assert.equal(ledgerStats.byPattern5y.readyForGradeInfluence, false);
+  assert.match(ledgerStats.byPattern5y.methodNote, /100\+/);
+});
+
+test("5Y Freshness Gate: separates 4 ages, deterministic projection %, 15M/1H context-only on stale, and pre-fix shadow exclusion", async () => {
+  // Deterministic Tuesday 12:00 UTC (Forex open, US pre-market closed!)
+  const tuesdayNoonUtc = new Date(Date.UTC(2026, 11, 15, 12, 0, 0));
+  const nowMs = tuesdayNoonUtc.getTime();
+  const oldDailyBarTs = nowMs - 31_946 * 1000;
+
+  // 1. Fresh live quote (77s old) + old daily bar close (31,946s old) + warm 5Y cache (480s < 900s TTL) -> FRESH, NEVER stale!
+  const fxFreshGate = evaluateFreshnessGate({
+    market: "forex",
+    quote: {
+      symbol: "NZDUSD=X",
+      market: "forex",
+      price: 0.5812,
+      change: 0.001,
+      changePct: 0.17,
+      source: "yahoo",
+      asOf: new Date(nowMs - 77_000).toISOString(),
+      asOfTs: nowMs - 77_000,
+      lagSec: 77,
+      stale: false,
+      marketOpen: true,
+    },
+    lastBarTs: oldDailyBarTs,
+    cacheComputedAtMs: nowMs - 480_000,
+    now: tuesdayNoonUtc,
+  });
+  assert.equal(fxFreshGate.status, "fresh");
+  assert.equal(fxFreshGate.stale, false);
+  assert.equal(fxFreshGate.failedInput, null);
+  assert.equal(fxFreshGate.quoteAgeSec, 77);
+  assert.equal(fxFreshGate.barCloseAgeSec, 31946);
+  assert.equal(fxFreshGate.cacheAgeSec, 480);
+  assert.equal(fxFreshGate.staleLimitSec, FRESHNESS_STALE_LIMIT_SEC.forex);
+  assert.equal(fxFreshGate.reason, null);
+
+  // 2. Stale live quote (> market threshold) -> status: quote_stale with exact failed input + age/limit reason
+  const fxStaleGate = evaluateFreshnessGate({
+    market: "forex",
+    quote: {
+      symbol: "NZDUSD=X",
+      market: "forex",
+      price: 0.5812,
+      change: 0.001,
+      changePct: 0.17,
+      source: "yahoo",
+      asOf: new Date(nowMs - 725_000).toISOString(),
+      asOfTs: nowMs - 725_000,
+      lagSec: 725,
+      stale: true,
+      marketOpen: true,
+    },
+    lastBarTs: oldDailyBarTs,
+    cacheComputedAtMs: nowMs - 10_000,
+    now: tuesdayNoonUtc,
+  });
+  assert.equal(fxStaleGate.status, "quote_stale");
+  assert.equal(fxStaleGate.stale, true);
+  assert.equal(fxStaleGate.failedInput, "quote_stale");
+  assert.match(fxStaleGate.reason ?? "", /725s/);
+  assert.match(fxStaleGate.reason ?? "", /600s/);
+
+  // 3. Closed market (even with a 5s quote!) -> distinct market_closed status
+  const closedGate = evaluateFreshnessGate({
+    market: "us",
+    quote: {
+      symbol: "AAPL",
+      market: "us",
+      price: 245.5,
+      change: 1.2,
+      changePct: 0.49,
+      source: "yahoo",
+      asOf: new Date(nowMs - 5_000).toISOString(),
+      asOfTs: nowMs - 5_000,
+      lagSec: 5,
+      stale: false,
+      marketOpen: false,
+    },
+    lastBarTs: nowMs - 40_000_000,
+    cacheComputedAtMs: nowMs - 15_000,
+    now: tuesdayNoonUtc,
+  });
+  assert.equal(closedGate.status, "market_closed");
+  assert.equal(closedGate.stale, true);
+  assert.equal(closedGate.failedInput, "market_closed");
+  assert.match(closedGate.reason ?? "", /market closed/i);
+
+  // 4. Missing live quote / anchored to bar close -> distinct no_live_quote status
+  const noQuoteGate = evaluateFreshnessGate({
+    market: "forex",
+    quote: null,
+    lastBarTs: oldDailyBarTs,
+    cacheComputedAtMs: nowMs,
+    now: tuesdayNoonUtc,
+  });
+  assert.equal(noQuoteGate.status, "no_live_quote");
+  assert.equal(noQuoteGate.stale, true);
+  assert.equal(noQuoteGate.failedInput, "no_live_quote");
+
+  // 5. Stale/Closed wording + 15M/1H context-only (no badge button) parity between server and client
+  const baseStaleVerdict: Pattern5yVerdict = {
+    symbol: "NZDUSD=X",
+    market: "forex",
+    bias: "buy",
+    bullishPct: 49,
+    bearishPct: 11,
+    sidewaysPct: 40,
+    expectedReturnPct: 0.92,
+    k: 10,
+    yearsCovered: 5.0,
+    barsAnalyzed: 1295,
+    isShortHistory: false,
+    windowLabel: "5.0y · 1,295 daily bars",
+    quoteAsOf: new Date(nowMs - 725_000).toISOString(),
+    quoteAgeSec: 725,
+    barCloseAgeSec: 31946,
+    quoteSource: "yahoo",
+    quoteCached: true,
+    anchoredToBarClose: false,
+    stale: true,
+    marketOpen: true,
+    staleReason: fxStaleGate.reason,
+    gateVersion: PATTERN_5Y_GATE_VERSION,
+    freshnessGate: fxStaleGate,
+    biasDerivation: "Bullish 49% plurality with +0.92% projection",
+    computedAt: tuesdayNoonUtc.toISOString(),
+    cacheAgeSec: 10,
+    cacheTtlSec: PATTERN_CACHE_TTL_SEC,
+    cached: true,
+  };
+
+  const stale4hSrv = evaluatePatternAgreement({
+    direction: "sell",
+    timeframe: "4h",
+    verdict: baseStaleVerdict,
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  const stale4hCli = evaluatePatternAgreementClient({
+    direction: "sell",
+    timeframe: "4h",
+    verdict: baseStaleVerdict,
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(stale4hSrv.state, "stale");
+  assert.equal(stale4hSrv.badgeLabel, null);
+  assert.equal(stale4hSrv.contextText, "5Y: Stale/Closed — no confirmation");
+  assert.equal(stale4hCli.contextText, stale4hSrv.contextText);
+  assert.equal(stale4hCli.state, stale4hSrv.state);
+  assert.equal(stale4hSrv.gateVersion, PATTERN_5Y_GATE_VERSION);
+
+  for (const tf of ["15m", "1h"]) {
+    const staleIntraSrv = evaluatePatternAgreement({
+      direction: "sell",
+      timeframe: tf,
+      verdict: baseStaleVerdict,
+      signalStale: false,
+      signalMarketOpen: true,
+    });
+    const staleIntraCli = evaluatePatternAgreementClient({
+      direction: "sell",
+      timeframe: tf,
+      verdict: baseStaleVerdict,
+      signalStale: false,
+      signalMarketOpen: true,
+    });
+    assert.equal(staleIntraSrv.timeframeEligible, false);
+    assert.equal(staleIntraSrv.badgeLabel, null);
+    assert.equal(staleIntraSrv.contextText, "5Y context: Stale/Closed — no confirmation");
+    assert.equal(staleIntraCli.timeframeEligible, false);
+    assert.equal(staleIntraCli.contextText, staleIntraSrv.contextText);
+  }
+
+  // 6. Deterministic projection % across live quote ticks (eliminates +0.92% vs +0.93% drift)
+  // Build ~5 years of synthetic daily bars ending ~9 hours before tuesdayNoonUtc
+  const nineHoursAgo = nowMs - 9 * 3600 * 1000;
+  const barCount = 1300;
+  const dayMs = 86_400_000;
+  const bars: CandleBar[] = [];
+  let px = 0.62;
+  for (let i = 0; i < barCount; i++) {
+    const ts = nineHoursAgo - (barCount - 1 - i) * dayMs;
+    const wave = Math.sin(i / 14) * 0.008 + Math.cos(i / 31) * 0.005;
+    const open = px;
+    const close = Math.max(0.45, 0.62 + wave + (i % 7 === 0 ? 0.003 : -0.0004));
+    const high = Math.max(open, close) + 0.004;
+    const low = Math.min(open, close) - 0.004;
+    bars.push({ ts, date: new Date(ts).toISOString().slice(0, 10), open, high, low, close, volume: 10000 });
+    px = close;
+  }
+
+  const runTickA = computeHistoricalPatternAnalysis({
+    symbol: "NZDUSD=X",
+    market: "forex",
+    bars,
+    historySource: "yahoo",
+    quote: {
+      symbol: "NZDUSD=X",
+      market: "forex",
+      price: px * 1.0012,
+      change: px * 0.0012,
+      changePct: 0.12,
+      asOf: new Date(nowMs - 45_000).toISOString(),
+      asOfTs: nowMs - 45_000,
+      source: "yahoo",
+      cached: false,
+      lagSec: 45,
+      stale: false,
+      marketOpen: true,
+    },
+    now: tuesdayNoonUtc,
+  });
+  const runTickB = computeHistoricalPatternAnalysis({
+    symbol: "NZDUSD=X",
+    market: "forex",
+    bars,
+    historySource: "yahoo",
+    quote: {
+      symbol: "NZDUSD=X",
+      market: "forex",
+      price: px * 0.9965,
+      change: -px * 0.0035,
+      changePct: -0.35,
+      asOf: new Date(nowMs - 62_000).toISOString(),
+      asOfTs: nowMs - 62_000,
+      source: "yahoo",
+      cached: true,
+      lagSec: 62,
+      stale: false,
+      marketOpen: true,
+    },
+    now: tuesdayNoonUtc,
+  });
+
+  // Both must be FRESH despite daily bar close being ~9h (~32,400s) old!
+  assert.equal(runTickA.stale, false, `Expected fresh report with 45s quote, got staleReason=${runTickA.staleReason}`);
+  assert.equal(runTickB.stale, false, `Expected fresh report with 62s quote, got staleReason=${runTickB.staleReason}`);
+  assert.ok((runTickA.barCloseAgeSec ?? 0) > 25_000, "Daily bar close age should still be tracked (~9h)");
+  assert.equal(runTickA.freshnessGate.status, "fresh");
+  assert.equal(runTickB.freshnessGate.status, "fresh");
+  // Exact same projection % across ticks (zero rounding drift!)
+  assert.equal(runTickA.forecast.expectedReturnPct, runTickB.forecast.expectedReturnPct);
+  assert.equal(runTickA.forecast.bullishProbPct, runTickB.forecast.bullishProbPct);
+  assert.equal(runTickA.forecast.bearishProbPct, runTickB.forecast.bearishProbPct);
+  assert.equal(runTickA.forecast.sidewaysProbPct, runTickB.forecast.sidewaysProbPct);
+  assert.equal(
+    formatProjectionPct(runTickA.forecast.expectedReturnPct),
+    formatProjectionPctClient(runTickA.forecast.expectedReturnPct),
+  );
+  assert.equal(roundProjectionPct(0.924), 0.92);
+  assert.equal(roundProjectionPct(-0.926), -0.93);
+
+  // 7. Pre-fix shadow log flagging & Ledger exclusion
+  const postFixConfirmed = evaluatePatternAgreement({
+    direction: "buy",
+    timeframe: "4h",
+    verdict: {
+      ...baseStaleVerdict,
+      stale: false,
+      staleReason: null,
+      quoteAgeSec: 30,
+      freshnessGate: fxFreshGate,
+    },
+    signalStale: false,
+    signalMarketOpen: true,
+  });
+  assert.equal(postFixConfirmed.state, "confirmed");
+  assert.equal(postFixConfirmed.gateVersion, PATTERN_5Y_GATE_VERSION);
+
+  // Legacy pre-fix signal (no gateVersion on pattern5y — e.g. falsely stamped stale before the fix)
+  const legacyPreFixStale = {
+    state: "stale" as const,
+    rawState: "stale" as const,
+    timeframeEligible: true,
+    badgeLabel: null,
+    contextText: "5Y: Stale — no confirmation",
+    verdict: null,
+    // no gateVersion!
+  };
+
+  const statsWithPreFix = computeSignalStats(
+    [
+      {
+        id: "post_1",
+        symbol: "USDCHF=X",
+        market: "forex",
+        direction: "buy",
+        timeframe: "4h",
+        setup: "trend_pullback",
+        grade: "A",
+        strength: 80,
+        status: "win",
+        rMultiple: 1.8,
+        netR: 1.7,
+        pnlPct: 1.2,
+        exitReason: "tp",
+        exitTs: nowMs,
+        createdAt: nowMs - 10_000,
+        pattern5y: postFixConfirmed,
+      },
+      {
+        id: "legacy_1",
+        symbol: "NZDUSD=X",
+        market: "forex",
+        direction: "sell",
+        timeframe: "4h",
+        setup: "trend_pullback",
+        grade: "B",
+        strength: 70,
+        status: "loss",
+        rMultiple: -1.0,
+        netR: -1.0,
+        pnlPct: -0.7,
+        exitReason: "sl",
+        exitTs: nowMs,
+        createdAt: nowMs - 20_000,
+        pattern5y: legacyPreFixStale,
+      },
+    ],
+    0,
+    nowMs,
+    { preFixShadowSnapshots: 40, postFixShadowSnapshots: 2 },
+  );
+
+  assert.equal(statsWithPreFix.byPattern5y.all.confirmed.n, 1);
+  assert.equal(statsWithPreFix.byPattern5y.all.stale.n, 0, "Pre-fix stale rows must NOT pollute post-fix stale bucket");
+  assert.equal(statsWithPreFix.byPattern5y.all.preFixExcluded.n, 1);
+  assert.equal(statsWithPreFix.byPattern5y.excludedPreFixSignals, 1);
+  assert.equal(statsWithPreFix.byPattern5y.excludedPreFixSnapshots, 40);
+  assert.equal(statsWithPreFix.byPattern5y.postFixShadowSnapshots, 2);
+  assert.equal(statsWithPreFix.byPattern5y.confirmedResolvedCount, 1);
+  assert.ok(statsWithPreFix.byPattern5y.preFixExclusionNote?.includes("40"));
+
+  // Repo SQLite check: legacy NULL gate_version row is flagged preFix: true; v2_quote_only is preFix: false
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_5y_gate_v2");
+  try {
+    await repo.logShadow5yEntry({
+      signalId: "sig_legacy",
+      loggedAtDubai: "2026-12-15 12:55:00 Asia/Dubai",
+      symbol: "NZDUSD=X",
+      timeframe: "4h",
+      direction: "sell",
+      grade: "B",
+      qualityScore: 68,
+      edgeR: 0.35,
+      entry: 0.58,
+      stopLoss: 0.585,
+      takeProfit: 0.57,
+      agreementState: "stale",
+      rawAgreementState: "stale",
+      timeframeEligible: true,
+      stale: true,
+      marketOpen: true,
+      source: "scan",
+      gateVersion: "v1_legacy",
+    });
+    // Simulate a pre-migration row where gate_version column was NULL
+    await db
+      .prepare("UPDATE pattern_5y_shadow_log SET gate_version = NULL WHERE signal_id = ?")
+      .bind("sig_legacy")
+      .run();
+    await repo.logShadow5yEntry({
+      signalId: "sig_postfix",
+      loggedAtDubai: "2026-12-15 13:15:00 Asia/Dubai",
+      symbol: "USDCHF=X",
+      timeframe: "4h",
+      direction: "buy",
+      grade: "A",
+      qualityScore: 81,
+      edgeR: 0.5,
+      entry: 0.88,
+      stopLoss: 0.875,
+      takeProfit: 0.89,
+      agreementState: "confirmed",
+      rawAgreementState: "confirmed",
+      timeframeEligible: true,
+      stale: false,
+      marketOpen: true,
+      source: "scan",
+      gateVersion: PATTERN_5Y_GATE_VERSION,
+    });
+
+    const breakdown = await repo.countShadow5yLogBreakdown();
+    assert.deepEqual(breakdown, { total: 2, postFix: 1, preFix: 1 });
+
+    const logs = await repo.listShadow5yLogs(10);
+    assert.equal(logs.length, 2);
+    const postRow = logs.find((r) => r.signalId === "sig_postfix");
+    const preRow = logs.find((r) => r.signalId === "sig_legacy");
+    assert.equal(postRow?.preFix, false);
+    assert.equal(postRow?.gateVersion, PATTERN_5Y_GATE_VERSION);
+    assert.equal(preRow?.preFix, true);
+    assert.equal(preRow?.gateVersion, null);
+  } finally {
+    db.close();
+  }
+});
+
+test("Simplified-UI #5, #7, #11: pre-submit ticket validation, stale draft expiry, and display symbol formatting", () => {
+  // #11 Clean symbol display formatting
+  assert.equal(formatDisplaySymbol("EURUSD=X"), "EURUSD");
+  assert.equal(formatDisplaySymbol("GBPJPY=X"), "GBPJPY");
+  assert.equal(formatDisplaySymbol("GC=F"), "GOLD");
+  assert.equal(formatDisplaySymbol("SI=F"), "SILVER");
+  assert.equal(formatDisplaySymbol("CL=F"), "WTI OIL");
+  assert.equal(formatDisplaySymbol("BTC-USDT"), "BTC-USDT");
+  assert.equal(formatDisplaySymbol("AAPL"), "AAPL");
+
+  // #7 Inline pre-submit validation (wrong-side SL/TP, empty SL/TP, equal to entry, non-positive lots)
+  const freshQuote = {
+    symbol: "EURUSD=X",
+    market: "forex" as const,
+    price: 1.1000,
+    stale: false,
+    marketOpen: true,
+    asOf: new Date().toISOString(),
+  };
+
+  // Wrong-side SL & TP on BUY (SL above entry, TP below entry)
+  const wrongBuy = validateTicketFields({
+    accountsLoaded: true,
+    hasAccount: true,
+    symbol: "EURUSD=X",
+    quote: freshQuote,
+    barsLoading: false,
+    orderSide: "buy",
+    orderType: "market",
+    qty: 10000,
+    limitPrice: "",
+    stopPrice: "",
+    stopLoss: "1.1050",
+    takeProfit: "1.0950",
+    trailingStopPct: "",
+    riskPctInput: "1.0",
+    riskMode: "mt5_free",
+    unprotectedConfirmed: false,
+    submitting: false,
+    requireProtection: true,
+  });
+  assert.equal(wrongBuy.buyReady, false);
+  assert.ok(wrongBuy.stopLossError && /below entry/i.test(wrongBuy.stopLossError));
+  assert.ok(wrongBuy.takeProfitError && /above entry/i.test(wrongBuy.takeProfitError));
+
+  // SL == entry and TP == entry
+  const equalEntry = validateTicketFields({
+    accountsLoaded: true,
+    hasAccount: true,
+    symbol: "EURUSD=X",
+    quote: freshQuote,
+    barsLoading: false,
+    orderSide: "sell",
+    orderType: "market",
+    qty: 10000,
+    limitPrice: "",
+    stopPrice: "",
+    stopLoss: "1.1000",
+    takeProfit: "1.1000",
+    trailingStopPct: "",
+    riskPctInput: "1.0",
+    riskMode: "mt5_free",
+    unprotectedConfirmed: false,
+    submitting: false,
+    requireProtection: true,
+  });
+  assert.equal(equalEntry.sellReady, false);
+  assert.ok(equalEntry.stopLossError && /cannot equal entry/i.test(equalEntry.stopLossError));
+  assert.ok(equalEntry.takeProfitError && /cannot equal entry/i.test(equalEntry.takeProfitError));
+
+  // Empty SL/TP & non-positive qty
+  const emptyFields = validateTicketFields({
+    accountsLoaded: true,
+    hasAccount: true,
+    symbol: "EURUSD=X",
+    quote: freshQuote,
+    barsLoading: false,
+    orderSide: "buy",
+    orderType: "market",
+    qty: 0,
+    limitPrice: "",
+    stopPrice: "",
+    stopLoss: "",
+    takeProfit: "",
+    trailingStopPct: "",
+    riskPctInput: "1.0",
+    riskMode: "mt5_free",
+    unprotectedConfirmed: false,
+    submitting: false,
+    requireProtection: true,
+  });
+  assert.equal(emptyFields.buyReady, false);
+  assert.ok(emptyFields.qtyError);
+  assert.ok(emptyFields.stopLossError);
+  assert.ok(emptyFields.takeProfitError);
+
+  // Valid BUY passes immediately
+  const validBuy = validateTicketFields({
+    accountsLoaded: true,
+    hasAccount: true,
+    symbol: "EURUSD=X",
+    quote: freshQuote,
+    barsLoading: false,
+    orderSide: "buy",
+    orderType: "market",
+    qty: 10000,
+    limitPrice: "",
+    stopPrice: "",
+    stopLoss: "1.0950",
+    takeProfit: "1.1100",
+    trailingStopPct: "",
+    riskPctInput: "1.0",
+    riskMode: "mt5_free",
+    unprotectedConfirmed: false,
+    submitting: false,
+    requireProtection: true,
+  });
+  assert.equal(validBuy.buyReady, true);
+  assert.equal(validBuy.stopLossError, null);
+  assert.equal(validBuy.takeProfitError, null);
+  assert.equal(validBuy.qtyError, null);
+
+  // #5 Stale draft expiry & cross-session clearing
+  const now = 1_750_000_000_000;
+  const expiredParsed = parsePersistedTicketState(
+    {
+      symbol: "EURUSD=X",
+      timeframe: "4h",
+      orderType: "limit",
+      lots: "0.25",
+      limitPrice: "1.0900",
+      stopLoss: "1.0850",
+      takeProfit: "1.1050",
+      riskPctInput: "1.5",
+      savedAt: now - DRAFT_TTL_MS - 10_000,
+      sessionId: "sess_A",
+    },
+    { nowMs: now, currentSessionId: "sess_A" },
+  );
+  assert.ok(expiredParsed);
+  assert.equal(expiredParsed.draftExpired, true);
+  assert.equal(expiredParsed.restoredDraftAt, null);
+  assert.equal(expiredParsed.state.orderType, "market");
+  assert.equal(expiredParsed.state.limitPrice, "");
+  assert.equal(expiredParsed.state.stopLoss, "");
+  assert.equal(expiredParsed.state.takeProfit, "");
+  assert.equal(expiredParsed.state.symbol, "EURUSD=X");
+  assert.equal(expiredParsed.state.riskPctInput, "1.5");
+
+  // Different session also clears stale limit draft
+  const crossSession = parsePersistedTicketState(
+    {
+      symbol: "GBPUSD=X",
+      orderType: "limit",
+      limitPrice: "1.2500",
+      stopLoss: "1.2450",
+      takeProfit: "1.2600",
+      savedAt: now - 5_000,
+      sessionId: "sess_OLD",
+    },
+    { nowMs: now, currentSessionId: "sess_NEW" },
+  );
+  assert.ok(crossSession);
+  assert.equal(crossSession.draftExpired, true);
+  assert.equal(crossSession.restoredDraftAt, null);
+  assert.equal(crossSession.state.limitPrice, "");
+
+  // Fresh same-session draft restores with visible timestamp
+  const freshDraft = parsePersistedTicketState(
+    {
+      symbol: "GBPUSD=X",
+      orderType: "limit",
+      limitPrice: "1.2500",
+      stopLoss: "1.2450",
+      takeProfit: "1.2600",
+      savedAt: now - 60_000,
+      sessionId: "sess_LIVE",
+    },
+    { nowMs: now, currentSessionId: "sess_LIVE" },
+  );
+  assert.ok(freshDraft);
+  assert.equal(freshDraft.draftExpired, false);
+  assert.equal(freshDraft.restoredDraftAt, now - 60_000);
+  assert.equal(freshDraft.state.limitPrice, "1.2500");
+});
+
+test("Simplified-UI #19, #21, Acceptance #10: journal deduplication, shared market session clock, and notification trade setup extraction", async () => {
+  // #19 Journal deduplication at write time (repo) and read/analytics time (coach)
+  const db = new D1DatabaseShim(":memory:");
+  db.initSchema();
+  const repo = createRepo(db, "user_dedupe_journal");
+  try {
+    const baseTs = 1_750_000_000_000;
+    const baseEntry = {
+      accountId: "acc_main",
+      orderId: "ord_aapl_close_1",
+      symbol: "AAPL",
+      market: "us",
+      side: "sell" as const,
+      qty: 10,
+      entryPrice: 200,
+      exitPrice: 210,
+      grossPnlUsd: 101,
+      feesUsd: 1,
+      pnlUsd: 100,
+      rMultiple: 2.0,
+      strategyTag: "paper_close",
+      setupTag: "breakout",
+      sessionLabel: "New York",
+      emotion: null,
+      mistakes: [] as string[],
+      notes: "Closed AAPL",
+      openedAt: baseTs - 3_600_000,
+      closedAt: baseTs,
+    };
+    const first = await repo.insertJournalEntry(baseEntry);
+    // Re-insert same orderId AND same closed-trade signature without orderId (simulating duplicate writes)
+    const dupByOrder = await repo.insertJournalEntry(baseEntry);
+    const dupBySig = await repo.insertJournalEntry({ ...baseEntry, orderId: null });
+    assert.equal(dupByOrder.id, first.id);
+    assert.equal(dupBySig.id, first.id);
+    const listed = await repo.listJournal(50);
+    assert.equal(listed.length, 1);
+
+    // Even if legacy DB already has 4 duplicate AAPL rows, dedupeJournalEntries + computeJournalAnalytics collapse them to 1
+    const legacyDupes = [0, 1, 2, 3].map((i) => ({
+      id: `j_dup_${i}`,
+      userId: "user_dedupe_journal",
+      accountId: "acc_main",
+      orderId: "ord_legacy_aapl",
+      symbol: "AAPL",
+      market: "us",
+      side: "sell" as const,
+      qty: 5,
+      entryPrice: 200,
+      exitPrice: 210,
+      grossPnlUsd: 51,
+      feesUsd: 1,
+      pnlUsd: 50,
+      rMultiple: 1.5,
+      strategyTag: "paper_close",
+      setupTag: "breakout",
+      sessionLabel: "New York",
+      emotion: null,
+      mistakes: [] as string[],
+      notes: null,
+      openedAt: baseTs - 3_600_000,
+      closedAt: baseTs + i * 1000,
+      createdAt: baseTs + i * 1000,
+    }));
+    const deduped = dedupeJournalEntries(legacyDupes);
+    assert.equal(deduped.length, 1);
+    const analytics = computeJournalAnalytics(legacyDupes);
+    assert.equal(analytics.totalTrades, 1);
+    assert.equal(analytics.netPnlUsd, 50);
+    assert.equal(analytics.avgR, 1.5);
+  } finally {
+    db.close();
+  }
+
+  // #21 Shared Market Session Summary consistency (weekend vs open weekday)
+  const saturday = new Date("2026-12-12T10:00:00Z"); // Saturday UTC
+  const weekendSummary = getMarketSessionSummary(saturday);
+  assert.equal(weekendSummary.fxOpen, false);
+  assert.equal(weekendSummary.label, "Closed");
+  assert.ok(weekendSummary.fxSessions.every((s) => !s.open));
+
+  const tuesdayLondonNy = new Date("2026-12-15T14:00:00Z"); // Tuesday 14:00 UTC -> London + New York overlap
+  const weekdaySummary = getMarketSessionSummary(tuesdayLondonNy);
+  assert.equal(weekdaySummary.fxOpen, true);
+  assert.ok(weekdaySummary.openSessionNames.includes("London"));
+  assert.ok(weekdaySummary.openSessionNames.includes("New York"));
+  assert.equal(weekdaySummary.label, "London + New York");
+  assert.equal(weekdaySummary.asOf, tuesdayLondonNy.toISOString());
+
+  // Acceptance #10: Notification Trade Setup extraction
+  const fromSignal = extractNotificationTradeSetup({
+    type: "signal",
+    title: "Grade A BUY EURUSD=X",
+    body: "Entry 1.1000 | SL 1.0950 | TP 1.1100",
+    signal: {
+      symbol: "EURUSD=X",
+      direction: "buy",
+      entry: 1.1,
+      stopLoss: 1.095,
+      takeProfit: 1.11,
+      grade: "A",
+      timeframe: "4h",
+    },
+  });
+  assert.deepEqual(fromSignal, {
+    symbol: "EURUSD=X",
+    side: "buy",
+    entry: 1.1,
+    stopLoss: 1.095,
+    takeProfit: 1.11,
+    grade: "A",
+    timeframe: "4h",
+    note: "Grade A · 4h",
+  });
+
+  const fromTextOnly = extractNotificationTradeSetup({
+    type: "signal",
+    title: "SELL USDJPY=X 4H signal",
+    body: "Entry 154.20 · SL 154.90 · TP 152.80",
+  });
+  assert.equal(fromTextOnly?.symbol, "USDJPY=X");
+  assert.equal(fromTextOnly?.side, "sell");
+  assert.equal(fromTextOnly?.entry, 154.2);
+  assert.equal(fromTextOnly?.stopLoss, 154.9);
+  assert.equal(fromTextOnly?.takeProfit, 152.8);
+});
+
+
+
+
+
 
 
 

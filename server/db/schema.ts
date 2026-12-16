@@ -8,6 +8,7 @@ export const USER_SCOPED_TABLES = [
   "chat_sessions",
   "agent_memory",
   "trade_journal",
+  "pattern_5y_shadow_log",
 ] as const;
 
 export const ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
@@ -26,6 +27,7 @@ export const ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
   { table: "sessions", column: "revoked_at", pgType: "BIGINT", sqliteType: "INTEGER" },
   { table: "signals", column: "quality_score", pgType: "INTEGER", sqliteType: "INTEGER" },
   { table: "signals", column: "regime", pgType: "TEXT", sqliteType: "TEXT" },
+  { table: "signals", column: "pattern_5y", pgType: "TEXT", sqliteType: "TEXT" },
   { table: "paper_orders", column: "fee_currency", pgType: "TEXT", sqliteType: "TEXT" },
   { table: "paper_orders", column: "slippage", pgType: "DOUBLE PRECISION NOT NULL DEFAULT 0", sqliteType: "REAL NOT NULL DEFAULT 0" },
   { table: "paper_orders", column: "spread_cost", pgType: "DOUBLE PRECISION NOT NULL DEFAULT 0", sqliteType: "REAL NOT NULL DEFAULT 0" },
@@ -42,6 +44,7 @@ export const ADDITIVE_COLUMN_MIGRATIONS: ReadonlyArray<{
   { table: "chat_messages", column: "client_id", pgType: "TEXT", sqliteType: "TEXT" },
   { table: "chat_messages", column: "status", pgType: "TEXT NOT NULL DEFAULT 'done'", sqliteType: "TEXT NOT NULL DEFAULT 'done'" },
   { table: "backtest_runs", column: "timeframe", pgType: "TEXT", sqliteType: "TEXT" },
+  { table: "pattern_5y_shadow_log", column: "gate_version", pgType: "TEXT", sqliteType: "TEXT" },
 ];
 
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -169,6 +172,7 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
     mae_r DOUBLE PRECISION,
     eval_interval TEXT,
     checked_at BIGINT,
+    pattern_5y TEXT,
     created_at BIGINT NOT NULL,
     analyzed_at BIGINT
   )`,
@@ -377,6 +381,39 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (market, timeframe, stats_key)
   )`,
+  `CREATE TABLE IF NOT EXISTS pattern_5y_shadow_log (
+    id TEXT PRIMARY KEY,
+    user_id TEXT,
+    signal_id TEXT,
+    logged_at_dubai TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    grade TEXT,
+    quality_score INTEGER,
+    edge_r DOUBLE PRECISION,
+    entry DOUBLE PRECISION NOT NULL,
+    stop_loss DOUBLE PRECISION NOT NULL,
+    take_profit DOUBLE PRECISION NOT NULL,
+    bias_5y TEXT,
+    bullish_pct INTEGER,
+    bearish_pct INTEGER,
+    sideways_pct INTEGER,
+    expected_return_pct DOUBLE PRECISION,
+    k_analogs INTEGER,
+    years_covered DOUBLE PRECISION,
+    agreement_state TEXT NOT NULL,
+    raw_agreement_state TEXT,
+    timeframe_eligible INTEGER NOT NULL DEFAULT 0,
+    quote_as_of TEXT,
+    quote_age_sec INTEGER,
+    stale INTEGER NOT NULL DEFAULT 0,
+    market_open INTEGER NOT NULL DEFAULT 1,
+    source TEXT,
+    gate_version TEXT,
+    created_at BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_shadow_5y_user_created ON pattern_5y_shadow_log(user_id, created_at)`,
 ];
 
 export function toSqliteSchemaStatement(pgSql: string): string {

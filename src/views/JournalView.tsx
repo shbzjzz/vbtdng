@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { BookOpen, Download, Edit3, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { api, exportCsv, fmtMoney, fmtPrice, fmtQty, fmtRelativeTime, fmtTimestamp } from '../lib/api';
 import { subscribePortfolioChanged } from '../lib/events';
+import { formatDisplaySymbol } from '../lib/ticket';
 import type { JournalAnalytics, JournalBucket, JournalEntry } from '../lib/types';
 
 function BucketTable({ title, data }: { title: string; data: Record<string, JournalBucket> }) {
@@ -32,6 +33,7 @@ export function JournalView() {
   const [entries, setEntries] = useState<JournalEntry[]>([]);
   const [analytics, setAnalytics] = useState<JournalAnalytics | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState('');
 
   // Manual trade form
@@ -69,10 +71,12 @@ export function JournalView() {
 
   const load = async () => {
     setLoading(true);
+    setError('');
     try {
       const res = await api.listJournal(200);
       setEntries(res.entries || []);
       setAnalytics(res.analytics || null);
+      setHasLoaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load journal');
     } finally {
@@ -238,8 +242,19 @@ export function JournalView() {
       )}
 
       {error && (
-        <div className="rounded-xl bg-rose-500/12 border border-rose-500/30 px-4 py-2.5 text-xs text-rose-300">
-          {error}
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/12 border border-rose-500/30 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={loading}
+            className="h-7 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold cursor-pointer"
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -519,8 +534,28 @@ export function JournalView() {
 
       {/* Entries Table */}
       <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
-        {loading ? (
-          <div className="p-8 text-center text-xs text-slate-500">Loading trade journal...</div>
+        {loading && !hasLoaded ? (
+          <div className="p-6 space-y-3 animate-pulse" aria-label="Loading trade journal">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex items-center justify-between gap-3">
+                <div className="h-4 w-32 rounded bg-white/[0.08]" />
+                <div className="h-4 w-24 rounded bg-white/[0.06]" />
+                <div className="h-4 w-20 rounded bg-white/[0.08]" />
+              </div>
+            ))}
+          </div>
+        ) : error && !hasLoaded ? (
+          <div className="p-8 text-center space-y-2.5">
+            <p className="text-sm font-medium text-rose-300">Could not load trade journal</p>
+            <p className="text-xs text-slate-400">{error}</p>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="h-8 px-3.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold text-xs cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
         ) : entries.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <BookOpen className="h-6 w-6 text-slate-600 mx-auto" />
@@ -547,7 +582,9 @@ export function JournalView() {
                 {entries.map((entry) => (
                   <tr key={entry.id} className="hover:bg-white/[0.02]">
                     <td className="py-2.5 px-4">
-                      <div className="font-semibold text-slate-100">{entry.symbol}</div>
+                      <div className="font-semibold text-slate-100" title={entry.symbol}>
+                        {formatDisplaySymbol(entry.symbol)}
+                      </div>
                       <div
                         className="text-[11px] text-slate-500"
                         title={fmtTimestamp(entry.closedAt ?? entry.openedAt)}

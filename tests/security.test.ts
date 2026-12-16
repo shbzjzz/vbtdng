@@ -1095,3 +1095,82 @@ test("P0-2: same-device re-login deduplicates sessions, idle sessions expire, se
     await cleanup();
   }
 });
+
+test("Simplified-UI #22 & Notification Trade: omit passwordHashFormat from users, mask telegramChatId as write-only, and enrich signal notifications with tradeSetup", async () => {
+  const { baseUrl, db, cleanup } = await setupIsolatedServer();
+  try {
+    const reg = await callApi(baseUrl, "/api/auth/login", {
+      method: "POST",
+      body: { mode: "register", username: "secowner22", password: "StrongPassword123!" },
+    });
+    assert.equal(reg.status, 201);
+    const cookie = extractSessionCookie(reg.cookies);
+
+    // 1. /api/auth/users must NOT leak passwordHashFormat or internal hash algorithm names
+    const usersRes = await callApi(baseUrl, "/api/auth/users", { cookie });
+    assert.equal(usersRes.status, 200);
+    assert.equal(usersRes.body.users.length, 1);
+    assert.equal("passwordHashFormat" in usersRes.body.users[0], false);
+    assert.doesNotMatch(JSON.stringify(usersRes.body.users), /passwordHashFormat|pbkdf2/i);
+
+    // 2. Notification preferences: telegramChatId is write-only, never returned in plaintext
+    const prefsInit = await callApi(baseUrl, "/api/notifications/preferences", { cookie });
+    assert.equal(prefsInit.status, 200);
+    assert.equal(prefsInit.body.preferences.telegramChatIdConfigured, false);
+    assert.equal("telegramChatId" in prefsInit.body.preferences, false);
+
+    const prefsSave = await callApi(baseUrl, "/api/notifications/preferences", {
+      method: "PUT",
+      cookie,
+      body: { telegramEnabled: true, telegramChatId: "9988776655" },
+    });
+    assert.equal(prefsSave.status, 200);
+    assert.equal(prefsSave.body.preferences.telegramChatIdConfigured, true);
+    assert.equal("telegramChatId" in prefsSave.body.preferences, false);
+    assert.doesNotMatch(JSON.stringify(prefsSave.body), /9988776655/);
+
+    const prefsReload = await callApi(baseUrl, "/api/notifications/preferences", { cookie });
+    assert.equal(prefsReload.status, 200);
+    assert.equal(prefsReload.body.preferences.telegramChatIdConfigured, true);
+    assert.doesNotMatch(JSON.stringify(prefsReload.body), /9988776655/);
+
+    const prefsClear = await callApi(baseUrl, "/api/notifications/preferences", {
+      method: "PUT",
+      cookie,
+      body: { clearTelegramChatId: true },
+    });
+    assert.equal(prefsClear.status, 200);
+    assert.equal(prefsClear.body.preferences.telegramChatIdConfigured, false);
+
+    // 3. Notifications list enriches signal alert notifications with tradeSetup
+    const userId = reg.body.user.id as string;
+    await db
+      .prepare(
+        `INSERT INTO notifications (id, user_id, type, title, body, ref_id, read, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 0, ?)`,
+      )
+      .bind(
+        "notif_trade_1",
+        userId,
+        "signal",
+        "Grade A BUY EURUSD=X (4h)",
+        "Entry 1.1020 · SL 1.0970 · TP 1.1120",
+        Date.now(),
+      )
+      .run();
+
+    const notifs = await callApi(baseUrl, "/api/notifications", { cookie });
+    assert.equal(notifs.status, 200);
+    assert.equal(notifs.body.unread, 1);
+    const foundNotif = notifs.body.notifications.find((n: { id: string }) => n.id === "notif_trade_1");
+    assert.ok(foundNotif?.tradeSetup);
+    assert.equal(foundNotif.tradeSetup.symbol, "EURUSD=X");
+    assert.equal(foundNotif.tradeSetup.side, "buy");
+    assert.equal(foundNotif.tradeSetup.entry, 1.102);
+    assert.equal(foundNotif.tradeSetup.stopLoss, 1.097);
+    assert.equal(foundNotif.tradeSetup.takeProfit, 1.112);
+  } finally {
+    await cleanup();
+  }
+});
+

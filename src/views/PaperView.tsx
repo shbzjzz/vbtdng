@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CandlestickChart as ChartIcon,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   Edit3,
   ExternalLink,
@@ -27,14 +29,16 @@ import {
   isFxSymbol,
 } from '../lib/api';
 import {
+  clearPersistedTicketDraft,
   computeDefaultOrderSize,
   computeOrderCostBreakdown,
-  evaluateOrderReadiness,
   fmtInputPrice,
   fmtInputQty,
-  loadPersistedTicketState,
+  formatDisplaySymbol,
+  loadPersistedTicketWithMeta,
   savePersistedTicketState,
   validateRiskPct,
+  validateTicketFields,
 } from '../lib/ticket';
 import {
   emitNotificationsChanged,
@@ -92,7 +96,11 @@ export function PaperView({
   onClearPrefill,
   onOpenDeepSymbol,
 }: PaperViewProps) {
-  const initialTicket = useMemo(() => loadPersistedTicketState(selectedAccountId), []);
+  const initialTicketResult = useMemo(() => loadPersistedTicketWithMeta(selectedAccountId), []);
+  const initialTicket = initialTicketResult?.state ?? null;
+  const [restoredDraftAt, setRestoredDraftAt] = useState<number | null>(
+    initialTicketResult?.restoredDraftAt ?? null,
+  );
   const [symbol, setSymbol] = useState(initialTicket?.symbol || 'EURUSD=X');
   const [searchInput, setSearchInput] = useState('');
   const [searchResults, setSearchResults] = useState<
@@ -109,9 +117,11 @@ export function PaperView({
     stopLoss?: number;
     takeProfit?: number;
   } | null>(null);
+  const [ticketLevelsTouched, setTicketLevelsTouched] = useState(false);
 
   const [accounts, setAccounts] = useState<PaperAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [accountsError, setAccountsError] = useState('');
   const [ordersLoaded, setOrdersLoaded] = useState(false);
   const [brokerProfiles, setBrokerProfiles] = useState<PaperBrokerProfile[]>([]);
   const [activeBroker, setActiveBroker] = useState<PaperBrokerProfile | null>(null);
@@ -129,7 +139,10 @@ export function PaperView({
   const [inlineTpVal, setInlineTpVal] = useState('');
   const [savingInlineProt, setSavingInlineProt] = useState(false);
 
-  // Order ticket state (persisted per account)
+  // Order ticket state (persisted per account with session & TTL draft safety)
+  const [orderSide, setOrderSide] = useState<'buy' | 'sell'>(
+    initialTicket?.orderSide === 'sell' ? 'sell' : 'buy',
+  );
   const [orderType, setOrderType] = useState<'market' | 'limit' | 'stop_market' | 'stop_limit'>(
     initialTicket?.orderType || 'market',
   );
@@ -150,6 +163,8 @@ export function PaperView({
   const [note, setNote] = useState('');
   const [showNote, setShowNote] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
+  const [showBrokerOptions, setShowBrokerOptions] = useState(false);
+  const [showTicketAdvanced, setShowTicketAdvanced] = useState(false);
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<{
     side: 'buy' | 'sell';
@@ -242,6 +257,7 @@ export function PaperView({
   };
 
   const loadAccounts = async (preferredId?: string) => {
+    setAccountsError('');
     try {
       const res = await api.listPaperAccounts();
       const list = res.accounts || [];
@@ -272,15 +288,38 @@ export function PaperView({
           setAccounts((prev) =>
             prev.map((a) => (a.id === detail.account.id ? detail.account : a)),
           );
+        } else {
+          setOrdersLoaded(true);
         }
         if (nav) setNavSeries(nav.history || []);
+      } else {
+        setOrdersLoaded(true);
       }
-    } catch {
-      // keep existing selectedAccountId on transient network failure; never silently reset to Main
-    } finally {
       setAccountsLoaded(true);
-      setOrdersLoaded(true);
+    } catch (err) {
+      // Keep existing selectedAccountId on failure; never silently default to empty or Main
+      setAccountsError(err instanceof Error ? err.message : 'Failed to load paper accounts');
     }
+  };
+
+  const handleClearDraft = () => {
+    setOrderType('market');
+    setOrderSide('buy');
+    setStopLoss('');
+    setTakeProfit('');
+    setLimitPrice('');
+    setStopPrice('');
+    setTrailingStopPct('');
+    setNote('');
+    setRestoredDraftAt(null);
+    setTicketLevelsTouched(true);
+    setOverlayLevels(null);
+    setSizingPreview(null);
+    clearPersistedTicketDraft(activeAccount?.id || selectedAccountId, {
+      symbol,
+      timeframe,
+      riskPctInput,
+    });
   };
 
   const handleSwitchAccount = (nextId: string) => {
@@ -290,10 +329,13 @@ export function PaperView({
     setOrdersLoaded(false);
     setNavSeries([]);
     onSelectAccountId(nextId);
-    const saved = loadPersistedTicketState(nextId);
+    const loaded = loadPersistedTicketWithMeta(nextId);
+    const saved = loaded?.state ?? null;
+    setRestoredDraftAt(loaded?.restoredDraftAt ?? null);
     if (saved) {
       if (saved.symbol) setSymbol(saved.symbol);
       if (saved.timeframe) setTimeframe(saved.timeframe);
+      if (saved.orderSide === 'buy' || saved.orderSide === 'sell') setOrderSide(saved.orderSide);
       if (saved.orderType) setOrderType(saved.orderType);
       if (saved.lots) setLots(saved.lots);
       if (saved.unitsQty) setUnitsQty(saved.unitsQty);
@@ -365,14 +407,20 @@ export function PaperView({
     if (!prefill) return;
     prefillSymbolRef.current = prefill.symbol;
     setSymbol(prefill.symbol);
+    setRestoredDraftAt(null);
+    setTicketLevelsTouched(true);
     setOverlayLevels({
       entry: prefill.entry,
       stopLoss: prefill.stopLoss,
       takeProfit: prefill.takeProfit,
     });
-    if (prefill.entry != null) setLimitPrice(fmtInputPrice(prefill.entry, prefill.symbol));
-    if (prefill.stopLoss != null) setStopLoss(fmtInputPrice(prefill.stopLoss, prefill.symbol));
-    if (prefill.takeProfit != null) setTakeProfit(fmtInputPrice(prefill.takeProfit, prefill.symbol));
+    if (prefill.side === 'buy' || prefill.side === 'sell') {
+      setOrderSide(prefill.side);
+    }
+    setLimitPrice(prefill.entry != null ? fmtInputPrice(prefill.entry, prefill.symbol) : '');
+    setStopPrice('');
+    setStopLoss(prefill.stopLoss != null ? fmtInputPrice(prefill.stopLoss, prefill.symbol) : '');
+    setTakeProfit(prefill.takeProfit != null ? fmtInputPrice(prefill.takeProfit, prefill.symbol) : '');
     if (prefill.note) {
       setNote(prefill.note);
       setShowNote(true);
@@ -397,6 +445,7 @@ export function PaperView({
     savePersistedTicketState(accountKey, {
       symbol,
       timeframe,
+      orderSide,
       orderType,
       lots,
       unitsQty,
@@ -413,6 +462,7 @@ export function PaperView({
     selectedAccountId,
     symbol,
     timeframe,
+    orderSide,
     orderType,
     lots,
     unitsQty,
@@ -539,17 +589,68 @@ export function PaperView({
     };
   }, [quote, symbol, fx, effectiveBroker, computedQty]);
 
-  // Keep chart Entry / SL / TP lines synced to open position when viewing its symbol (unless prefill active)
-  useEffect(() => {
-    if (prefillSymbolRef.current === symbol) return;
-    if (!currentSymbolPosition) return;
-    const prot = getPositionProtection(currentSymbolPosition.symbol);
-    setOverlayLevels({
-      entry: currentSymbolPosition.avgCost,
-      stopLoss: prot.sl?.triggerPrice,
-      takeProfit: prot.tp?.triggerPrice,
-    });
-  }, [currentSymbolPosition?.symbol, currentSymbolPosition?.avgCost, activeAccount?.protectiveOrders]);
+  // Keep chart Entry / SL / TP lines strictly synchronized with live ticket values (or open position before edits)
+  const effectiveChartLevels = useMemo(() => {
+    const slNum = stopLoss.trim() ? Number(stopLoss) : NaN;
+    const tpNum = takeProfit.trim() ? Number(takeProfit) : NaN;
+    const limNum = limitPrice.trim() ? Number(limitPrice) : NaN;
+    const stpNum = stopPrice.trim() ? Number(stopPrice) : NaN;
+    const validSl = Number.isFinite(slNum) && slNum > 0 ? slNum : undefined;
+    const validTp = Number.isFinite(tpNum) && tpNum > 0 ? tpNum : undefined;
+    const ticketEntry =
+      orderType === 'limit' || orderType === 'stop_limit'
+        ? Number.isFinite(limNum) && limNum > 0
+          ? limNum
+          : undefined
+        : orderType === 'stop_market'
+          ? Number.isFinite(stpNum) && stpNum > 0
+            ? stpNum
+            : undefined
+          : quote?.price && quote.price > 0
+            ? quote.price
+            : undefined;
+
+    const hasTicketValues =
+      validSl != null ||
+      validTp != null ||
+      (orderType !== 'market' && ticketEntry != null);
+
+    if (hasTicketValues) {
+      return {
+        entry: ticketEntry,
+        stopLoss: validSl,
+        takeProfit: validTp,
+      };
+    }
+
+    if (ticketLevelsTouched) {
+      return null;
+    }
+
+    if (overlayLevels) return overlayLevels;
+
+    if (currentSymbolPosition) {
+      const prot = getPositionProtection(currentSymbolPosition.symbol);
+      return {
+        entry: currentSymbolPosition.avgCost,
+        stopLoss: prot.sl?.triggerPrice,
+        takeProfit: prot.tp?.triggerPrice,
+      };
+    }
+
+    return null;
+  }, [
+    stopLoss,
+    takeProfit,
+    limitPrice,
+    stopPrice,
+    orderType,
+    quote?.price,
+    ticketLevelsTouched,
+    overlayLevels,
+    currentSymbolPosition,
+    activeAccount?.protectiveOrders,
+  ]);
 
   const handleSaveInlineProtection = async (sym: string) => {
     if (!activeAccount || savingInlineProt) return;
@@ -575,7 +676,7 @@ export function PaperView({
         setAccounts((prev) => prev.map((a) => (a.id === res.account.id ? res.account : a)));
       }
       setInlineEditSym(null);
-      notify(`Updated SL/TP for ${sym}.`, true);
+      notify(`Updated SL/TP for ${formatDisplaySymbol(sym)}.`, true);
       await loadAccounts(activeAccount.id);
       emitPortfolioChanged();
     } catch (err) {
@@ -589,6 +690,9 @@ export function PaperView({
     prefillSymbolRef.current = null;
     setSymbol(nextSym);
     setOverlayLevels(null);
+    setTicketLevelsTouched(false);
+    setRestoredDraftAt(null);
+    setOrderType('market');
     setLimitPrice('');
     setStopPrice('');
     setStopLoss('');
@@ -596,6 +700,11 @@ export function PaperView({
     setTrailingStopPct('');
     setSizingPreview(null);
     setUnitsQtyManual(false);
+    clearPersistedTicketDraft(activeAccount?.id || selectedAccountId, {
+      symbol: nextSym,
+      timeframe,
+      riskPctInput,
+    });
   };
 
   const handleSearch = async (e: FormEvent) => {
@@ -809,11 +918,25 @@ export function PaperView({
       if (res.ok !== false) {
         setAllowUnprotected(false);
         setUnprotectedConfirmText('');
+        // Expire draft cleanly after order submission so stale levels never persist
+        setRestoredDraftAt(null);
+        setOrderType('market');
+        setStopLoss('');
+        setTakeProfit('');
+        setLimitPrice('');
+        setStopPrice('');
+        setTrailingStopPct('');
+        setTicketLevelsTouched(false);
+        clearPersistedTicketDraft(req.accountId, {
+          symbol: req.symbol,
+          timeframe,
+          riskPctInput,
+        });
       }
       const warnSuffix =
         res.warnings && res.warnings.length > 0 ? ` · Note: ${res.warnings[0]}` : '';
       notify(
-        `${res.message || `${req.side.toUpperCase()} ${req.symbol} submitted on ${req.accountName}.`}${warnSuffix}`,
+        `${res.message || `${req.side.toUpperCase()} ${formatDisplaySymbol(req.symbol)} submitted on ${req.accountName}.`}${warnSuffix}`,
         res.ok !== false,
       );
       await loadAccounts(req.accountId);
@@ -1104,34 +1227,34 @@ export function PaperView({
   }, [navSeries]);
 
   return (
-    <div className="max-w-7xl mx-auto p-4 sm:p-6 pb-8 space-y-4">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 pb-10 space-y-4">
       {/* Top Selection Tab Area for Paper (Charts | Portfolio) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 pb-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-3">
         <div
           role="tablist"
           aria-label="Paper workspace views"
-          className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#11161D] border border-white/10"
+          className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#121821] border border-white/[0.07]"
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'charts'}
             onClick={() => onChangeTab('charts')}
-            className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+            className={`min-h-[36px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'charts'
                 ? 'bg-emerald-500 text-slate-950'
                 : 'text-slate-300 hover:text-slate-50'
             }`}
           >
             <ChartIcon className="h-4 w-4" />
-            <span>Charts &amp; Ticket</span>
+            <span>Chart &amp; Trade</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'portfolio'}
             onClick={() => onChangeTab('portfolio')}
-            className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+            className={`min-h-[36px] px-4 rounded-lg text-xs font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               activeTab === 'portfolio'
                 ? 'bg-emerald-500 text-slate-950'
                 : 'text-slate-300 hover:text-slate-50'
@@ -1139,7 +1262,7 @@ export function PaperView({
           >
             <Wallet className="h-4 w-4" />
             <span>
-              Portfolio
+              Positions
               {accountsLoaded && activeAccount?.positions.length
                 ? ` (${activeAccount.positions.length})`
                 : ''}
@@ -1147,7 +1270,12 @@ export function PaperView({
           </button>
         </div>
 
-        {activeAccount && (
+        {!accountsLoaded && !accountsError ? (
+          <div className="flex items-center gap-3 text-xs animate-pulse" aria-label="Loading account metrics">
+            <div className="h-4 w-24 rounded bg-white/[0.08]" />
+            <div className="h-4 w-20 rounded bg-white/[0.06]" />
+          </div>
+        ) : activeAccount ? (
           <div className="flex flex-wrap items-center gap-4 text-xs font-mono-num">
             <div>
               <span className="text-slate-500">Equity </span>
@@ -1172,8 +1300,24 @@ export function PaperView({
               </div>
             )}
           </div>
-        )}
+        ) : null}
       </div>
+
+      {accountsError && (
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/12 border border-rose-500/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200"
+        >
+          <span>Could not load paper accounts: {accountsError}</span>
+          <button
+            type="button"
+            onClick={() => void loadAccounts(selectedAccountId)}
+            className="h-7 px-3 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {feedback && (
         <div
@@ -1270,7 +1414,9 @@ export function PaperView({
             <div className="lg:col-span-8 rounded-xl bg-[#11161D] border border-white/8 p-3.5 sm:p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-baseline gap-2.5">
-                  <h2 className="text-base sm:text-lg font-semibold text-slate-50">{symbol}</h2>
+                  <h2 className="text-base sm:text-lg font-semibold text-slate-50" title={symbol}>
+                    {formatDisplaySymbol(symbol)}
+                  </h2>
                   <span className="font-mono-num text-lg sm:text-xl font-bold text-slate-100">
                     {quote ? fmtPrice(quote.price, symbol) : barsLoading ? 'Loading…' : '—'}
                   </span>
@@ -1348,7 +1494,7 @@ export function PaperView({
               <CandlestickChart
                 symbol={symbol}
                 bars={bars}
-                levels={overlayLevels}
+                levels={effectiveChartLevels}
                 loading={barsLoading}
                 timeframe={timeframe}
                 timeframes={TIMEFRAMES}
@@ -1357,17 +1503,26 @@ export function PaperView({
                 changePct={quote?.changePct ?? null}
               />
 
-              {overlayLevels && (
+              {effectiveChartLevels && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 pt-1">
                   <div className="font-mono-num">
-                    Levels: Entry {fmtPrice(overlayLevels.entry, symbol)} · SL{' '}
-                    <span className="text-rose-400">{fmtPrice(overlayLevels.stopLoss, symbol)}</span>{' '}
+                    Levels: Entry {effectiveChartLevels.entry != null ? fmtPrice(effectiveChartLevels.entry, symbol) : '—'} · SL{' '}
+                    <span className="text-rose-400">
+                      {effectiveChartLevels.stopLoss != null ? fmtPrice(effectiveChartLevels.stopLoss, symbol) : '—'}
+                    </span>{' '}
                     · TP{' '}
-                    <span className="text-emerald-400">{fmtPrice(overlayLevels.takeProfit, symbol)}</span>
+                    <span className="text-emerald-400">
+                      {effectiveChartLevels.takeProfit != null ? fmtPrice(effectiveChartLevels.takeProfit, symbol) : '—'}
+                    </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setOverlayLevels(null)}
+                    onClick={() => {
+                      setStopLoss('');
+                      setTakeProfit('');
+                      setOverlayLevels(null);
+                      setTicketLevelsTouched(true);
+                    }}
                     className="text-slate-400 hover:text-slate-200 cursor-pointer"
                   >
                     Clear lines
@@ -1376,545 +1531,604 @@ export function PaperView({
               )}
             </div>
 
-            {/* Order Ticket Column */}
-            <div className="lg:col-span-4 rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-100">MT5 Paper Ticket</h3>
-                  <div className="text-[11px] text-emerald-300 font-medium">
-                    {!accountsLoaded
-                      ? 'Loading account...'
-                      : activeAccount
-                        ? `Account: ${activeAccount.name}`
-                        : 'No paper account'}
-                  </div>
-                </div>
-                <select
-                  aria-label="Target paper account"
-                  disabled={!accountsLoaded || accounts.length === 0}
-                  value={activeAccount?.id || ''}
-                  onChange={(e) => handleSwitchAccount(e.target.value)}
-                  className="h-8 px-2 rounded-lg bg-[#0A0D12] border border-emerald-500/35 text-xs text-slate-100 max-w-[175px]"
-                >
-                  {!accountsLoaded ? (
-                    <option value="">Loading accounts...</option>
-                  ) : accounts.length === 0 ? (
-                    <option value="">No accounts</option>
-                  ) : (
-                    accounts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name} ({fmtMoney(a.equity ?? a.nav)})
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Broker Profile Selector (Fees, Spreads, Leverage, Bonus) */}
-              {brokerProfiles.length > 0 && (
-                <div className="rounded-lg bg-[#0A0D12] border border-white/10 p-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                      Broker Terms
-                    </span>
-                    {effectiveBroker && (
-                      <span className="text-[10px] font-mono-num text-emerald-300">
-                        1:{effectiveBroker.fxLeverage}
-                        {effectiveBroker.depositBonusPct > 0
-                          ? ` · +${effectiveBroker.depositBonusPct}% Bonus`
-                          : ''}
-                      </span>
-                    )}
-                  </div>
-                  <select
-                    aria-label="Broker simulation profile"
-                    disabled={switchingBroker}
-                    value={effectiveBroker?.id || ''}
-                    onChange={(e) => void handleSelectBroker(e.target.value)}
-                    className="w-full h-8 px-2 rounded-md bg-[#11161D] border border-white/12 text-xs text-slate-100"
-                  >
-                    {brokerProfiles.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                        {b.depositBonusPct > 0 ? ` (+${b.depositBonusPct}% Bonus)` : ''}
-                      </option>
-                    ))}
-                  </select>
-                  {effectiveBroker && (
-                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono-num text-slate-400">
-                      <span>
-                        Comm:{' '}
-                        <strong className="text-slate-200">
-                          {effectiveBroker.commissionPerLotPerSideUsd > 0
-                            ? `$${(effectiveBroker.commissionPerLotPerSideUsd * 2).toFixed(0)}/lot`
-                            : effectiveBroker.feeBps > 0
-                              ? `${effectiveBroker.feeBps} bps`
-                              : '$0'}
-                        </strong>
-                      </span>
-                      <span>
-                        SO: <strong className="text-slate-200">{effectiveBroker.stopOutPct}%</strong>
-                      </span>
-                      <span>
-                        Spread:{' '}
-                        <strong className="text-slate-200">
-                          {mt5QuoteInfo ? `${mt5QuoteInfo.spreadBps.toFixed(1)}bp` : '—'}
-                        </strong>
-                      </span>
+            {/* Order Ticket Column — Streamlined with pre-submit inline validation */}
+            {(() => {
+              const ticketValidation = validateTicketFields({
+                accountsLoaded,
+                hasAccount: activeAccount != null,
+                symbol,
+                quote,
+                barsLoading,
+                orderSide,
+                orderType,
+                qty: computedQty,
+                limitPrice,
+                stopPrice,
+                stopLoss,
+                takeProfit,
+                trailingStopPct,
+                riskPctInput,
+                riskMode,
+                unprotectedConfirmed,
+                submitting: submittingOrder,
+                requireProtection: !unprotectedConfirmed,
+              });
+              const buyDisabled = !ticketValidation.buyReady || orderSide !== 'buy';
+              const sellDisabled = !ticketValidation.sellReady || orderSide !== 'sell';
+              return (
+                <div className="lg:col-span-4 rounded-xl bg-[#121821] border border-white/[0.07] p-4 space-y-3.5">
+                  {/* Compact Account Header */}
+                  <div className="space-y-1.5 pb-3 border-b border-white/[0.06]">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-slate-100 whitespace-nowrap">Place Order</h3>
+                      <select
+                        aria-label="Target paper account"
+                        disabled={!accountsLoaded || accounts.length === 0}
+                        value={activeAccount?.id || ''}
+                        onChange={(e) => handleSwitchAccount(e.target.value)}
+                        className="h-8 px-2.5 rounded-lg bg-[#0B0F15] border border-white/12 text-xs text-slate-100 max-w-[190px]"
+                      >
+                        {!accountsLoaded ? (
+                          <option value="">{accountsError ? 'Account load failed' : 'Loading accounts...'}</option>
+                        ) : accounts.length === 0 ? (
+                          <option value="">No accounts</option>
+                        ) : (
+                          accounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.name} ({fmtMoney(a.equity ?? a.nav)})
+                            </option>
+                          ))
+                        )}
+                      </select>
                     </div>
-                  )}
-                </div>
-              )}
+                    {!accountsLoaded && !accountsError ? (
+                      <div className="h-3.5 w-36 rounded bg-white/[0.06] animate-pulse" />
+                    ) : activeAccount ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                        <span>
+                          {activeAccount.name}
+                          {(activeAccount.creditBonus ?? 0) > 0 && (
+                            <span className="text-sky-300 font-mono-num ml-1.5">
+                              +{fmtMoney(activeAccount.creditBonus)} bonus
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono-num">
+                          Free <strong className="text-emerald-300 font-medium">{fmtMoney(activeAccount.freeMargin ?? activeAccount.cash)}</strong>
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
 
-              {activeAccount && (
-                <div className="rounded-lg bg-emerald-500/8 border border-emerald-500/25 px-3 py-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono-num">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400 font-sans">Equity</span>
-                    <span className="text-slate-100 font-semibold">
-                      {fmtMoney(activeAccount.equity ?? activeAccount.nav)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400 font-sans">Free Mgn</span>
-                    <span className="text-emerald-300">
-                      {fmtMoney(activeAccount.freeMargin ?? activeAccount.cash)}
-                    </span>
-                  </div>
-                  {(activeAccount.creditBonus ?? 0) > 0 && (
-                    <div className="col-span-2 flex justify-between border-t border-white/8 pt-1 text-[10px]">
-                      <span className="text-sky-300 font-sans">
-                        Broker Credit Bonus ({effectiveBroker?.depositBonusPct ?? 0}%)
+                  {restoredDraftAt != null && (
+                    <div
+                      role="status"
+                      className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200"
+                    >
+                      <span className="min-w-0">
+                        Restored draft from{' '}
+                        <strong className="font-mono-num">{fmtTimestamp(restoredDraftAt)}</strong>
                       </span>
-                      <span className="text-sky-300 font-semibold">
-                        +{fmtMoney(activeAccount.creditBonus)}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {mt5QuoteInfo && (
-                <div className="rounded-lg bg-[#0A0D12] border border-white/8 px-3 py-2 space-y-1 text-[11px] font-mono-num">
-                  <div className="flex items-center justify-between">
-                    <span className="text-rose-400">
-                      Bid {fmtPrice(mt5QuoteInfo.bid, symbol)}
-                    </span>
-                    <span className="text-[10px] text-slate-500">
-                      Spd {mt5QuoteInfo.spreadBps.toFixed(1)}bp
-                    </span>
-                    <span className="text-emerald-400">
-                      Ask {fmtPrice(mt5QuoteInfo.ask, symbol)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-[10px] text-slate-400 border-t border-white/6 pt-1">
-                    <span>
-                      Est. Margin:{' '}
-                      <strong className="text-slate-200">{fmtMoney(mt5QuoteInfo.reqMarginUsd)}</strong>{' '}
-                      (1:{mt5QuoteInfo.lev})
-                    </span>
-                    <span>
-                      Fee: <strong className="text-slate-200">{fmtMoney(mt5QuoteInfo.estFeeUsd)}</strong>
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {quote?.stale && (
-                <div className="rounded-lg bg-rose-500/12 border border-rose-500/35 px-3 py-2 text-[11px] text-rose-200 flex items-start gap-2">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-400" />
-                  <span>
-                    Stale quote — do not trade ({quote.staleReason || 'fallback price'}). Market orders are disabled until live quote recovers.
-                  </span>
-                </div>
-              )}
-
-              {quote?.marketOpen === false && (
-                <div className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-3 py-2 text-[11px] text-amber-200 flex items-start gap-2">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-400" />
-                  <span>
-                    Market is currently closed. Market orders are blocked; pending limit/stop orders will queue until session open.
-                  </span>
-                </div>
-              )}
-
-              <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#0A0D12] border border-white/8">
-                {(
-                  [
-                    { id: 'market', label: 'Market' },
-                    { id: 'limit', label: 'Limit' },
-                    { id: 'stop_market', label: 'Stop' },
-                    { id: 'stop_limit', label: 'Stop-Lim' },
-                  ] as const
-                ).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setOrderType(t.id)}
-                    className={`h-8 rounded-md text-[11px] font-medium cursor-pointer ${
-                      orderType === t.id ? 'bg-[#171E27] text-slate-50' : 'text-slate-400'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
-                  <span>{fx ? 'Volume (Lots)' : 'Quantity (Units)'}</span>
-                  <span className="font-mono-num text-slate-300">
-                    {fmtQty(computedQty, symbol)} units
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-1.5 mb-2">
-                  {(fx ? FX_LOTS : UNIT_PRESETS).map((preset) => {
-                    const currentVal = fx ? Number(lots) : Number(unitsQty);
-                    const isSelected = currentVal === preset;
-                    return (
                       <button
-                        key={preset}
+                        type="button"
+                        onClick={handleClearDraft}
+                        className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 font-semibold text-[11px] shrink-0 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+
+                  {quote?.stale && (
+                    <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-200 flex items-start gap-2">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-400" />
+                      <span>
+                        Stale quote — market orders paused until live quote recovers.
+                      </span>
+                    </div>
+                  )}
+
+                  {quote?.marketOpen === false && (
+                    <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-xs text-amber-200 flex items-start gap-2">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-400" />
+                      <span>
+                        Market closed — use Limit or Stop to queue an order for open.
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Direction Selector (Buy / Sell) */}
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0B0F15] border border-white/[0.07]">
+                    <button
+                      type="button"
+                      onClick={() => setOrderSide('buy')}
+                      aria-pressed={orderSide === 'buy'}
+                      className={`h-8 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                        orderSide === 'buy'
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      }`}
+                    >
+                      Buy / Long
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOrderSide('sell')}
+                      aria-pressed={orderSide === 'sell'}
+                      className={`h-8 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                        orderSide === 'sell'
+                          ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                      }`}
+                    >
+                      Sell / Short
+                    </button>
+                  </div>
+
+                  {/* Order Type Selector */}
+                  <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#0B0F15] border border-white/[0.07]">
+                    {(
+                      [
+                        { id: 'market', label: 'Market' },
+                        { id: 'limit', label: 'Limit' },
+                        { id: 'stop_market', label: 'Stop' },
+                        { id: 'stop_limit', label: 'Stop-Lim' },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
                         type="button"
                         onClick={() => {
-                          if (fx) {
-                            setLots(preset.toFixed(2));
-                          } else {
-                            setUnitsQty(fmtInputQty(preset, symbol));
-                            setUnitsQtyManual(true);
-                          }
+                          setOrderType(t.id);
+                          setRestoredDraftAt(null);
+                          setTicketLevelsTouched(true);
                         }}
-                        className={`px-2.5 py-1 rounded-md font-mono-num text-xs border cursor-pointer ${
-                          isSelected
-                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
-                            : 'bg-[#0A0D12] border-white/10 text-slate-400 hover:text-slate-200'
+                        className={`h-8 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                          orderType === t.id ? 'bg-[#1B2432] text-slate-50' : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        {fx ? preset.toFixed(2) : preset}
+                        {t.label}
                       </button>
-                    );
-                  })}
-                </div>
-                <input
-                  type="number"
-                  step="any"
-                  min="0.0001"
-                  value={fx ? lots : unitsQty}
-                  onChange={(e) => {
-                    if (fx) {
-                      setLots(e.target.value);
-                    } else {
-                      setUnitsQty(e.target.value);
-                      setUnitsQtyManual(true);
-                    }
-                  }}
-                  onBlur={() => {
-                    if (fx) {
-                      const n = Number(lots);
-                      if (Number.isFinite(n) && n > 0) setLots(fmtInputQty(n, symbol));
-                    } else {
-                      const n = Number(unitsQty);
-                      if (Number.isFinite(n) && n > 0) setUnitsQty(fmtInputQty(n, symbol));
-                    }
-                  }}
-                  className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 font-mono-num text-sm text-slate-100"
-                />
-              </div>
-
-              {(orderType === 'stop_market' || orderType === 'stop_limit') && (
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Stop Trigger Price
-                  </label>
-                  <input
-                    type="number"
-                    step="any"
-                    value={stopPrice}
-                    onChange={(e) => setStopPrice(e.target.value)}
-                    placeholder="Breakout / breakdown trigger"
-                    className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 font-mono-num text-sm text-slate-100"
-                  />
-                </div>
-              )}
-
-              {(orderType === 'limit' || orderType === 'stop_limit') && (
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Limit Price</label>
-                  <input
-                    type="number"
-                    step="any"
-                    value={limitPrice}
-                    onChange={(e) => setLimitPrice(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg bg-[#0A0D12] border border-white/12 font-mono-num text-sm text-slate-100"
-                  />
-                </div>
-              )}
-
-              {/* Protective SL / TP / Trailing Stop (Optional in MT5 Free Mode) */}
-              <div className="space-y-2">
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      Stop Loss {riskMode === 'strict' ? '*' : ''}
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={stopLoss}
-                      onChange={(e) => setStopLoss(e.target.value)}
-                      onBlur={() => {
-                        const n = Number(stopLoss);
-                        if (stopLoss.trim() && Number.isFinite(n) && n > 0) {
-                          setStopLoss(fmtInputPrice(n, symbol));
-                        }
-                      }}
-                      placeholder={riskMode === 'strict' ? 'Required' : 'Optional'}
-                      className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 font-mono-num text-xs text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      Take Profit {riskMode === 'strict' ? '*' : ''}
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={takeProfit}
-                      onChange={(e) => setTakeProfit(e.target.value)}
-                      onBlur={() => {
-                        const n = Number(takeProfit);
-                        if (takeProfit.trim() && Number.isFinite(n) && n > 0) {
-                          setTakeProfit(fmtInputPrice(n, symbol));
-                        }
-                      }}
-                      placeholder={riskMode === 'strict' ? 'Required' : 'Optional'}
-                      className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 font-mono-num text-xs text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Trail %</label>
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={trailingStopPct}
-                      onChange={(e) => setTrailingStopPct(e.target.value)}
-                      placeholder="e.g. 1.5"
-                      className="w-full h-9 px-2.5 rounded-lg bg-[#0A0D12] border border-white/12 font-mono-num text-xs text-slate-100"
-                    />
-                  </div>
-                </div>
-                {orderType !== 'market' && (
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                    <span>Order Expiry</span>
-                    <div className="flex items-center gap-1">
-                      {(['GTC', '24H', '7D'] as const).map((tif) => (
-                        <button
-                          key={tif}
-                          type="button"
-                          onClick={() => setOrderExpiry(tif)}
-                          className={`px-2 py-0.5 rounded border font-mono-num cursor-pointer ${
-                            orderExpiry === tif
-                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                              : 'bg-[#0A0D12] border-white/10 text-slate-400'
-                          }`}
-                        >
-                          {tif}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {riskMode === 'strict' && (
-                  <div className="space-y-1.5">
-                    <label className="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={allowUnprotected}
-                        onChange={(e) => {
-                          setAllowUnprotected(e.target.checked);
-                          if (!e.target.checked) setUnprotectedConfirmText('');
-                        }}
-                        className="accent-amber-500"
-                      />
-                      <span>Allow unprotected order (paper override)</span>
-                    </label>
-                    {allowUnprotected && (
-                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-2 space-y-1">
-                        <div className="text-[10px] text-amber-200">
-                          Type <strong className="font-mono-num">UNPROTECTED</strong> to confirm submitting without SL/TP:
-                        </div>
-                        <input
-                          value={unprotectedConfirmText}
-                          onChange={(e) => setUnprotectedConfirmText(e.target.value)}
-                          placeholder="Type UNPROTECTED"
-                          className="w-full h-8 px-2.5 rounded bg-[#0A0D12] border border-amber-500/40 font-mono-num text-xs text-amber-100 placeholder:text-slate-600"
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Risk-Based Auto-Sizing */}
-              {(() => {
-                const riskValidation = validateRiskPct(riskPctInput);
-                return (
-              <div className="rounded-lg bg-[#0A0D12] border border-white/8 p-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                    <Scale className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Risk %</span>
-                    <input
-                      type="number"
-                      step="any"
-                      min="0.1"
-                      max="10"
-                      aria-label="Risk percentage per trade"
-                      aria-invalid={!riskValidation.valid}
-                      value={riskPctInput}
-                      onChange={(e) => setRiskPctInput(e.target.value)}
-                      className={`w-16 h-7 px-2 rounded bg-[#11161D] border font-mono-num text-xs text-slate-100 ${
-                        riskValidation.valid ? 'border-white/12' : 'border-rose-500/60 text-rose-200'
-                      }`}
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    disabled={sizingBusy || !riskValidation.valid}
-                    onClick={() => void handleAutoSize()}
-                    className="h-7 px-2.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 disabled:opacity-50 text-emerald-300 text-[11px] font-medium cursor-pointer"
-                  >
-                    {sizingBusy ? 'Sizing...' : 'Auto-Size'}
-                  </button>
-                </div>
-                {!riskValidation.valid && riskValidation.error && (
-                  <div className="text-[11px] text-rose-400">{riskValidation.error}</div>
-                )}
-                {sizingPreview && (
-                  <div className="text-[11px] text-slate-400 font-mono-num space-y-0.5">
-                    <div className="flex justify-between">
-                      <span>Risk USD / Margin:</span>
-                      <span className="text-slate-200">
-                        {fmtMoney(sizingPreview.riskAmountUsd)} / {fmtMoney(sizingPreview.marginRequiredUsd)}
-                      </span>
-                    </div>
-                    {sizingPreview.exposurePctAfter != null && (
-                      <div className="flex justify-between">
-                        <span>Symbol Exposure After:</span>
-                        <span className={sizingPreview.exposurePctAfter > 25 ? 'text-amber-300' : 'text-slate-200'}>
-                          {sizingPreview.exposurePctAfter.toFixed(1)}%
-                        </span>
-                      </div>
-                    )}
-                    {sizingPreview.pipsToStop != null && (
-                      <div className="flex justify-between">
-                        <span>Stop / Pip Value:</span>
-                        <span className="text-slate-200">
-                          {sizingPreview.pipsToStop.toFixed(1)} pips ·{' '}
-                          {sizingPreview.pipValueUsdPerLot != null
-                            ? `${fmtMoney(sizingPreview.pipValueUsdPerLot)}/lot`
-                            : '—'}
-                        </span>
-                      </div>
-                    )}
-                    {sizingPreview.rrRatio != null && (
-                      <div className="flex justify-between">
-                        <span>R:R Ratio:</span>
-                        <span className="text-emerald-400">{sizingPreview.rrRatio.toFixed(2)}R</span>
-                      </div>
-                    )}
-                    {sizingPreview.appliedCaps && sizingPreview.appliedCaps.length > 0 && (
-                      <div className="text-amber-300 font-sans">
-                        Capped by: {sizingPreview.appliedCaps.join(', ')}
-                      </div>
-                    )}
-                    {sizingPreview.warnings.map((w, i) => (
-                      <div key={i} className="text-amber-400 font-sans">
-                        {w}
-                      </div>
                     ))}
                   </div>
-                )}
-              </div>
-                );
-              })()}
 
-              {showNote || note ? (
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Trade Note</label>
-                  <input
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder="Setup or execution rationale"
-                    className="w-full h-9 px-3 rounded-lg bg-[#0A0D12] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
-                  />
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowNote(true)}
-                  className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  + Add trade note
-                </button>
-              )}
+                  {/* Volume / Quantity */}
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
+                      <span>{fx ? 'Size (Lots)' : 'Quantity'}</span>
+                      <span className="font-mono-num text-slate-400 text-[11px]">
+                        {fmtQty(computedQty, symbol)} units
+                      </span>
+                    </div>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.0001"
+                      aria-label={fx ? 'Size (Lots)' : 'Quantity'}
+                      aria-invalid={Boolean(ticketValidation.qtyError)}
+                      value={fx ? lots : unitsQty}
+                      onChange={(e) => {
+                        setRestoredDraftAt(null);
+                        if (fx) {
+                          setLots(e.target.value);
+                        } else {
+                          setUnitsQty(e.target.value);
+                          setUnitsQtyManual(true);
+                        }
+                      }}
+                      onBlur={() => {
+                        if (fx) {
+                          const n = Number(lots);
+                          if (Number.isFinite(n) && n > 0) setLots(fmtInputQty(n, symbol));
+                        } else {
+                          const n = Number(unitsQty);
+                          if (Number.isFinite(n) && n > 0) setUnitsQty(fmtInputQty(n, symbol));
+                        }
+                      }}
+                      className={`w-full h-10 px-3 rounded-lg bg-[#0B0F15] border font-mono-num text-sm text-slate-100 ${
+                        ticketValidation.qtyError ? 'border-rose-500/70' : 'border-white/12'
+                      }`}
+                    />
+                    {ticketValidation.qtyError && (
+                      <div role="alert" className="text-[11px] text-rose-400 mt-1">
+                        {ticketValidation.qtyError}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                      {(fx ? FX_LOTS : UNIT_PRESETS).map((preset) => {
+                        const currentVal = fx ? Number(lots) : Number(unitsQty);
+                        const isSelected = currentVal === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              setRestoredDraftAt(null);
+                              if (fx) {
+                                setLots(preset.toFixed(2));
+                              } else {
+                                setUnitsQty(fmtInputQty(preset, symbol));
+                                setUnitsQtyManual(true);
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-md font-mono-num text-[11px] border cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                : 'bg-transparent border-white/10 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {fx ? preset.toFixed(2) : preset}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              {(() => {
-                const readiness = evaluateOrderReadiness({
-                  accountsLoaded,
-                  hasAccount: activeAccount != null,
-                  symbol,
-                  quote,
-                  barsLoading,
-                  orderType,
-                  qty: computedQty,
-                  limitPrice,
-                  stopPrice,
-                  stopLoss,
-                  takeProfit,
-                  trailingStopPct,
-                  riskPctInput,
-                  riskMode,
-                  unprotectedConfirmed,
-                  submitting: submittingOrder,
-                });
-                return (
-                  <div className="space-y-1.5 pt-1">
+                  {(orderType === 'stop_market' || orderType === 'stop_limit') && (
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Stop Trigger Price</label>
+                      <input
+                        type="number"
+                        step="any"
+                        aria-invalid={Boolean(ticketValidation.stopPriceError)}
+                        value={stopPrice}
+                        onChange={(e) => {
+                          setStopPrice(e.target.value);
+                          setRestoredDraftAt(null);
+                          setTicketLevelsTouched(true);
+                        }}
+                        placeholder="Price to trigger order"
+                        className={`w-full h-10 px-3 rounded-lg bg-[#0B0F15] border font-mono-num text-sm text-slate-100 ${
+                          ticketValidation.stopPriceError ? 'border-rose-500/70' : 'border-white/12'
+                        }`}
+                      />
+                      {ticketValidation.stopPriceError && (
+                        <div role="alert" className="text-[11px] text-rose-400 mt-1">
+                          {ticketValidation.stopPriceError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(orderType === 'limit' || orderType === 'stop_limit') && (
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Limit Price</label>
+                      <input
+                        type="number"
+                        step="any"
+                        aria-invalid={Boolean(ticketValidation.limitPriceError)}
+                        value={limitPrice}
+                        onChange={(e) => {
+                          setLimitPrice(e.target.value);
+                          setRestoredDraftAt(null);
+                          setTicketLevelsTouched(true);
+                        }}
+                        className={`w-full h-10 px-3 rounded-lg bg-[#0B0F15] border font-mono-num text-sm text-slate-100 ${
+                          ticketValidation.limitPriceError ? 'border-rose-500/70' : 'border-white/12'
+                        }`}
+                      />
+                      {ticketValidation.limitPriceError && (
+                        <div role="alert" className="text-[11px] text-rose-400 mt-1">
+                          {ticketValidation.limitPriceError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Clean 2-Column Stop Loss & Take Profit with Inline Pre-Submit Warnings */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        Stop Loss {!unprotectedConfirmed ? '*' : ''}
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        aria-label="Stop Loss"
+                        aria-invalid={Boolean(ticketValidation.stopLossError)}
+                        value={stopLoss}
+                        onChange={(e) => {
+                          setStopLoss(e.target.value);
+                          setRestoredDraftAt(null);
+                          setTicketLevelsTouched(true);
+                        }}
+                        onBlur={() => {
+                          const n = Number(stopLoss);
+                          if (stopLoss.trim() && Number.isFinite(n) && n > 0) {
+                            setStopLoss(fmtInputPrice(n, symbol));
+                          }
+                        }}
+                        placeholder={orderSide === 'buy' ? '< entry' : '> entry'}
+                        className={`w-full h-9 px-2.5 rounded-lg bg-[#0B0F15] border font-mono-num text-xs text-slate-100 ${
+                          ticketValidation.stopLossError ? 'border-rose-500/70' : 'border-white/12'
+                        }`}
+                      />
+                      {ticketValidation.stopLossError && (
+                        <div role="alert" className="text-[11px] text-rose-400 mt-1 leading-snug">
+                          {ticketValidation.stopLossError}
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        Take Profit {!unprotectedConfirmed ? '*' : ''}
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        aria-label="Take Profit"
+                        aria-invalid={Boolean(ticketValidation.takeProfitError)}
+                        value={takeProfit}
+                        onChange={(e) => {
+                          setTakeProfit(e.target.value);
+                          setRestoredDraftAt(null);
+                          setTicketLevelsTouched(true);
+                        }}
+                        onBlur={() => {
+                          const n = Number(takeProfit);
+                          if (takeProfit.trim() && Number.isFinite(n) && n > 0) {
+                            setTakeProfit(fmtInputPrice(n, symbol));
+                          }
+                        }}
+                        placeholder={orderSide === 'buy' ? '> entry' : '< entry'}
+                        className={`w-full h-9 px-2.5 rounded-lg bg-[#0B0F15] border font-mono-num text-xs text-slate-100 ${
+                          ticketValidation.takeProfitError ? 'border-rose-500/70' : 'border-white/12'
+                        }`}
+                      />
+                      {ticketValidation.takeProfitError && (
+                        <div role="alert" className="text-[11px] text-rose-400 mt-1 leading-snug">
+                          {ticketValidation.takeProfitError}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Primary Buy / Sell Action Buttons */}
+                  <div className="space-y-2 pt-1">
                     <div className="grid grid-cols-2 gap-2.5">
                       <button
                         type="button"
-                        disabled={!readiness.ready}
+                        disabled={sellDisabled}
                         onClick={() => requestOrderConfirm('sell')}
-                        className="h-12 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-sm cursor-pointer flex flex-col items-center justify-center leading-tight"
+                        className="h-12 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm cursor-pointer flex flex-col items-center justify-center leading-tight transition-colors"
                       >
                         <span>Sell</span>
                         {mt5QuoteInfo && (
-                          <span className="font-mono-num text-[10px] font-normal text-rose-100">
+                          <span className="font-mono-num text-[11px] font-normal text-rose-100">
                             {fmtPrice(mt5QuoteInfo.bid, symbol)}
                           </span>
                         )}
                       </button>
                       <button
                         type="button"
-                        disabled={!readiness.ready}
+                        disabled={buyDisabled}
                         onClick={() => requestOrderConfirm('buy')}
-                        className="h-12 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-slate-950 font-semibold text-sm cursor-pointer flex flex-col items-center justify-center leading-tight"
+                        className="h-12 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-semibold text-sm cursor-pointer flex flex-col items-center justify-center leading-tight transition-colors"
                       >
                         <span>Buy</span>
                         {mt5QuoteInfo && (
-                          <span className="font-mono-num text-[10px] font-normal text-slate-900">
+                          <span className="font-mono-num text-[11px] font-normal text-slate-900">
                             {fmtPrice(mt5QuoteInfo.ask, symbol)}
                           </span>
                         )}
                       </button>
                     </div>
-                    {!readiness.ready && readiness.reason && (
+                    {mt5QuoteInfo && (
+                      <div className="flex items-center justify-between text-[11px] font-mono-num text-slate-400 px-0.5">
+                        <span>Margin {fmtMoney(mt5QuoteInfo.reqMarginUsd)} (1:{mt5QuoteInfo.lev})</span>
+                        <span>Spread {mt5QuoteInfo.spreadBps.toFixed(1)}bp · Fee {fmtMoney(mt5QuoteInfo.estFeeUsd)}</span>
+                      </div>
+                    )}
+                    {!ticketValidation.ready && ticketValidation.reason && (
                       <div className="text-[11px] text-amber-300/90 text-center">
-                        {readiness.reason}
+                        {ticketValidation.reason}
                       </div>
                     )}
                   </div>
-                );
-              })()}
+
+              {/* Collapsible: Position Sizer, Trailing Stop & Note */}
+              <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTicketAdvanced((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs text-slate-400 hover:text-slate-200 cursor-pointer py-1"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Scale className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>Auto-Size ({riskPctInput}% risk), Trailing &amp; Note</span>
+                  </span>
+                  {showTicketAdvanced ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                </button>
+
+                {showTicketAdvanced && (
+                  <div className="space-y-3 pt-1">
+                    {(() => {
+                      const riskValidation = validateRiskPct(riskPctInput);
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-xs text-slate-400">
+                              <span>Risk %</span>
+                              <input
+                                type="number"
+                                step="any"
+                                min="0.1"
+                                max="10"
+                                aria-label="Risk percentage per trade"
+                                aria-invalid={!riskValidation.valid}
+                                value={riskPctInput}
+                                onChange={(e) => setRiskPctInput(e.target.value)}
+                                className={`w-16 h-8 px-2 rounded-md bg-[#0B0F15] border font-mono-num text-xs text-slate-100 ${
+                                  riskValidation.valid ? 'border-white/12' : 'border-rose-500/60 text-rose-200'
+                                }`}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={sizingBusy || !riskValidation.valid}
+                              onClick={() => void handleAutoSize()}
+                              className="h-8 px-3 rounded-md bg-emerald-500/15 border border-emerald-500/35 disabled:opacity-50 text-emerald-300 text-xs font-medium cursor-pointer"
+                            >
+                              {sizingBusy ? 'Sizing...' : 'Auto-Size'}
+                            </button>
+                          </div>
+                          {!riskValidation.valid && riskValidation.error && (
+                            <div className="text-[11px] text-rose-400">{riskValidation.error}</div>
+                          )}
+                          {sizingPreview && (
+                            <div className="text-[11px] text-slate-400 font-mono-num space-y-0.5 pt-1 border-t border-white/[0.06]">
+                              <div className="flex justify-between">
+                                <span>Risk / Margin:</span>
+                                <span className="text-slate-200">
+                                  {fmtMoney(sizingPreview.riskAmountUsd)} / {fmtMoney(sizingPreview.marginRequiredUsd)}
+                                </span>
+                              </div>
+                              {sizingPreview.rrRatio != null && (
+                                <div className="flex justify-between">
+                                  <span>Reward : Risk:</span>
+                                  <span className="text-emerald-400">{sizingPreview.rrRatio.toFixed(2)}R</span>
+                                </div>
+                              )}
+                              {sizingPreview.warnings.map((w, i) => (
+                                <div key={i} className="text-amber-400 font-sans">
+                                  {w}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Trailing Stop %</label>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={trailingStopPct}
+                          onChange={(e) => setTrailingStopPct(e.target.value)}
+                          placeholder="e.g. 1.5"
+                          className="w-full h-8 px-2.5 rounded-md bg-[#0B0F15] border border-white/12 font-mono-num text-xs text-slate-100"
+                        />
+                      </div>
+                      {orderType !== 'market' && (
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Order Expiry</label>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(['GTC', '24H', '7D'] as const).map((tif) => (
+                              <button
+                                key={tif}
+                                type="button"
+                                onClick={() => setOrderExpiry(tif)}
+                                className={`h-8 rounded-md border font-mono-num text-[11px] cursor-pointer ${
+                                  orderExpiry === tif
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : 'bg-[#0B0F15] border-white/10 text-slate-400'
+                                }`}
+                              >
+                                {tif}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowUnprotected}
+                          onChange={(e) => {
+                            setAllowUnprotected(e.target.checked);
+                            if (!e.target.checked) setUnprotectedConfirmText('');
+                          }}
+                          className="accent-amber-500"
+                        />
+                        <span>Allow order without SL/TP (paper override)</span>
+                      </label>
+                      {allowUnprotected && (
+                        <input
+                          value={unprotectedConfirmText}
+                          onChange={(e) => setUnprotectedConfirmText(e.target.value)}
+                          placeholder="Type UNPROTECTED to confirm"
+                          className="w-full h-8 px-2.5 rounded-md bg-[#0B0F15] border border-amber-500/40 font-mono-num text-xs text-amber-100 placeholder:text-slate-600"
+                        />
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Trade Note</label>
+                      <input
+                        value={note}
+                        onChange={(e) => {
+                          setNote(e.target.value);
+                          setShowNote(true);
+                        }}
+                        placeholder="Why are you taking this trade?"
+                        className="w-full h-8 px-2.5 rounded-md bg-[#0B0F15] border border-white/12 text-xs text-slate-100 placeholder:text-slate-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Collapsible: Broker Simulation Profile */}
+                {brokerProfiles.length > 0 && (
+                  <div className="pt-1 border-t border-white/[0.06]">
+                    <button
+                      type="button"
+                      onClick={() => setShowBrokerOptions((v) => !v)}
+                      className="w-full flex items-center justify-between text-xs text-slate-400 hover:text-slate-200 cursor-pointer py-1"
+                    >
+                      <span className="truncate">
+                        Broker: <strong className="text-slate-200 font-medium">{effectiveBroker?.name || 'Default'}</strong>
+                        {effectiveBroker ? ` · 1:${effectiveBroker.fxLeverage}` : ''}
+                      </span>
+                      {showBrokerOptions ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
+                    </button>
+                    {showBrokerOptions && (
+                      <div className="pt-2 space-y-2">
+                        <select
+                          aria-label="Broker simulation profile"
+                          disabled={switchingBroker}
+                          value={effectiveBroker?.id || ''}
+                          onChange={(e) => void handleSelectBroker(e.target.value)}
+                          className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F15] border border-white/12 text-xs text-slate-100"
+                        >
+                          {brokerProfiles.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name}
+                              {b.depositBonusPct > 0 ? ` (+${b.depositBonusPct}% Bonus)` : ''}
+                            </option>
+                          ))}
+                        </select>
+                        {effectiveBroker && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num text-slate-400">
+                            <span>
+                              Comm:{' '}
+                              <strong className="text-slate-200">
+                                {effectiveBroker.commissionPerLotPerSideUsd > 0
+                                  ? `$${(effectiveBroker.commissionPerLotPerSideUsd * 2).toFixed(0)}/lot`
+                                  : effectiveBroker.feeBps > 0
+                                    ? `${effectiveBroker.feeBps} bps`
+                                    : '$0'}
+                              </strong>
+                            </span>
+                            <span>
+                              Stop-Out: <strong className="text-slate-200">{effectiveBroker.stopOutPct}%</strong>
+                            </span>
+                            {effectiveBroker.depositBonusPct > 0 && (
+                              <span className="text-emerald-300">+{effectiveBroker.depositBonusPct}% Bonus</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {currentSymbolPosition && (
                 <div className="pt-3 border-t border-white/8 flex items-center justify-between gap-2 text-xs">
@@ -1948,7 +2162,9 @@ export function PaperView({
                   </button>
                 </div>
               )}
-            </div>
+                </div>
+              );
+            })()}
           </div>
 
           {sentiment && (
@@ -2285,9 +2501,32 @@ export function PaperView({
 
           <div className="rounded-xl bg-[#11161D] border border-white/8 overflow-hidden">
             {portfolioSubTab === 'positions' ? (
-              !activeAccount?.positions.length ? (
+              !accountsLoaded && !accountsError ? (
+                <div className="p-6 space-y-3 animate-pulse" aria-label="Loading open positions">
+                  {[0, 1].map((i) => (
+                    <div key={i} className="flex items-center justify-between gap-3">
+                      <div className="h-4 w-36 rounded bg-white/[0.08]" />
+                      <div className="h-4 w-24 rounded bg-white/[0.06]" />
+                    </div>
+                  ))}
+                </div>
+              ) : accountsError && !accountsLoaded ? (
+                <div className="p-8 text-center space-y-2.5">
+                  <p className="text-sm font-medium text-rose-300">Could not load positions</p>
+                  <p className="text-xs text-slate-400">{accountsError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadAccounts(selectedAccountId)}
+                    className="h-8 px-3.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 font-semibold text-xs cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : !activeAccount?.positions.length ? (
                 <div className="p-8 text-center space-y-2">
-                  <p className="text-sm font-medium text-slate-200">No open positions</p>
+                  <p className="text-sm font-medium text-slate-200">
+                    No open positions{activeAccount ? ` in ${activeAccount.name}` : ''}
+                  </p>
                   <p className="text-xs text-slate-500">
                     Switch to Charts &amp; Ticket above to inspect a symbol and place a paper trade.
                   </p>
@@ -2304,7 +2543,9 @@ export function PaperView({
                         <div key={p.symbol} className="p-3.5 space-y-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-sm font-semibold text-slate-100">{p.symbol}</span>
+                              <span className="text-sm font-semibold text-slate-100" title={p.symbol}>
+                                {formatDisplaySymbol(p.symbol)}
+                              </span>
                               <span className={isBuy ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
                                 {isBuy ? 'BUY' : 'SELL'}
                               </span>
@@ -2458,7 +2699,9 @@ export function PaperView({
                           const isEditingHere = inlineEditSym === p.symbol;
                           return (
                             <tr key={p.symbol} className="hover:bg-white/[0.02]">
-                              <td className="py-3 px-4 font-semibold text-slate-100">{p.symbol}</td>
+                              <td className="py-3 px-4 font-semibold text-slate-100" title={p.symbol}>
+                                {formatDisplaySymbol(p.symbol)}
+                              </td>
                               <td className="py-3 px-3">
                                 <span className={isBuy ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
                                   {isBuy ? 'BUY' : 'SELL'}
@@ -2587,7 +2830,23 @@ export function PaperView({
                 </>
               )
             ) : portfolioSubTab === 'protective' ? (
-              protectiveOrders.length === 0 ? (
+              !accountsLoaded && !accountsError ? (
+                <div className="p-6 space-y-3 animate-pulse" aria-label="Loading SL/TP triggers">
+                  <div className="h-4 w-44 rounded bg-white/[0.08]" />
+                  <div className="h-4 w-32 rounded bg-white/[0.06]" />
+                </div>
+              ) : accountsError && !accountsLoaded ? (
+                <div className="p-8 text-center space-y-2">
+                  <p className="text-xs text-rose-300">Could not load SL/TP triggers: {accountsError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadAccounts(selectedAccountId)}
+                    className="h-8 px-3 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-100 font-semibold text-xs cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : protectiveOrders.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
                   No active SL, TP, or trailing stop protective orders.
                 </div>
@@ -2609,7 +2868,9 @@ export function PaperView({
                         const isEditing = editingProtectiveId === po.id;
                         return (
                           <tr key={po.id}>
-                            <td className="py-2.5 px-4 font-semibold text-slate-100">{po.symbol}</td>
+                            <td className="py-2.5 px-4 font-semibold text-slate-100" title={po.symbol}>
+                              {formatDisplaySymbol(po.symbol)}
+                            </td>
                             <td className="py-2.5 px-3 uppercase text-slate-300">
                               <span className="inline-flex items-center gap-1">
                                 <Shield className="h-3 w-3 text-emerald-400" />
@@ -2686,9 +2947,20 @@ export function PaperView({
                 </div>
               )
             ) : portfolioSubTab === 'pending' ? (
-              !ordersLoaded ? (
+              !ordersLoaded && !accountsError ? (
                 <div className="p-8 text-center text-xs text-slate-400">
                   Loading pending orders...
+                </div>
+              ) : accountsError && !ordersLoaded ? (
+                <div className="p-8 text-center space-y-2">
+                  <p className="text-xs text-rose-300">Could not load pending orders: {accountsError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadAccounts(selectedAccountId)}
+                    className="h-8 px-3 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-100 font-semibold text-xs cursor-pointer"
+                  >
+                    Retry
+                  </button>
                 </div>
               ) : pendingOrders.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
@@ -2722,8 +2994,8 @@ export function PaperView({
                             : null;
                         return (
                           <tr key={o.id}>
-                            <td className="py-2.5 px-4 font-semibold text-slate-100">
-                              <div>{o.symbol}</div>
+                            <td className="py-2.5 px-4 font-semibold text-slate-100" title={o.symbol}>
+                              <div>{formatDisplaySymbol(o.symbol)}</div>
                               <div className="text-[10px] font-normal font-mono-num text-slate-500">
                                 {o.expiresAt
                                   ? `Exp ${fmtTimestamp(o.expiresAt)}`
@@ -2856,8 +3128,19 @@ export function PaperView({
                   </table>
                 </div>
               )
-            ) : !ordersLoaded ? (
+            ) : !ordersLoaded && !accountsError ? (
               <div className="p-8 text-center text-xs text-slate-400">Loading order history...</div>
+            ) : accountsError && !ordersLoaded ? (
+              <div className="p-8 text-center space-y-2">
+                <p className="text-xs text-rose-300">Could not load order history: {accountsError}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadAccounts(selectedAccountId)}
+                  className="h-8 px-3 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-100 font-semibold text-xs cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
             ) : historyOrders.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">No historical orders yet.</div>
             ) : (
@@ -2894,7 +3177,9 @@ export function PaperView({
                           <td className="py-2.5 px-4 font-mono-num text-[11px] text-slate-400 whitespace-nowrap">
                             {fmtTimestamp(o.filledAt ?? o.createdAt)}
                           </td>
-                          <td className="py-2.5 px-3 font-semibold text-slate-100">{o.symbol}</td>
+                          <td className="py-2.5 px-3 font-semibold text-slate-100" title={o.symbol}>
+                            {formatDisplaySymbol(o.symbol)}
+                          </td>
                           <td className="py-2.5 px-3 uppercase text-slate-300">
                             {o.side} · {o.type.replace('_', '-')}
                           </td>
@@ -2927,8 +3212,8 @@ export function PaperView({
             className="w-full max-w-sm rounded-2xl bg-[#11161D] border border-white/12 p-5 space-y-3.5"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-100">
-                Attach SL / TP — {addingProtPos.symbol}
+              <h3 className="text-sm font-semibold text-slate-100" title={addingProtPos.symbol}>
+                Attach SL / TP — {formatDisplaySymbol(addingProtPos.symbol)}
               </h3>
               <button
                 type="button"

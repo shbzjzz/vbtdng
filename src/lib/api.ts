@@ -11,6 +11,7 @@ import type {
   ChatSession,
   GlobalKillSwitchState,
   Grade,
+  HistoricalPatternReport,
   JournalAnalytics,
   JournalEntry,
   KillSwitchAuditEntry,
@@ -472,6 +473,7 @@ export const api = {
     save?: boolean;
     minQuality?: number;
     grade?: Grade;
+    enable5yConfirmation?: boolean;
   }) =>
     request<{
       scannedAt?: string;
@@ -481,12 +483,22 @@ export const api = {
       totalBeforeFilter?: number;
       byGrade: Record<Grade, SignalCandidate[]>;
       candidates: SignalCandidate[];
+      pendingPatternSymbols?: string[];
       saved: SignalCandidate[];
       error?: string;
     }>('/api/signals/scan', {
       method: 'POST',
       body: JSON.stringify(payload),
       timeoutMs: 65_000,
+    }),
+  patternVerdicts: (symbols: string[]) =>
+    request<{
+      verdicts: Record<string, import('./types').Pattern5yVerdict>;
+      pending: string[];
+    }>('/api/signals/pattern-verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ symbols }),
+      timeoutMs: 15_000,
     }),
   latestScan: () =>
     request<{
@@ -498,6 +510,7 @@ export const api = {
         totalAnalyzed: number;
         byGrade: Record<Grade, SignalCandidate[]>;
         candidates: SignalCandidate[];
+        pendingPatternSymbols?: string[];
       } | null;
     }>('/api/signals/latest'),
   analyzeSymbol: (symbol: string, timeframe: string, includeSentiment = true) =>
@@ -508,30 +521,53 @@ export const api = {
     }),
   deepAnalysis: async (symbol: string) => {
     const res = await request<{
-      symbol: string;
-      quote: QuoteData | null;
-      verify: VerifyResult | null;
-      sentiment: SentimentData | null;
-      candidates: SignalCandidate[];
-      asOf: string;
-    }>('/api/signals/deep', {
+      symbol?: string;
+      quote?: QuoteData | null;
+      verify?: VerifyResult | null;
+      sentiment?: SentimentData | null;
+      candidates?: SignalCandidate[];
+      patternReport?: HistoricalPatternReport | null;
+      asOf?: string;
+    } | null>('/api/signals/deep', {
       method: 'POST',
       body: JSON.stringify({ symbol, includeSentiment: true }),
       timeoutMs: 45_000,
     });
+    if (!res || typeof res !== 'object') {
+      throw new Error(`Deep analysis returned an empty response for ${symbol} — please retry.`);
+    }
     return {
-      symbol: res.symbol,
-      quote: res.quote,
-      analyses: res.candidates,
-      sentiment: res.sentiment,
-      verify: res.verify,
-      asOf: res.asOf,
+      symbol: res.symbol || symbol,
+      quote: res.quote ?? null,
+      analyses: Array.isArray(res.candidates) ? res.candidates : [],
+      sentiment: res.sentiment ?? null,
+      verify: res.verify ?? null,
+      patternReport: res.patternReport ?? null,
+      asOf: res.asOf ?? new Date().toISOString(),
     };
   },
+  analyzeHistoricalPattern: (
+    symbol: string,
+    opts?: { windowBars?: number; forecastHorizonBars?: number; forceRefresh?: boolean },
+  ) =>
+    request<{ analysis: HistoricalPatternReport }>('/api/signals/pattern-analysis', {
+      method: 'POST',
+      body: JSON.stringify({
+        symbol,
+        ...(opts?.windowBars ? { windowBars: opts.windowBars } : {}),
+        ...(opts?.forecastHorizonBars ? { forecastHorizonBars: opts.forecastHorizonBars } : {}),
+        ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+      }),
+      timeoutMs: 45_000,
+    }),
   listSignals: (limit = 80, status?: string) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (status && status !== 'all') params.set('status', status);
-    return request<{ signals: SignalCandidate[]; stats: SignalStats }>(`/api/signals?${params.toString()}`);
+    return request<{
+      signals: SignalCandidate[];
+      stats: SignalStats;
+      shadowLogs?: import('./types').Shadow5yLogEntry[];
+    }>(`/api/signals?${params.toString()}`);
   },
   evaluateSignals: () =>
     request<{ evaluation: { checked: number; resolved: number }; stats: SignalStats }>(
@@ -546,21 +582,62 @@ export const api = {
     timeframe: string;
     intervalMin: number;
     minStrength: number;
+    autoTrade?: boolean;
+    autoTradeAccountId?: string | null;
+    autoTradeMinGrade?: 'A' | 'B';
+    autoTradeRiskPct?: number;
+    autoTradeMaxTradesPerRun?: number;
   }) =>
     request<{ task: ScanTask }>('/api/tasks', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateTask: (id: string, patch: { active?: boolean; name?: string }) =>
+  updateTask: (
+    id: string,
+    patch: {
+      active?: boolean;
+      name?: string;
+      symbols?: string[];
+      timeframe?: string;
+      intervalMin?: number;
+      minStrength?: number;
+      autoTrade?: boolean;
+      autoTradeAccountId?: string | null;
+      autoTradeMinGrade?: 'A' | 'B';
+      autoTradeRiskPct?: number;
+      autoTradeMaxTradesPerRun?: number;
+    },
+  ) =>
     request<{ task: ScanTask }>(`/api/tasks/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
   runTaskNow: (id: string) =>
-    request<{ saved?: number; found?: number; error?: string }>(
-      `/api/tasks/${encodeURIComponent(id)}/run`,
-      { method: 'POST', body: JSON.stringify({}) },
-    ),
+    request<{
+      saved?: number;
+      found?: number;
+      notified?: number;
+      autoTrades?: Array<{
+        symbol: string;
+        side: 'buy' | 'sell';
+        grade: Grade;
+        ok: boolean;
+        message: string;
+        accountId: string;
+        accountName: string;
+        orderId?: string;
+        qty?: number;
+        entry?: number;
+        stopLoss?: number;
+        takeProfit?: number;
+      }>;
+      summary?: string;
+      error?: string;
+    }>(`/api/tasks/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+      timeoutMs: 60_000,
+    }),
   deleteTask: (id: string) =>
     request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
@@ -805,10 +882,10 @@ export const api = {
   // --- Notifications & Preferences ---
   listNotifications: () =>
     request<{ notifications: NotificationItem[]; unread: number }>('/api/notifications?limit=60'),
-  markNotificationsRead: () =>
+  markNotificationsRead: (ids?: string[]) =>
     request<{ ok: boolean }>('/api/notifications/read', {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
     }),
   deleteNotification: (id?: string) =>
     request<{ ok: boolean }>(
@@ -818,7 +895,12 @@ export const api = {
   getNotificationPrefs: () =>
     request<{ preferences: NotificationPreferences }>('/api/notifications/preferences'),
   saveNotificationPrefs: (
-    patch: Partial<NotificationPreferences> & { telegramBotToken?: string },
+    patch: Partial<NotificationPreferences> & {
+      telegramBotToken?: string;
+      clearTelegramBotToken?: boolean;
+      telegramChatId?: string;
+      clearTelegramChatId?: boolean;
+    },
   ) =>
     request<{ ok: boolean; preferences: NotificationPreferences }>(
       '/api/notifications/preferences',

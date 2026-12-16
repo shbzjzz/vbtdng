@@ -45,9 +45,10 @@ export interface PriceVerificationResult {
   consensusAsOf: string | null;
   spreadPct: number | null;
   thresholdPct: number;
-  status: "verified" | "single_source" | "divergent" | "no_data";
+  status: "verified" | "single_source" | "divergent" | "no_data" | "market_closed";
   disagreementDetail?: string | null;
   freshSources: number;
+  pricedSources: number;
   marketOpen: boolean;
   sessionLabel: string;
   sources: SourceVerificationCheck[];
@@ -86,15 +87,19 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
         const ask = q.ask ?? null;
         const wideBook =
           bid != null && ask != null && (ask - bid) / ((ask + bid) / 2) > 0.005;
-        const stale =
-          wideBook || (clock.open && (lagSec == null || lagSec > STALE_SEC[detected.market]));
+        const tooOld = lagSec != null && lagSec > STALE_SEC[detected.market];
+        const stale = wideBook || !clock.open || lagSec == null || tooOld;
         const note = wideBook
           ? "illiquid book — excluded"
-          : lagSec == null
-            ? "no exchange timestamp"
-            : clock.open && lagSec > STALE_SEC[detected.market]
-              ? "stale"
-              : undefined;
+          : !clock.open
+            ? lagSec != null
+              ? `market closed (${lagSec >= 3600 ? `${Math.round(lagSec / 3600)}h` : `${Math.round(lagSec / 60)}m`} old)`
+              : "market closed"
+            : lagSec == null
+              ? "no exchange timestamp"
+              : tooOld
+                ? `stale (${lagSec}s old)`
+                : undefined;
         return {
           ...base,
           price: q.price,
@@ -131,6 +136,7 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
       status: "no_data",
       disagreementDetail: null,
       freshSources: 0,
+      pricedSources: 0,
       marketOpen: clock.open,
       sessionLabel: clock.label,
       sources: checks,
@@ -172,9 +178,10 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
     liquidSpreadPct > Math.max(thresholdPct * 4, 2.0);
 
   let status: PriceVerificationResult["status"];
-  if (!freshSources && clock.open && !grossDivergence) status = "no_data";
+  if (!clock.open) status = grossDivergence ? "divergent" : "market_closed";
+  else if (!freshSources && !grossDivergence) status = "no_data";
   else if (grossDivergence || (effectiveSpreadPct != null && effectiveSpreadPct > thresholdPct)) status = "divergent";
-  else if (freshSources <= 1 && clock.open) status = "single_source";
+  else if (freshSources <= 1) status = "single_source";
   else status = "verified";
 
   let disagreementDetail: string | null = null;
@@ -196,6 +203,7 @@ export async function verifyPrice(rawSymbol: string): Promise<PriceVerificationR
     status,
     disagreementDetail,
     freshSources,
+    pricedSources: priced.length,
     marketOpen: clock.open,
     sessionLabel: clock.label,
     sources: checks,

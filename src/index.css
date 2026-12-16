@@ -3,10 +3,10 @@
 
 @layer base {
   :root {
-    --bg-canvas: #0a0d12;
-    --bg-surface: #11161d;
-    --bg-elevated: #171e27;
-    --border-hairline: rgba(255, 255, 255, 0.08);
+    --bg-canvas: #0b0f15;
+    --bg-surface: #121821;
+    --bg-elevated: #18202c;
+    --border-hairline: rgba(255, 255, 255, 0.07);
     --text-primary: #f1f5f9;
     --text-muted: #94a3b8;
     --accent-emerald: #10b981;
@@ -23,6 +23,7 @@
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
 
   h1,
@@ -31,6 +32,7 @@
   h4,
   .font-display {
     font-family: "Plus Jakarta Sans", "DM Sans", sans-serif;
+    letter-spacing: -0.015em;
   }
 
   .font-mono-num {

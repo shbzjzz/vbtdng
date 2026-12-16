@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api, fmtPrice, fmtRelativeTime, fmtTimestamp, streamAgentChat } from '../lib/api';
 import { emitNotificationsChanged, emitPortfolioChanged } from '../lib/events';
+import { formatDisplaySymbol } from '../lib/ticket';
 import type {
   AgentMemory,
   AttachmentAnalysis,
@@ -24,6 +25,7 @@ import type {
   SignalCardData,
   ToolTraceItem,
 } from '../lib/types';
+import { Pattern5yBadge } from '../components/Pattern5yBadge';
 
 export interface TradePrefill {
   symbol: string;
@@ -43,26 +45,26 @@ interface AgentViewProps {
 
 const QUICK_PROMPTS = [
   {
-    label: 'Wide Scan A–D Signals',
-    subtitle: 'Forex, Crypto, US, Gold & Oil (15m–1d)',
+    label: "Find today's best setups",
+    subtitle: 'Scan Forex, Crypto, Stocks, Gold & Oil',
     prompt:
       'Perform a wide multi-timeframe scan across all markets (Forex, Crypto, US stocks, Gold, Oil, Indices) using sentiment, macro calendar, and price verification, and show all Grade A, B, C, and D setups separately.',
   },
   {
-    label: 'Deep Analyze EURUSD',
-    subtitle: '15m–1d confluence, news & timing',
+    label: 'Analyze EUR/USD or Gold',
+    subtitle: 'Full trend check, news & entry levels',
     prompt:
       'Run a full multi-timeframe deep analysis on EURUSD=X including sentiment, calendar events, and entry window.',
   },
   {
-    label: 'Crypto & Fear/Greed',
-    subtitle: '4h setups + macro sentiment',
+    label: 'Crypto mood & 4h setups',
+    subtitle: 'Market sentiment and fresh crypto ideas',
     prompt:
       'Scan crypto 4h signals and check the current Crypto Fear & Greed index and macro headlines.',
   },
   {
-    label: 'Audit Paper Portfolio',
-    subtitle: 'Exposure, P&L & exit plan',
+    label: 'Check my open positions',
+    subtitle: 'Review P&L, stops & risk balance',
     prompt:
       'Review my paper portfolio positions, unrealized P&L, exposure, and suggest exit or risk adjustments.',
   },
@@ -396,6 +398,7 @@ export function AgentView({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [expandedToolsMsgId, setExpandedToolsMsgId] = useState<Record<string, boolean>>({});
+  const [expandedCardsMsgId, setExpandedCardsMsgId] = useState<Record<string, boolean>>({});
 
   const abortRef = useRef<AbortController | null>(null);
   const sendingRef = useRef(false);
@@ -935,7 +938,7 @@ export function AgentView({
   return (
     <div className="h-full flex min-h-0 relative">
       {/* Desktop Chat History Sidebar */}
-      <aside className="hidden lg:flex w-64 shrink-0 border-r border-white/8 bg-[#0E1319] flex-col">
+      <aside className="hidden lg:flex w-60 shrink-0 border-r border-white/[0.07] bg-[#0F141D] flex-col">
         {sessionsListContent}
       </aside>
 
@@ -946,20 +949,20 @@ export function AgentView({
             className="fixed inset-0 bg-black/60"
             onClick={() => setShowSessionsDrawer(false)}
           />
-          <div className="relative z-10 w-72 max-w-[85vw] h-full bg-[#0E1319] border-r border-white/10">
+          <div className="relative z-10 w-72 max-w-[85vw] h-full bg-[#0F141D] border-r border-white/10">
             {sessionsListContent}
           </div>
         </div>
       )}
 
       {/* Main Chat Column */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#0A0D12]">
-        <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2 border-b border-white/8 bg-[#0D1117]">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#0B0F15]">
+        <div className="shrink-0 flex items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-white/[0.07] bg-[#0B0F15]">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setShowSessionsDrawer(true)}
-              className="lg:hidden min-h-[36px] px-2.5 rounded-lg bg-[#11161D] border border-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
+              className="lg:hidden min-h-[34px] px-2.5 rounded-lg bg-[#121821] border border-white/[0.08] text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
             >
               <PanelLeft className="h-3.5 w-3.5" />
               <span>History</span>
@@ -967,7 +970,7 @@ export function AgentView({
             <button
               type="button"
               onClick={handleNewChat}
-              className="lg:hidden min-h-[36px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-medium text-emerald-300 cursor-pointer"
+              className="lg:hidden min-h-[34px] px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-medium text-emerald-300 cursor-pointer"
             >
               New
             </button>
@@ -982,14 +985,14 @@ export function AgentView({
               setShowMemoryDrawer(!showMemoryDrawer);
               void loadMemories();
             }}
-            className={`min-h-[36px] px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+            className={`min-h-[34px] px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
               showMemoryDrawer
                 ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : 'bg-[#11161D] border-white/10 text-slate-300 hover:border-white/20'
+                : 'bg-[#121821] border-white/[0.08] text-slate-300 hover:border-white/15'
             }`}
           >
             <Brain className="h-3.5 w-3.5" />
-            <span>Memory</span>
+            <span>Notes & Rules</span>
             {memoriesLoaded && (
               <span className="font-mono-num text-slate-400">({memories.length})</span>
             )}
@@ -997,26 +1000,26 @@ export function AgentView({
         </div>
 
         {/* Thread Scroll Area */}
-        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-touch px-4 py-4 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden scroll-touch px-4 sm:px-6 py-6 space-y-5">
           {loadingMsgs ? (
             <div className="text-xs text-slate-500 text-center py-10">Loading conversation...</div>
           ) : visibleMessages.length === 0 ? (
-            <div className="max-w-2xl mx-auto pt-2 sm:pt-8 space-y-5">
+            <div className="max-w-2xl mx-auto pt-4 sm:pt-12 space-y-6">
               <div>
-                <h2 className="text-lg sm:text-xl font-semibold text-slate-50 tracking-tight">
-                  Research, analyze, and size setups
+                <h2 className="text-xl sm:text-2xl font-semibold text-slate-50 tracking-tight">
+                  How can I help you trade today?
                 </h2>
-                <p className="text-xs sm:text-sm text-slate-400 mt-1 leading-relaxed">
-                  Context-aware assistant for portfolio risk audits, multi-timeframe technical setups, macro verification, and chart screenshot reading.
+                <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
+                  Ask me to scan for setups, check a chart screenshot, review your open paper trades, or explain what&apos;s moving the market.
                 </p>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {QUICK_PROMPTS.map((q) => (
                   <button
                     key={q.label}
                     type="button"
                     onClick={() => void handleSend(q.prompt)}
-                    className="text-left px-3.5 py-3 rounded-xl bg-[#11161D] border border-white/8 hover:border-emerald-500/40 transition-colors cursor-pointer"
+                    className="text-left px-4 py-3.5 rounded-xl bg-[#121821] border border-white/[0.07] hover:border-emerald-500/40 hover:bg-[#151D28] transition-colors cursor-pointer"
                   >
                     <div className="text-sm font-medium text-slate-100">{q.label}</div>
                     <div className="text-xs text-slate-400 mt-0.5">{q.subtitle}</div>
@@ -1025,7 +1028,7 @@ export function AgentView({
               </div>
             </div>
           ) : (
-            <div className="max-w-3xl mx-auto space-y-5">
+            <div className="max-w-3xl mx-auto space-y-6">
               {visibleMessages.map((msg) => {
                 const isUser = msg.role === 'user';
                 const { tools, cards } = !isUser
@@ -1108,11 +1111,11 @@ export function AgentView({
                         )}
 
                         <div
-                          className={`rounded-2xl border px-4 py-3.5 ${
+                          className={
                             msg.status === 'error'
-                              ? 'bg-rose-500/10 border-rose-500/35'
-                              : 'bg-[#11161D] border-white/8'
-                          }`}
+                              ? 'rounded-xl border px-4 py-3 bg-rose-500/10 border-rose-500/35'
+                              : 'py-0.5'
+                          }
                         >
                           {msg.status === 'pending' && !msg.content ? (
                             <span className="text-xs text-emerald-300 animate-pulse">
@@ -1123,117 +1126,182 @@ export function AgentView({
                           )}
                         </div>
 
-                        {cards.length > 0 && (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            {cards.map((card, cIdx) => {
-                              const isBuy = card.direction === 'buy';
-                              const tradeBlocked =
-                                card.grade === 'C' ||
-                                card.grade === 'D' ||
-                                Boolean(card.watchOnly || card.blockedBy || card.stale) ||
-                                (card.edgeR != null && card.edgeR <= 0);
-                              return (
-                                <div
-                                  key={`${card.symbol}-${card.timeframe}-${cIdx}`}
-                                  className={`rounded-xl bg-[#11161D] border p-3.5 flex flex-col justify-between gap-2.5 ${
-                                    card.stale ? 'border-amber-500/40' : 'border-white/10'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2 text-sm font-semibold flex-wrap">
-                                      <span className="text-slate-50">{card.symbol}</span>
-                                      <span className="text-slate-500">·</span>
-                                      <span className={gradeTextClass(card.grade)}>
-                                        Grade {card.grade}
-                                      </span>
-                                      <span className="text-slate-500">·</span>
-                                      <span className={isBuy ? 'text-emerald-400' : 'text-rose-400'}>
-                                        {card.direction.toUpperCase()}
-                                      </span>
-                                    </div>
-                                    <span className="font-mono-num text-xs text-slate-400 shrink-0">
-                                      {card.timeframe}
-                                    </span>
-                                  </div>
-
-                                  {card.stale && (
-                                    <div className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-2.5 py-1.5 text-[11px] text-amber-200 font-medium">
-                                      Stale — Do Not Trade{card.staleReason ? ` (${card.staleReason})` : ''}
-                                    </div>
-                                  )}
-
-                                  <div className="grid grid-cols-3 gap-2 font-mono-num text-xs bg-[#0A0D12] rounded-lg px-2.5 py-2 border border-white/6">
-                                    <div>
-                                      <div className="text-[10px] text-slate-500">Entry</div>
-                                      <div className="text-slate-100">
-                                        {fmtPrice(card.entry, card.symbol)}
-                                      </div>
-                                    </div>
-                                    <div>
-                                      <div className="text-[10px] text-slate-500">Stop</div>
-                                      <div className="text-rose-400">
-                                        {fmtPrice(card.stopLoss, card.symbol)}
-                                      </div>
-                                    </div>
-                                    <div>
-                                      <div className="text-[10px] text-slate-500">Target</div>
-                                      <div className="text-emerald-400">
-                                        {fmtPrice(card.takeProfit, card.symbol)}
-                                      </div>
-                                    </div>
-                                  </div>
-
-                                  {(card.priceSource || card.quoteAsOf) && (
-                                    <div className="text-[10px] text-slate-500 font-mono-num">
-                                      Quote: {card.priceSource || 'live'}
-                                      {card.quoteAsOf ? ` · as of ${fmtTimestamp(card.quoteAsOf)}` : ''}
-                                    </div>
-                                  )}
-
-                                  <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-                                    <span>
-                                      {card.qualityScore != null ? `Q${card.qualityScore}/100` : card.setup}
-                                      {card.edgeR != null
-                                        ? ` · ${card.edgeR >= 0 ? '+' : ''}${card.edgeR.toFixed(2)}R`
-                                        : ''}
-                                    </span>
-                                    <div className="flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenDeepSymbol(card.symbol)}
-                                        className="px-2.5 py-1.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-slate-200 text-xs font-medium cursor-pointer"
-                                      >
-                                        Analyze
-                                      </button>
-                                      {tradeBlocked ? (
-                                        <span className="px-2 py-1.5 rounded-lg bg-[#0A0D12] border border-white/10 text-[11px] text-slate-400">
-                                          {card.stale ? 'Stale' : 'Watchlist Only'}
+                        {cards.length > 0 && (() => {
+                          const showAll = Boolean(expandedCardsMsgId[msg.id]);
+                          const visibleCards =
+                            cards.length > 6 && !showAll ? cards.slice(0, 6) : cards;
+                          return (
+                            <div className="space-y-2.5 pt-1">
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                                <span className="font-mono-num">
+                                  {cards.length > 6 && !showAll
+                                    ? `Showing 6 of ${cards.length} setups`
+                                    : `${cards.length} setup card${cards.length === 1 ? '' : 's'}`}
+                                </span>
+                                {cards.length > 6 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedCardsMsgId((prev) => ({
+                                        ...prev,
+                                        [msg.id]: !prev[msg.id],
+                                      }))
+                                    }
+                                    className="text-emerald-400 hover:text-emerald-300 font-medium cursor-pointer"
+                                  >
+                                    {showAll ? 'Show fewer' : `Show all ${cards.length}`}
+                                  </button>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {visibleCards.map((card, cIdx) => {
+                                  const isBuy = card.direction === 'buy';
+                                  const cardClosed =
+                                    card.marketOpen === false ||
+                                    card.pattern5y?.freshnessGate?.marketOpen === false;
+                                  const cardStale =
+                                    Boolean(card.stale) ||
+                                    card.pattern5y?.state === 'stale' ||
+                                    Boolean(card.pattern5y?.freshnessGate?.stale);
+                                  const tradeBlocked =
+                                    card.grade === 'C' ||
+                                    card.grade === 'D' ||
+                                    Boolean(card.watchOnly || card.blockedBy || cardStale || cardClosed) ||
+                                    (card.edgeR != null && card.edgeR <= 0);
+                                  return (
+                                    <div
+                                      key={`${card.symbol}-${card.timeframe}-${cIdx}`}
+                                      className={`rounded-xl bg-[#121821] border p-4 flex flex-col justify-between gap-3 ${
+                                        cardStale ? 'border-amber-500/40' : 'border-white/[0.07]'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2 text-sm font-semibold flex-wrap">
+                                          <span className="text-slate-50" title={card.symbol}>
+                                            {formatDisplaySymbol(card.symbol)}
+                                          </span>
+                                          <span className="text-slate-600">·</span>
+                                          <span className={gradeTextClass(card.grade)}>
+                                            Grade {card.grade}
+                                          </span>
+                                          <span className="text-slate-600">·</span>
+                                          <span className={isBuy ? 'text-emerald-400' : 'text-rose-400'}>
+                                            {card.direction.toUpperCase()}
+                                          </span>
+                                        </div>
+                                        <span className="font-mono-num text-xs text-slate-400 shrink-0">
+                                          {card.timeframe}
                                         </span>
+                                      </div>
+
+                                      {cardClosed ? (
+                                        <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-[11px] text-amber-200 font-medium">
+                                          Market Closed — No Exact Levels (reopens next session)
+                                        </div>
+                                      ) : cardStale ? (
+                                        <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-[11px] text-amber-200 font-medium">
+                                          Stale — Do Not Trade (no exact levels)
+                                          {card.staleReason || card.pattern5y?.freshnessGate?.reason
+                                            ? ` · ${card.staleReason || card.pattern5y?.freshnessGate?.reason}`
+                                            : ''}
+                                        </div>
                                       ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            onOpenTrade({
-                                              symbol: card.symbol,
-                                              side: card.direction,
-                                              entry: card.entry,
-                                              stopLoss: card.stopLoss,
-                                              takeProfit: card.takeProfit,
-                                              note: `Grade ${card.grade} ${card.setup} ${card.timeframe}`,
-                                            })
-                                          }
-                                          className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
-                                        >
-                                          Trade
-                                        </button>
+                                        <div className="grid grid-cols-3 gap-2 font-mono-num text-xs py-2 border-y border-white/[0.06]">
+                                          <div>
+                                            <div className="text-[11px] text-slate-500">Entry</div>
+                                            <div className="text-slate-100 mt-0.5">
+                                              {fmtPrice(card.entry, card.symbol)}
+                                            </div>
+                                          </div>
+                                          <div>
+                                            <div className="text-[11px] text-slate-500">Stop</div>
+                                            <div className="text-rose-400 mt-0.5">
+                                              {fmtPrice(card.stopLoss, card.symbol)}
+                                            </div>
+                                          </div>
+                                          <div>
+                                            <div className="text-[11px] text-slate-500">Target</div>
+                                            <div className="text-emerald-400 mt-0.5">
+                                              {fmtPrice(card.takeProfit, card.symbol)}
+                                            </div>
+                                          </div>
+                                        </div>
                                       )}
+
+                                      <Pattern5yBadge
+                                        compact
+                                        confirmation={card.pattern5y}
+                                        onClick={() => onOpenDeepSymbol(card.symbol)}
+                                      />
+
+                                      {(card.priceSource || card.quoteAsOf) && (
+                                        <div className="text-[11px] text-slate-500 font-mono-num">
+                                          {card.priceSource || 'quote'}
+                                          {cardClosed ? ' (closed)' : cardStale ? ' (stale)' : ''}
+                                          {card.quoteAsOf ? ` · ${fmtTimestamp(card.quoteAsOf)}` : ''}
+                                        </div>
+                                      )}
+
+                                      <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                                        <span>
+                                          {card.qualityScore != null ? `Score ${card.qualityScore}` : card.setup}
+                                          {card.edgeR != null
+                                            ? ` · ${card.edgeR >= 0 ? '+' : ''}${card.edgeR.toFixed(2)}R`
+                                            : ''}
+                                        </span>
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => onOpenDeepSymbol(card.symbol)}
+                                            className="px-2.5 py-1.5 rounded-lg bg-[#18202C] hover:bg-white/10 text-slate-200 text-xs font-medium cursor-pointer"
+                                          >
+                                            Details
+                                          </button>
+                                          {tradeBlocked ? (
+                                            <span className="px-2 py-1.5 rounded-lg bg-[#0B0F15] border border-white/[0.08] text-[11px] text-slate-400">
+                                              {cardClosed ? 'Closed' : cardStale ? 'Stale' : 'Watchlist Only'}
+                                            </span>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onOpenTrade({
+                                                  symbol: card.symbol,
+                                                  side: card.direction,
+                                                  entry: card.entry,
+                                                  stopLoss: card.stopLoss,
+                                                  takeProfit: card.takeProfit,
+                                                  note: `Grade ${card.grade} ${card.setup} ${card.timeframe}`,
+                                                })
+                                              }
+                                              className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
+                                            >
+                                              Paper Trade
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
                                     </div>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
+                                  );
+                                })}
+                              </div>
+                              {cards.length > 6 && !showAll && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedCardsMsgId((prev) => ({
+                                      ...prev,
+                                      [msg.id]: true,
+                                    }))
+                                  }
+                                  className="w-full h-9 rounded-lg bg-[#121821] hover:bg-white/[0.06] border border-white/[0.08] text-xs font-medium text-emerald-300 cursor-pointer"
+                                >
+                                  Showing 6 of {cards.length} setups — Show all
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
@@ -1242,14 +1310,14 @@ export function AgentView({
 
               {sending && (
                 <div className="space-y-2.5">
-                  <div className="rounded-2xl bg-[#11161D] border border-white/8 p-4 space-y-2">
+                  <div className="rounded-xl bg-[#121821] border border-white/[0.07] p-4 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs font-medium text-emerald-400">
                       <span>
                         {streamingText.trim()
-                          ? 'Streaming response...'
+                          ? 'Writing response...'
                           : liveTools.length > 0
                             ? 'Checking live market data...'
-                            : 'Analyzing...'}
+                            : 'Thinking...'}
                       </span>
                       <span className="font-mono-num text-[11px] text-slate-400">
                         {Math.floor(elapsedSec / 60)}:{String(elapsedSec % 60).padStart(2, '0')}
@@ -1265,7 +1333,7 @@ export function AgentView({
                       </div>
                     ))}
                     {streamingText.trim() && (
-                      <div className="pt-2 border-t border-white/8">
+                      <div className="pt-2 border-t border-white/[0.07]">
                         <FormattedMessage content={streamingText} />
                       </div>
                     )}
@@ -1340,7 +1408,7 @@ export function AgentView({
         )}
 
         {/* Composer */}
-        <div className="shrink-0 p-2.5 sm:px-4 border-t border-white/8 bg-[#0D1117]">
+        <div className="shrink-0 px-3 sm:px-6 py-3 border-t border-white/[0.07] bg-[#0B0F15]">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1360,7 +1428,7 @@ export function AgentView({
               onClick={() => fileRef.current?.click()}
               disabled={sending}
               title="Attach chart or portfolio screenshot"
-              className="h-11 w-11 shrink-0 rounded-xl bg-[#11161D] border border-white/10 hover:border-white/20 text-slate-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
+              className="h-11 w-11 shrink-0 rounded-xl bg-[#121821] border border-white/[0.08] hover:border-white/15 text-slate-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
             >
               <ImagePlus className="h-4 w-4" />
             </button>
@@ -1376,10 +1444,10 @@ export function AgentView({
               }}
               placeholder={
                 uploadingImg
-                  ? 'Reading attached image...'
-                  : 'Ask about your portfolio, chart, signals, or market...'
+                  ? 'Reading image...'
+                  : 'Ask about signals, charts, or trades...'
               }
-              className="flex-1 min-h-[44px] max-h-28 resize-none rounded-xl bg-[#11161D] border border-white/10 focus:border-emerald-500 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              className="flex-1 min-h-[44px] max-h-28 resize-none rounded-xl bg-[#121821] border border-white/[0.08] focus:border-emerald-500 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
             {sending ? (
               <button

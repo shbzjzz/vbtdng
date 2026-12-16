@@ -211,6 +211,8 @@ export interface MarketQuote {
   source: string;
   stale?: boolean;
   staleReason?: string | null;
+  cached?: boolean;
+  fetchedAt?: string;
   marketOpen?: boolean;
   sessionLabel?: string;
 }
@@ -222,7 +224,6 @@ export interface WorkspaceUserSummary {
   mfaEnabled: boolean;
   invitedByInvite: boolean;
   passwordUpgradeRecommended: boolean;
-  passwordHashFormat: string;
   passwordUpdatedAt: number | null;
   createdAt: number;
 }

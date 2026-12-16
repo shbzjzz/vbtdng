@@ -4,6 +4,7 @@ import type { PaperBrokerProfile, QuoteData } from './types';
 export interface TicketPersistedState {
   symbol: string;
   timeframe: string;
+  orderSide?: 'buy' | 'sell';
   orderType: 'market' | 'limit' | 'stop_market' | 'stop_limit';
   lots: string;
   unitsQty: string;
@@ -14,6 +15,21 @@ export interface TicketPersistedState {
   limitPrice: string;
   stopPrice: string;
   trailingStopPct: string;
+  savedAt?: number;
+  sessionId?: string;
+}
+
+export const DRAFT_TTL_MS = 30 * 60_000;
+
+export function formatDisplaySymbol(rawSymbol: string | null | undefined): string {
+  const s = String(rawSymbol ?? '').trim();
+  if (!s) return '';
+  const upper = s.toUpperCase();
+  if (upper === 'GC=F') return 'GOLD';
+  if (upper === 'SI=F') return 'SILVER';
+  if (upper === 'CL=F') return 'WTI OIL';
+  if (upper.endsWith('=X')) return upper.slice(0, -2);
+  return upper;
 }
 
 export function pricePrecision(symbol: string, referencePrice?: number | null): number {
@@ -92,9 +108,7 @@ export function computeDefaultOrderSize(args: {
   const safeEquity = Number.isFinite(equity) && equity > 0 ? equity : 10_000;
 
   if (isFxSymbol(symbol)) {
-    // Default FX lot size sized conservatively to risk % and exposure cap
     const riskUsd = safeEquity * (riskPct / 100);
-    // Assume ~30 pips default stop (~$300/lot on USD-quoted pairs)
     const rawLots = Math.min(riskUsd / 300, (safeEquity * (maxExposurePct / 100)) / 100_000);
     const lotsNum = Math.max(0.01, roundToPrecision(Math.min(rawLots, 1.0), 2));
     return {
@@ -115,7 +129,6 @@ export function computeDefaultOrderSize(args: {
   const exposureCappedQty = maxNotionalUsd / price;
   const rawQty = Math.min(riskBasedQty, exposureCappedQty);
 
-  // Never default high-priced instruments (like BTC-USD) to 1 whole unit if that exceeds exposure cap
   const decimals = price >= 1000 ? 4 : price >= 100 ? 3 : price >= 1 ? 2 : 0;
   const factor = 10 ** decimals;
   let qty = Math.floor((rawQty + 1e-12) * factor) / factor;
@@ -165,7 +178,6 @@ export function computeOrderCostBreakdown(args: {
       ? 1.2
       : 2.0;
 
-  // Approximate USD conversion for FX quote currencies when quote is not USD
   const isUsdBaseFx = fx && upper.startsWith('USD') && !upper.startsWith('USDUSD');
   const convToUsd = isUsdBaseFx && entryPrice > 0 ? 1 / entryPrice : 1;
   const notionalUsd = Math.max(0, qty * entryPrice * convToUsd);
@@ -213,12 +225,30 @@ export function computeOrderCostBreakdown(args: {
   };
 }
 
-export function evaluateOrderReadiness(args: {
+export interface TicketFieldValidation {
+  effectiveEntry: number | null;
+  qtyError: string | null;
+  limitPriceError: string | null;
+  stopPriceError: string | null;
+  stopLossError: string | null;
+  takeProfitError: string | null;
+  trailingStopError: string | null;
+  riskPctError: string | null;
+  buyReady: boolean;
+  sellReady: boolean;
+  buyReason: string | null;
+  sellReason: string | null;
+  ready: boolean;
+  reason: string | null;
+}
+
+export function validateTicketFields(args: {
   accountsLoaded: boolean;
   hasAccount: boolean;
   symbol: string;
   quote: QuoteData | null;
   barsLoading: boolean;
+  orderSide?: 'buy' | 'sell' | null;
   orderType: 'market' | 'limit' | 'stop_market' | 'stop_limit';
   qty: number;
   limitPrice: string;
@@ -230,78 +260,313 @@ export function evaluateOrderReadiness(args: {
   riskMode: 'mt5_free' | 'strict';
   unprotectedConfirmed: boolean;
   submitting: boolean;
-}): { ready: boolean; reason: string | null } {
-  if (args.submitting) return { ready: false, reason: 'Submitting order...' };
-  if (!args.accountsLoaded || !args.hasAccount) {
-    return { ready: false, reason: 'Loading paper account...' };
+  requireProtection?: boolean;
+}): TicketFieldValidation {
+  let qtyError: string | null = null;
+  let limitPriceError: string | null = null;
+  let stopPriceError: string | null = null;
+  let stopLossError: string | null = null;
+  let takeProfitError: string | null = null;
+  let trailingStopError: string | null = null;
+  let riskPctError: string | null = null;
+
+  const limitNum = args.limitPrice.trim() ? Number(args.limitPrice) : null;
+  const stopNum = args.stopPrice.trim() ? Number(args.stopPrice) : null;
+  const slNum = args.stopLoss.trim() ? Number(args.stopLoss) : null;
+  const tpNum = args.takeProfit.trim() ? Number(args.takeProfit) : null;
+  const trNum = args.trailingStopPct.trim() ? Number(args.trailingStopPct) : null;
+
+  const effectiveEntry =
+    args.orderType === 'limit' || args.orderType === 'stop_limit'
+      ? limitNum != null && Number.isFinite(limitNum) && limitNum > 0
+        ? limitNum
+        : args.quote?.price ?? null
+      : args.orderType === 'stop_market'
+        ? stopNum != null && Number.isFinite(stopNum) && stopNum > 0
+          ? stopNum
+          : args.quote?.price ?? null
+        : args.quote?.price ?? null;
+
+  if (!(Number.isFinite(args.qty) && args.qty > 0)) {
+    qtyError = 'Size must be greater than 0.';
   }
-  if (!args.symbol.trim()) return { ready: false, reason: 'Select a symbol first.' };
-  if (args.barsLoading || !args.quote || !(args.quote.price > 0)) {
-    return { ready: false, reason: 'Waiting for live quote...' };
-  }
-  if (args.quote.stale) {
-    return {
-      ready: false,
-      reason: `Quote is stale (${args.quote.staleReason || 'fallback data'}) — trading disabled.`,
-    };
-  }
-  if (args.orderType === 'market' && args.quote.marketOpen === false) {
-    return {
-      ready: false,
-      reason: 'Market is closed — use a Limit or Stop order, or wait for session open.',
-    };
-  }
-  if (!(args.qty > 0)) {
-    return { ready: false, reason: 'Enter a valid positive quantity.' };
-  }
+
   const riskCheck = validateRiskPct(args.riskPctInput);
   if (!riskCheck.valid) {
-    return { ready: false, reason: riskCheck.error };
+    riskPctError = riskCheck.error;
   }
+
   if (args.orderType === 'limit' || args.orderType === 'stop_limit') {
-    const lp = Number(args.limitPrice);
-    if (!(Number.isFinite(lp) && lp > 0)) {
-      return { ready: false, reason: 'Enter a valid positive Limit price.' };
+    if (!(limitNum != null && Number.isFinite(limitNum) && limitNum > 0)) {
+      limitPriceError = 'Enter a valid positive Limit price.';
     }
   }
   if (args.orderType === 'stop_market' || args.orderType === 'stop_limit') {
-    const sp = Number(args.stopPrice);
-    if (!(Number.isFinite(sp) && sp > 0)) {
-      return { ready: false, reason: 'Enter a valid positive Stop trigger price.' };
+    if (!(stopNum != null && Number.isFinite(stopNum) && stopNum > 0)) {
+      stopPriceError = 'Enter a valid positive Stop trigger price.';
     }
   }
-  if (args.stopLoss.trim()) {
-    const sl = Number(args.stopLoss);
-    if (!(Number.isFinite(sl) && sl > 0)) {
-      return { ready: false, reason: 'Stop Loss must be a positive price.' };
-    }
-  }
-  if (args.takeProfit.trim()) {
-    const tp = Number(args.takeProfit);
-    if (!(Number.isFinite(tp) && tp > 0)) {
-      return { ready: false, reason: 'Take Profit must be a positive price.' };
-    }
-  }
+
+  const requireProtection =
+    args.requireProtection !== undefined
+      ? args.requireProtection && !args.unprotectedConfirmed
+      : !args.unprotectedConfirmed;
+
   if (args.trailingStopPct.trim()) {
-    const tr = Number(args.trailingStopPct);
-    if (!(Number.isFinite(tr) && tr > 0 && tr <= 50)) {
-      return { ready: false, reason: 'Trailing Stop % must be between 0 and 50.' };
+    if (!(trNum != null && Number.isFinite(trNum) && trNum > 0 && trNum <= 50)) {
+      trailingStopError = 'Trailing Stop % must be between 0 and 50.';
     }
   }
-  if (args.riskMode === 'strict' && !args.unprotectedConfirmed) {
-    const hasSl = (args.stopLoss.trim() && Number(args.stopLoss) > 0) ||
-      (args.trailingStopPct.trim() && Number(args.trailingStopPct) > 0);
-    const hasTp = args.takeProfit.trim() && Number(args.takeProfit) > 0;
-    if (!hasSl || !hasTp) {
-      return { ready: false, reason: 'Strict Risk Mode requires Stop Loss and Take Profit.' };
+
+  const hasTrailing = trNum != null && Number.isFinite(trNum) && trNum > 0 && trNum <= 50;
+
+  if (!args.stopLoss.trim()) {
+    if (requireProtection && !hasTrailing) {
+      stopLossError = 'Enter a Stop Loss price (or enable unprotected override).';
+    }
+  } else if (!(slNum != null && Number.isFinite(slNum) && slNum > 0)) {
+    stopLossError = 'Stop Loss must be a positive price.';
+  }
+
+  if (!args.takeProfit.trim()) {
+    if (requireProtection) {
+      takeProfitError = 'Enter a Take Profit price (or enable unprotected override).';
+    }
+  } else if (!(tpNum != null && Number.isFinite(tpNum) && tpNum > 0)) {
+    takeProfitError = 'Take Profit must be a positive price.';
+  }
+
+  const eps = effectiveEntry != null ? Math.max(1e-8, Math.abs(effectiveEntry) * 1e-7) : 1e-8;
+  const slValidNum = slNum != null && Number.isFinite(slNum) && slNum > 0 ? slNum : null;
+  const tpValidNum = tpNum != null && Number.isFinite(tpNum) && tpNum > 0 ? tpNum : null;
+
+  if (effectiveEntry != null && effectiveEntry > 0) {
+    if (slValidNum != null && Math.abs(slValidNum - effectiveEntry) <= eps) {
+      stopLossError = 'Stop Loss cannot equal entry price.';
+    }
+    if (tpValidNum != null && Math.abs(tpValidNum - effectiveEntry) <= eps) {
+      takeProfitError = 'Take Profit cannot equal entry price.';
     }
   }
-  return { ready: true, reason: null };
+
+  // Side-specific geometry validation
+  let buySideError: string | null = null;
+  let sellSideError: string | null = null;
+
+  if (effectiveEntry != null && effectiveEntry > 0) {
+    if (slValidNum != null) {
+      if (slValidNum >= effectiveEntry - eps) {
+        buySideError = 'For Buy, Stop Loss must be below entry price.';
+      }
+      if (slValidNum <= effectiveEntry + eps) {
+        sellSideError = 'For Sell, Stop Loss must be above entry price.';
+      }
+    }
+    if (tpValidNum != null) {
+      if (tpValidNum <= effectiveEntry + eps) {
+        buySideError = buySideError ?? 'For Buy, Take Profit must be above entry price.';
+      }
+      if (tpValidNum >= effectiveEntry - eps) {
+        sellSideError = sellSideError ?? 'For Sell, Take Profit must be below entry price.';
+      }
+    }
+  }
+
+  // Surface inline side-mismatch warnings directly next to the offending field
+  if (effectiveEntry != null && effectiveEntry > 0) {
+    const chosenSide = args.orderSide ?? null;
+    if (chosenSide === 'buy') {
+      if (!stopLossError && slValidNum != null && slValidNum >= effectiveEntry - eps) {
+        stopLossError = 'Wrong side for Buy: Stop Loss must be below entry.';
+      }
+      if (!takeProfitError && tpValidNum != null && tpValidNum <= effectiveEntry + eps) {
+        takeProfitError = 'Wrong side for Buy: Take Profit must be above entry.';
+      }
+    } else if (chosenSide === 'sell') {
+      if (!stopLossError && slValidNum != null && slValidNum <= effectiveEntry + eps) {
+        stopLossError = 'Wrong side for Sell: Stop Loss must be above entry.';
+      }
+      if (!takeProfitError && tpValidNum != null && tpValidNum >= effectiveEntry - eps) {
+        takeProfitError = 'Wrong side for Sell: Take Profit must be below entry.';
+      }
+    } else if (buySideError && sellSideError) {
+      // Both Buy and Sell are geometrically impossible (e.g. SL and TP on same side of entry)
+      if (!stopLossError && slValidNum != null && tpValidNum != null) {
+        stopLossError = 'SL and TP are on the same side of entry — fix one before trading.';
+      }
+    }
+  }
+
+  // Global environment gates
+  let baseBlock: string | null = null;
+  if (args.submitting) baseBlock = 'Submitting order...';
+  else if (!args.accountsLoaded || !args.hasAccount) baseBlock = 'Loading paper account...';
+  else if (!args.symbol.trim()) baseBlock = 'Select a symbol first.';
+  else if (args.barsLoading || !args.quote || !(args.quote.price > 0)) {
+    baseBlock = 'Waiting for live quote...';
+  } else if (args.quote.stale) {
+    baseBlock = `Quote is stale (${args.quote.staleReason || 'fallback data'}) — trading disabled.`;
+  } else if (args.orderType === 'market' && args.quote.marketOpen === false) {
+    baseBlock = 'Market is closed — use a Limit or Stop order, or wait for session open.';
+  }
+
+  const fieldBlock =
+    qtyError ??
+    riskPctError ??
+    limitPriceError ??
+    stopPriceError ??
+    stopLossError ??
+    takeProfitError ??
+    trailingStopError;
+
+  const commonBlock = baseBlock ?? fieldBlock;
+
+  const buyReason = commonBlock ?? buySideError;
+  const sellReason = commonBlock ?? sellSideError;
+  const buyReady = buyReason === null;
+  const sellReady = sellReason === null;
+
+  const activeReason =
+    args.orderSide === 'buy'
+      ? buyReason
+      : args.orderSide === 'sell'
+        ? sellReason
+        : commonBlock ?? (buyReady || sellReady ? null : buySideError ?? sellSideError);
+
+  return {
+    effectiveEntry,
+    qtyError,
+    limitPriceError,
+    stopPriceError,
+    stopLossError,
+    takeProfitError,
+    trailingStopError,
+    riskPctError,
+    buyReady,
+    sellReady,
+    buyReason,
+    sellReason,
+    ready: activeReason === null,
+    reason: activeReason,
+  };
+}
+
+export function evaluateOrderReadiness(args: {
+  accountsLoaded: boolean;
+  hasAccount: boolean;
+  symbol: string;
+  quote: QuoteData | null;
+  barsLoading: boolean;
+  orderSide?: 'buy' | 'sell' | null;
+  orderType: 'market' | 'limit' | 'stop_market' | 'stop_limit';
+  qty: number;
+  limitPrice: string;
+  stopPrice: string;
+  stopLoss: string;
+  takeProfit: string;
+  trailingStopPct: string;
+  riskPctInput: string;
+  riskMode: 'mt5_free' | 'strict';
+  unprotectedConfirmed: boolean;
+  submitting: boolean;
+  requireProtection?: boolean;
+}): { ready: boolean; reason: string | null } {
+  const v = validateTicketFields({
+    ...args,
+    requireProtection:
+      args.requireProtection !== undefined ? args.requireProtection : args.riskMode === 'strict',
+  });
+  return { ready: v.ready, reason: v.reason };
 }
 
 const TICKET_KEY_PREFIX = 'vibe_ticket_state:';
+const TAB_SESSION_KEY = 'vibe_tab_session_id';
+
+export function getTicketSessionId(): string {
+  try {
+    let id = window.sessionStorage.getItem(TAB_SESSION_KEY);
+    if (!id) {
+      id = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      window.sessionStorage.setItem(TAB_SESSION_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'default_session';
+  }
+}
+
+export function hasOrderDraftFields(state: Partial<TicketPersistedState> | null | undefined): boolean {
+  if (!state) return false;
+  return Boolean(
+    (state.orderType && state.orderType !== 'market') ||
+      (state.stopLoss && state.stopLoss.trim()) ||
+      (state.takeProfit && state.takeProfit.trim()) ||
+      (state.limitPrice && state.limitPrice.trim()) ||
+      (state.stopPrice && state.stopPrice.trim()) ||
+      (state.trailingStopPct && state.trailingStopPct.trim()),
+  );
+}
+
+export interface LoadedTicketResult {
+  state: Partial<TicketPersistedState>;
+  restoredDraftAt: number | null;
+  draftExpired: boolean;
+}
+
+export function parsePersistedTicketState(
+  parsed: Partial<TicketPersistedState> | null,
+  options?: { nowMs?: number; currentSessionId?: string; ttlMs?: number },
+): LoadedTicketResult | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const nowMs = options?.nowMs ?? Date.now();
+  const ttlMs = options?.ttlMs ?? DRAFT_TTL_MS;
+  const currentSessionId = options?.currentSessionId;
+  const hasDraft = hasOrderDraftFields(parsed);
+
+  if (!hasDraft) {
+    return { state: parsed, restoredDraftAt: null, draftExpired: false };
+  }
+
+  const savedAt = typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt) ? parsed.savedAt : null;
+  const tooOld = savedAt == null || nowMs - savedAt > ttlMs;
+  const differentSession =
+    Boolean(currentSessionId) &&
+    Boolean(parsed.sessionId) &&
+    parsed.sessionId !== currentSessionId;
+
+  if (tooOld || differentSession) {
+    // Expire stale order draft while retaining safe symbol/timeframe/risk preferences
+    return {
+      state: {
+        symbol: parsed.symbol,
+        timeframe: parsed.timeframe,
+        riskPctInput: parsed.riskPctInput,
+        orderType: 'market',
+        orderSide: 'buy',
+        stopLoss: '',
+        takeProfit: '',
+        limitPrice: '',
+        stopPrice: '',
+        trailingStopPct: '',
+        unitsQtyManual: false,
+      },
+      restoredDraftAt: null,
+      draftExpired: true,
+    };
+  }
+
+  return {
+    state: parsed,
+    restoredDraftAt: savedAt,
+    draftExpired: false,
+  };
+}
 
 export function loadPersistedTicketState(accountId?: string | null): Partial<TicketPersistedState> | null {
+  return loadPersistedTicketWithMeta(accountId)?.state ?? null;
+}
+
+export function loadPersistedTicketWithMeta(accountId?: string | null): LoadedTicketResult | null {
   try {
     const key = accountId ? `${TICKET_KEY_PREFIX}${accountId}` : `${TICKET_KEY_PREFIX}last`;
     const raw =
@@ -309,7 +574,29 @@ export function loadPersistedTicketState(accountId?: string | null): Partial<Tic
       (accountId ? window.localStorage.getItem(`${TICKET_KEY_PREFIX}last`) : null);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<TicketPersistedState>;
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    const result = parsePersistedTicketState(parsed, {
+      nowMs: Date.now(),
+      currentSessionId: getTicketSessionId(),
+    });
+    if (result?.draftExpired) {
+      // Rewrite storage without the expired draft so it cannot come back
+      savePersistedTicketState(accountId, {
+        symbol: result.state.symbol ?? 'EURUSD=X',
+        timeframe: result.state.timeframe ?? '1h',
+        orderSide: 'buy',
+        orderType: 'market',
+        lots: '',
+        unitsQty: '',
+        unitsQtyManual: false,
+        riskPctInput: result.state.riskPctInput ?? '1.0',
+        stopLoss: '',
+        takeProfit: '',
+        limitPrice: '',
+        stopPrice: '',
+        trailingStopPct: '',
+      });
+    }
+    return result;
   } catch {
     return null;
   }
@@ -320,7 +607,12 @@ export function savePersistedTicketState(
   state: TicketPersistedState,
 ): void {
   try {
-    const payload = JSON.stringify(state);
+    const withMeta: TicketPersistedState = {
+      ...state,
+      savedAt: state.savedAt ?? Date.now(),
+      sessionId: state.sessionId ?? getTicketSessionId(),
+    };
+    const payload = JSON.stringify(withMeta);
     window.localStorage.setItem(`${TICKET_KEY_PREFIX}last`, payload);
     if (accountId) {
       window.localStorage.setItem(`${TICKET_KEY_PREFIX}${accountId}`, payload);
@@ -328,4 +620,25 @@ export function savePersistedTicketState(
   } catch {
     // ignore storage quota / privacy mode errors
   }
+}
+
+export function clearPersistedTicketDraft(
+  accountId: string | null | undefined,
+  keep: { symbol: string; timeframe: string; riskPctInput: string },
+): void {
+  savePersistedTicketState(accountId, {
+    symbol: keep.symbol,
+    timeframe: keep.timeframe,
+    orderSide: 'buy',
+    orderType: 'market',
+    lots: '',
+    unitsQty: '',
+    unitsQtyManual: false,
+    riskPctInput: keep.riskPctInput,
+    stopLoss: '',
+    takeProfit: '',
+    limitPrice: '',
+    stopPrice: '',
+    trailingStopPct: '',
+  });
 }

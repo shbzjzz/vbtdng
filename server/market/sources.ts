@@ -74,16 +74,35 @@ export const binance: MarketSource = {
     if (!sym) throw new Error("unsupported market");
     const interval = options?.interval ?? "1d";
     const bi = BINANCE_INTERVALS[interval] ?? "1d";
-    const limit =
+    const want =
       interval === "1d"
-        ? Math.min(Math.max(days, 5), 1000)
+        ? Math.min(Math.max(days, 5), 2000)
         : Math.min(options?.bars ?? 400, 1000);
-    const data = await fetchJson<Array<[number, string, string, string, string, string, number]>>(
-      `https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${bi}&limit=${limit}`,
-    );
-    if (!Array.isArray(data) || !data.length) throw new Error("no data");
+    type Kline = [number, string, string, string, string, string, number];
+    let raw: Kline[] = [];
+    if (interval === "1d" && want > 1000) {
+      const page2 = await fetchJson<Kline[]>(
+        `https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${bi}&limit=1000`,
+      );
+      if (!Array.isArray(page2) || !page2.length) throw new Error("no data");
+      const firstOpenTs = page2[0][0];
+      const rem = Math.min(1000, want - page2.length);
+      let page1: Kline[] = [];
+      if (rem > 0 && firstOpenTs > 0) {
+        page1 = await fetchJson<Kline[]>(
+          `https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${bi}&limit=${rem}&endTime=${firstOpenTs - 1}`,
+        ).catch(() => []);
+      }
+      raw = [...(Array.isArray(page1) ? page1 : []), ...page2];
+    } else {
+      const data = await fetchJson<Kline[]>(
+        `https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${bi}&limit=${want}`,
+      );
+      if (!Array.isArray(data) || !data.length) throw new Error("no data");
+      raw = data;
+    }
     const now = Date.now();
-    const bars: CandleBar[] = data.map((k) => ({
+    const bars: CandleBar[] = raw.map((k) => ({
       date: barDate(k[0], interval),
       ts: k[0],
       open: parseFloat(k[1]),
@@ -705,10 +724,12 @@ interface YahooChartResult {
 
 async function yahooChart(ysym: string, range: string, interval: string): Promise<YahooChartResult> {
   const data = await fetchJson<{
-    chart: { result?: YahooChartResult[]; error?: { description?: string } };
+    chart?: { result?: YahooChartResult[] | null; error?: { description?: string } | null };
   }>(`${CHART_URL}/${encodeURIComponent(ysym)}?range=${range}&interval=${interval}&includePrePost=false`);
-  const result = data.chart.result?.[0];
-  if (!result) throw new Error(data.chart.error?.description ?? "no data");
+  const result = data?.chart?.result?.[0];
+  if (!result || !result.meta) {
+    throw new Error(data?.chart?.error?.description ?? `No market chart data returned for ${ysym}`);
+  }
   return result;
 }
 

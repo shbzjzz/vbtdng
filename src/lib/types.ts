@@ -63,7 +63,6 @@ export interface WorkspaceUserSummary {
   username: string;
   isOwner: boolean;
   mfaEnabled: boolean;
-  passwordHashFormat: string;
   passwordUpdatedAt: number | null;
   createdAt: number;
 }
@@ -126,17 +125,25 @@ export interface QuoteData {
   asOf?: string | null;
   stale?: boolean;
   staleReason?: string | null;
+  cached?: boolean;
+  fetchedAt?: string;
 }
 
 export interface VerifyResult {
   symbol: string;
   status: string;
   freshSources: number;
+  pricedSources?: number;
   spreadPct?: number | null;
+  disagreementDetail?: string | null;
   sources?: Array<{
     source: string;
+    label?: string;
     price?: number;
-    lagSec?: number;
+    lagSec?: number | null;
+    asOf?: string | null;
+    stale?: boolean;
+    note?: string;
     error?: string;
   }>;
 }
@@ -270,6 +277,136 @@ export interface SignalCandidate {
   pnlPct?: number | null;
   planStatus?: string | null;
   createdAt?: string | number;
+  pattern5y?: Pattern5yConfirmation | null;
+}
+
+export type Pattern5yAgreementState = 'confirmed' | 'contradicts' | 'neutral' | 'stale' | 'computing';
+
+export interface FreshnessGateResult {
+  gateVersion: string;
+  status: 'fresh' | 'market_closed' | 'quote_stale' | 'no_live_quote';
+  stale: boolean;
+  marketOpen: boolean;
+  quoteAsOf: string | null;
+  quoteAgeSec: number | null;
+  staleLimitSec: number;
+  barCloseAsOf: string | null;
+  barCloseAgeSec: number | null;
+  cacheAgeSec: number;
+  cacheTtlSec: number;
+  anchoredToBarClose: boolean;
+  failedInput: 'market_closed' | 'no_live_quote' | 'quote_stale' | 'quote_provider_stale' | null;
+  reason: string | null;
+}
+
+export interface Pattern5yVerdict {
+  symbol: string;
+  bias: 'buy' | 'sell' | 'neutral';
+  bullishPct: number;
+  bearishPct: number;
+  sidewaysPct: number;
+  expectedReturnPct: number;
+  k: number;
+  yearsCovered: number;
+  barsAnalyzed: number;
+  isShortHistory: boolean;
+  quoteAsOf: string | null;
+  quoteAgeSec: number | null;
+  quoteSource: string;
+  barCloseAgeSec?: number | null;
+  stale: boolean;
+  marketOpen: boolean;
+  staleReason: string | null;
+  computedAt: string;
+  cacheAgeSec: number;
+  cacheTtlSec?: number;
+  cached: boolean;
+  gateVersion?: string;
+  freshnessGate?: FreshnessGateResult;
+}
+
+export interface Pattern5yConfirmation {
+  state: Pattern5yAgreementState;
+  rawState: Pattern5yAgreementState;
+  timeframeEligible: boolean;
+  badgeLabel: string | null;
+  contextText: string;
+  methodNote: string;
+  gateVersion?: string;
+  freshnessGate?: FreshnessGateResult | null;
+  verdict: Pattern5yVerdict | null;
+}
+
+export interface Shadow5yLogEntry {
+  id: string;
+  signalId: string | null;
+  loggedAtDubai: string;
+  symbol: string;
+  timeframe: string;
+  direction: string;
+  grade: string | null;
+  qualityScore: number | null;
+  edgeR: number | null;
+  entry: number;
+  stopLoss: number;
+  takeProfit: number;
+  bias5y: string | null;
+  bullishPct: number | null;
+  bearishPct: number | null;
+  sidewaysPct: number | null;
+  expectedReturnPct: number | null;
+  kAnalogs: number | null;
+  yearsCovered: number | null;
+  agreementState: Pattern5yAgreementState;
+  rawAgreementState: string | null;
+  timeframeEligible: boolean;
+  quoteAsOf: string | null;
+  quoteAgeSec: number | null;
+  stale: boolean;
+  marketOpen: boolean;
+  source: string;
+  gateVersion?: string | null;
+  preFix?: boolean;
+  createdAt: number;
+}
+
+export interface Pattern5yOutcomeBucket {
+  n: number;
+  wins: number;
+  losses: number;
+  expired: number;
+  winRate: number | null;
+  avgR: number | null;
+  netR: number | null;
+  totalNetR?: number | null;
+  profitFactor: number | null;
+}
+
+export interface Pattern5yStatsBreakdown {
+  all: {
+    confirmed: Pattern5yOutcomeBucket;
+    contradicts: Pattern5yOutcomeBucket;
+    neutral: Pattern5yOutcomeBucket;
+    stale: Pattern5yOutcomeBucket;
+    preFixExcluded?: Pattern5yOutcomeBucket;
+    untracked: Pattern5yOutcomeBucket;
+  };
+  gradeAB: {
+    confirmed: Pattern5yOutcomeBucket;
+    contradicts: Pattern5yOutcomeBucket;
+    neutral: Pattern5yOutcomeBucket;
+    stale: Pattern5yOutcomeBucket;
+    preFixExcluded?: Pattern5yOutcomeBucket;
+    untracked: Pattern5yOutcomeBucket;
+  };
+  minSampleForGradeInfluence: number;
+  confirmedResolvedCount: number;
+  readyForGradeInfluence: boolean;
+  excludedPreFixSignals?: number;
+  excludedPreFixSnapshots?: number;
+  postFixShadowSnapshots?: number;
+  preFixExclusionNote?: string | null;
+  methodNote: string;
 }
 
 export interface SignalCardData {
@@ -292,9 +429,11 @@ export interface SignalCardData {
   blockedBy?: string | null;
   quoteAsOf?: string | null;
   priceSource?: string | null;
+  marketOpen?: boolean;
   stale?: boolean;
   staleReason?: string | null;
   watchOnly?: boolean;
+  pattern5y?: Pattern5yConfirmation | null;
 }
 
 export interface SignalStats {
@@ -311,6 +450,7 @@ export interface SignalStats {
   netR?: number | null;
   totalNetR?: number | null;
   profitFactor?: number | null;
+  byPattern5y?: Pattern5yStatsBreakdown;
 }
 
 export interface ProtectiveOrder {
@@ -498,6 +638,17 @@ export interface PositionSizingResult {
   warnings: string[];
 }
 
+export interface NotificationTradeSetup {
+  symbol: string;
+  side: 'buy' | 'sell';
+  entry?: number | null;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  grade?: string | null;
+  timeframe?: string | null;
+  note?: string;
+}
+
 export interface NotificationItem {
   id: string;
   type?: string;
@@ -508,6 +659,7 @@ export interface NotificationItem {
   symbol?: string | null;
   read: boolean;
   createdAt?: string | number;
+  tradeSetup?: NotificationTradeSetup | null;
 }
 
 export interface NotificationPreferences {
@@ -526,7 +678,7 @@ export interface NotificationPreferences {
   };
   browserPush: boolean;
   telegramEnabled: boolean;
-  telegramChatId: string | null;
+  telegramChatIdConfigured: boolean;
   telegramBotConfigured: boolean;
   updatedAt: number;
 }
@@ -620,6 +772,196 @@ export interface ScanTask {
   active: boolean;
   lastRunAt?: string | number | null;
   lastError?: string | null;
+  autoTrade?: boolean;
+  autoTradeAccountId?: string | null;
+  autoTradeMinGrade?: 'A' | 'B';
+  autoTradeRiskPct?: number;
+  autoTradeMaxTradesPerRun?: number;
+  lastRunSummary?: string | null;
+}
+
+export interface HistoricalPatternMatch {
+  startDate: string;
+  endDate: string;
+  similarityPct: number;
+  priceCorrPct: number;
+  rsiAtMatch: number | null;
+  macdHistAtMatch: number | null;
+  macdState: 'bullish' | 'bearish' | 'neutral';
+  return20Pct: number;
+  maxFavorablePct: number;
+  maxAdversePct: number;
+  outcome: 'bullish' | 'bearish' | 'sideways';
+  isOutlier: boolean;
+  forwardPathPct: number[];
+}
+
+export interface ForecastPoint {
+  step: number;
+  projectedPrice: number;
+  lowBandPrice: number;
+  highBandPrice: number;
+  expectedPct: number;
+}
+
+export interface PatternKeyLevel {
+  price: number;
+  type: 'support' | 'resistance';
+  touches: number;
+  strength: number;
+  distancePct: number;
+}
+
+export interface AnalogSensitivityPoint {
+  k: number;
+  actualCount: number;
+  expectedReturnPct: number;
+  bullishPct: number;
+  bearishPct: number;
+  sidewaysPct: number;
+  bias: 'buy' | 'sell' | 'neutral';
+}
+
+export interface WalkForwardValidationSummary {
+  samples: number;
+  directionalCalls: number;
+  directionalHitRatePct: number | null;
+  baseRateBullPct: number | null;
+  naiveMajorityRatePct: number | null;
+  edgeVsBasePct: number | null;
+  calibrated: boolean;
+  calibrationLabel: string;
+}
+
+export interface HistoricalPatternReport {
+  symbol: string;
+  market: string;
+  timeframe: string;
+  analyzedAt: string;
+  currentPrice: number;
+  quoteSource: string;
+  quoteAsOf: string | null;
+  quoteAgeSec: number | null;
+  quoteCached: boolean;
+  anchoredToBarClose: boolean;
+  barCloseAgeSec?: number | null;
+  cacheAgeSec?: number;
+  cacheTtlSec?: number;
+  cacheComputedAt?: string;
+  patternCached?: boolean;
+  marketOpen: boolean;
+  stale: boolean;
+  staleReason: string | null;
+  freshnessGate?: FreshnessGateResult;
+  history: {
+    barsAnalyzed: number;
+    yearsCovered: number;
+    targetYears: number;
+    isShortHistory: boolean;
+    windowLabel: string;
+    confidenceLevel: 'standard' | 'reduced';
+    confidenceNote: string | null;
+    backtestAlignmentNote: string;
+    fromDate: string;
+    toDate: string;
+    source: string;
+    windowBars: number;
+    forecastHorizonBars: number;
+  };
+  indicators: {
+    rsi14: number | null;
+    rsiState: 'overbought' | 'oversold' | 'bullish' | 'bearish' | 'neutral';
+    macd: number | null;
+    macdSignal: number | null;
+    macdHist: number | null;
+    macdState: 'bullish_cross' | 'bearish_cross' | 'bullish' | 'bearish' | 'neutral';
+    atr14: number;
+    atrPct: number;
+    ema20: number | null;
+    ema50: number | null;
+    ema200: number | null;
+    patternLabel: string;
+  };
+  keyLevels: PatternKeyLevel[];
+  nearestSupport: number | null;
+  nearestResistance: number | null;
+  supportNote: string | null;
+  resistanceNote: string | null;
+  recentCloses: Array<{ date: string; close: number }>;
+  matches: HistoricalPatternMatch[];
+  forecast: {
+    horizonBars: number;
+    bias: 'buy' | 'sell' | 'neutral';
+    biasDerivation: string;
+    momentumAlignment: 'confirming' | 'diverging' | 'neutral';
+    momentumNote: string;
+    bullishProbPct: number;
+    bearishProbPct: number;
+    sidewaysProbPct: number;
+    expectedReturnPct: number;
+    rawExpectedReturnPct: number;
+    outlierDampened: boolean;
+    expectedTargetPrice: number;
+    medianMaxUpPct: number;
+    medianMaxDownPct: number;
+    extremeMaxUpPct: number;
+    extremeMaxDownPct: number;
+    path: ForecastPoint[];
+  };
+  tradePlan: {
+    direction: 'buy' | 'sell' | 'neutral';
+    entry: number | null;
+    stopLoss: number | null;
+    takeProfit: number | null;
+    riskReward: number | null;
+    stopAtr: number | null;
+    tpAtr: number | null;
+    slDistancePct: number | null;
+    tpDistancePct: number | null;
+    derivationBasis: 'projection_and_sr' | 'blocked_no_levels';
+    slSource: string | null;
+    tpSource: string | null;
+    reachabilityNote: string;
+    tradeable: boolean;
+    blockedReason: string | null;
+    changeVerdictCondition: string | null;
+  };
+  methodology: {
+    similarityFormula: string;
+    weightingRule: string;
+    analogCountUsed: number;
+    totalCandidatesScanned: number;
+    sensitivity: AnalogSensitivityPoint[];
+    pricePercentile: {
+      pct: number;
+      windowLow: number;
+      windowHigh: number;
+      label: string;
+    };
+    outlierDisclosure: string | null;
+    walkForward: WalkForwardValidationSummary;
+  };
+  gradeImpact: {
+    affectsGrade: boolean;
+    label: string;
+    detail: string;
+  };
+  report: {
+    headline: string;
+    patternSummary: string;
+    indicatorSummary: string;
+    analogSummary: string;
+    forecastSummary: string;
+    riskNote: string;
+  };
+}
+
+export interface MarketSessionSummary {
+  asOf: string;
+  fxOpen: boolean;
+  fxSessions: Array<{ name: string; open: boolean; localTime?: string; hoursUtc?: string }>;
+  openSessionNames: string[];
+  label: string;
 }
 
 export interface MacroOverview {
@@ -627,7 +969,8 @@ export interface MacroOverview {
   calendarTotalLoaded?: number;
   fearGreed?: { value: number; label: string; updatedAt?: string; source?: string } | null;
   calendar?: EconomicEventItem[];
-  fxSessions?: Array<{ name: string; open: boolean; hoursUtc?: string }>;
+  fxSessions?: Array<{ name: string; open: boolean; localTime?: string; hoursUtc?: string }>;
+  sessionSummary?: MarketSessionSummary;
 }
 
 export type BacktestStrategyId =
