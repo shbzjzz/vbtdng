@@ -64,6 +64,10 @@ export interface Pattern5yVerdict {
   biasDerivation: string;
   gateVersion: typeof PATTERN_5Y_GATE_VERSION;
   freshnessGate: FreshnessGateResult;
+  walkForwardHitRatePct?: number | null;
+  baseRatePct?: number | null;
+  edgeVsBasePct?: number | null;
+  belowBaseRate?: boolean;
 }
 
 export interface Pattern5yConfirmation {
@@ -75,6 +79,8 @@ export interface Pattern5yConfirmation {
   methodNote: string;
   gateVersion: typeof PATTERN_5Y_GATE_VERSION;
   freshnessGate?: FreshnessGateResult | null;
+  belowBaseRate?: boolean;
+  belowBaseRateLabel?: string | null;
   verdict: Pattern5yVerdict | null;
 }
 
@@ -127,6 +133,7 @@ export interface WalkForwardValidationSummary {
   baseRateBullPct: number | null;
   naiveMajorityRatePct: number | null;
   edgeVsBasePct: number | null;
+  belowBaseRate?: boolean;
   calibrated: boolean;
   calibrationLabel: string;
 }
@@ -1061,6 +1068,7 @@ function runAnalogWalkForward(args: {
     directionalHitRatePct != null && naiveMajorityRatePct != null
       ? Math.round((directionalHitRatePct - naiveMajorityRatePct) * 10) / 10
       : null;
+  const belowBaseRate = edgeVsBasePct != null && edgeVsBasePct < 0;
 
   return {
     samples,
@@ -1069,9 +1077,11 @@ function runAnalogWalkForward(args: {
     baseRateBullPct,
     naiveMajorityRatePct,
     edgeVsBasePct,
+    belowBaseRate,
     calibrated: false,
-    calibrationLabel:
-      "Uncalibrated context — analog split reflects similarity-weighted past matches, not a calibrated trading probability",
+    calibrationLabel: belowBaseRate
+      ? `below base rate — context only (walk-forward ${directionalHitRatePct?.toFixed(1)}% vs base ${naiveMajorityRatePct?.toFixed(1)}%)`
+      : "Uncalibrated context — analog split reflects similarity-weighted past matches, not a calibrated trading probability",
   };
 }
 
@@ -1605,6 +1615,10 @@ export function extractPatternVerdict(
     biasDerivation: report.forecast.biasDerivation,
     gateVersion: PATTERN_5Y_GATE_VERSION,
     freshnessGate: gate,
+    walkForwardHitRatePct: report.methodology.walkForward.directionalHitRatePct,
+    baseRatePct: report.methodology.walkForward.naiveMajorityRatePct,
+    edgeVsBasePct: report.methodology.walkForward.edgeVsBasePct,
+    belowBaseRate: Boolean(report.methodology.walkForward.belowBaseRate),
   };
 }
 
@@ -1711,12 +1725,16 @@ export function evaluatePatternAgreement(args: {
     else if (isBull5y) rawState = "contradicts";
   }
 
+  const belowBaseRate = Boolean(v.belowBaseRate || (v.edgeVsBasePct != null && v.edgeVsBasePct < 0));
+  const belowBaseRateLabel = belowBaseRate ? "below base rate — context only" : null;
+  const baseRateSuffix = belowBaseRate ? " · below base rate — context only" : "";
+
   if (!timeframeEligible) {
     // 15m/1h/30m: plain 5Y context text only, never a confirmation/contradiction badge
     const contextText =
-      biasWord === "Neutral"
+      (biasWord === "Neutral"
         ? `5Y context (${yearsText}): Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText})`
-        : `5Y context (${yearsText}): ${biasWord} ${domPct}% · proj ${projText}`;
+        : `5Y context (${yearsText}): ${biasWord} ${domPct}% · proj ${projText}`) + baseRateSuffix;
     return {
       state: "neutral",
       rawState,
@@ -1726,6 +1744,8 @@ export function evaluatePatternAgreement(args: {
       methodNote: PATTERN_CONFIRMATION_METHOD_NOTE,
       gateVersion: PATTERN_5Y_GATE_VERSION,
       freshnessGate: v.freshnessGate,
+      belowBaseRate,
+      belowBaseRateLabel,
       verdict: v,
     };
   }
@@ -1736,11 +1756,13 @@ export function evaluatePatternAgreement(args: {
       state: "confirmed",
       rawState: "confirmed",
       timeframeEligible: true,
-      badgeLabel: `5Y ✓ Confirms ${dirLabel} · ${biasWord} ${domPct}% · proj ${projText} · ${yearsText}`,
-      contextText: `5Y confirms ${dirLabel}: ${biasWord} ${domPct}%, proj ${projText}, k=${v.k}, ${yearsText}`,
+      badgeLabel: `5Y ✓ Confirms ${dirLabel} · ${biasWord} ${domPct}% · proj ${projText} · ${yearsText}${baseRateSuffix}`,
+      contextText: `5Y confirms ${dirLabel}: ${biasWord} ${domPct}%, proj ${projText}, k=${v.k}, ${yearsText}${baseRateSuffix}`,
       methodNote: PATTERN_CONFIRMATION_METHOD_NOTE,
       gateVersion: PATTERN_5Y_GATE_VERSION,
       freshnessGate: v.freshnessGate,
+      belowBaseRate,
+      belowBaseRateLabel,
       verdict: v,
     };
   }
@@ -1750,11 +1772,13 @@ export function evaluatePatternAgreement(args: {
       state: "contradicts",
       rawState: "contradicts",
       timeframeEligible: true,
-      badgeLabel: `5Y ⚠ Contradicts · ${biasWord} ${domPct}% · proj ${projText} · ${yearsText}`,
-      contextText: `5Y contradicts ${args.direction.toUpperCase()}: ${biasWord} ${domPct}%, proj ${projText}, k=${v.k}, ${yearsText}`,
+      badgeLabel: `5Y ⚠ Contradicts · ${biasWord} ${domPct}% · proj ${projText} · ${yearsText}${baseRateSuffix}`,
+      contextText: `5Y contradicts ${args.direction.toUpperCase()}: ${biasWord} ${domPct}%, proj ${projText}, k=${v.k}, ${yearsText}${baseRateSuffix}`,
       methodNote: PATTERN_CONFIRMATION_METHOD_NOTE,
       gateVersion: PATTERN_5Y_GATE_VERSION,
       freshnessGate: v.freshnessGate,
+      belowBaseRate,
+      belowBaseRateLabel,
       verdict: v,
     };
   }
@@ -1764,10 +1788,12 @@ export function evaluatePatternAgreement(args: {
     rawState: "neutral",
     timeframeEligible: true,
     badgeLabel: null,
-    contextText: `5Y: Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText} · ${yearsText})`,
+    contextText: `5Y: Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText} · ${yearsText})${baseRateSuffix}`,
     methodNote: PATTERN_CONFIRMATION_METHOD_NOTE,
     gateVersion: PATTERN_5Y_GATE_VERSION,
     freshnessGate: v.freshnessGate,
+    belowBaseRate,
+    belowBaseRateLabel,
     verdict: v,
   };
 }

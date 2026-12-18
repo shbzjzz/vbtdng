@@ -944,3 +944,169 @@ export function calibrateProbability(input: {
       `OOS ECE=${calibration.oosEce?.toFixed(3) ?? "n/a"}).`,
   };
 }
+
+export const GRADE_PROOF_SAMPLE_MIN = 100;
+
+export interface GradeCalibrationPolicy {
+  monitorStatus: "healthy" | "warning" | "degraded";
+  calibrationDegraded: boolean;
+  maxAllowedGrade: "A" | "B";
+  monotonicVerified: boolean;
+  gradeOrderingInverted: boolean;
+  label: string;
+  resolvedByGrade: Record<"A" | "B" | "C" | "D", number>;
+  expectancyByGrade: Record<"A" | "B" | "C" | "D", number | null>;
+  rollingThresholds: {
+    source: "ledger_calibrated" | "default_unproven";
+    minQualityA: number;
+    minQualityB: number;
+    minNetEdgeA: number;
+    minNetEdgeB: number;
+  };
+}
+
+/**
+ * Builds the live grade-calibration policy from resolved ledger signals and the
+ * research monitoring status:
+ * - If monitor status is DEGRADED or calibration is degraded vs raw baseline:
+ *   caps ALL grades at B and labels every card "uncalibrated — calibration degraded".
+ * - Requires A expectancy > B expectancy > C expectancy on n >= 100 resolved signals
+ *   before grades are considered calibrated/proven; otherwise labels "uncalibrated"
+ *   (and caps at B if inverted on n >= 30).
+ * - Recalculates rolling quality/edge thresholds from resolved ledger expectancy once
+ *   n >= 100 resolved signals exist.
+ */
+export function buildGradeCalibrationPolicy(input: {
+  resolvedSignals: CalibrationSignalSample[];
+  calibrationReport?: CalibrationReport;
+  monitorStatus?: "healthy" | "warning" | "degraded";
+}): GradeCalibrationPolicy {
+  const report = input.calibrationReport ?? buildCalibrationReport(input.resolvedSignals);
+  const byGrade = report.segments.byGrade;
+
+  const resolvedByGrade: Record<"A" | "B" | "C" | "D", number> = {
+    A: byGrade.A?.resolvedTrades ?? 0,
+    B: byGrade.B?.resolvedTrades ?? 0,
+    C: byGrade.C?.resolvedTrades ?? 0,
+    D: byGrade.D?.resolvedTrades ?? 0,
+  };
+  const expectancyByGrade: Record<"A" | "B" | "C" | "D", number | null> = {
+    A: byGrade.A?.netExpectancyR ?? null,
+    B: byGrade.B?.netExpectancyR ?? null,
+    C: byGrade.C?.netExpectancyR ?? null,
+    D: byGrade.D?.netExpectancyR ?? null,
+  };
+
+  const calibrationDegraded =
+    input.monitorStatus === "degraded" ||
+    report.calibration.status === "degraded" ||
+    Boolean(report.calibration.degradedVsRaw);
+
+  const hasMinForOrdering =
+    resolvedByGrade.A >= GRADE_PROOF_SAMPLE_MIN &&
+    resolvedByGrade.B >= GRADE_PROOF_SAMPLE_MIN &&
+    resolvedByGrade.C >= GRADE_PROOF_SAMPLE_MIN;
+
+  const monotonicAB =
+    expectancyByGrade.A != null &&
+    expectancyByGrade.B != null &&
+    expectancyByGrade.A > expectancyByGrade.B;
+  const monotonicBC =
+    expectancyByGrade.B != null &&
+    expectancyByGrade.C != null &&
+    expectancyByGrade.B > expectancyByGrade.C;
+
+  const monotonicVerified = hasMinForOrdering && monotonicAB && monotonicBC && !calibrationDegraded;
+
+  const gradeOrderingInverted = Boolean(
+    (resolvedByGrade.A >= 30 &&
+      resolvedByGrade.D >= 30 &&
+      expectancyByGrade.D != null &&
+      expectancyByGrade.A != null &&
+      expectancyByGrade.D > expectancyByGrade.A) ||
+      (resolvedByGrade.A >= 30 &&
+        resolvedByGrade.C >= 30 &&
+        expectancyByGrade.C != null &&
+        expectancyByGrade.A != null &&
+        expectancyByGrade.C > expectancyByGrade.A) ||
+      (resolvedByGrade.A >= GRADE_PROOF_SAMPLE_MIN &&
+        resolvedByGrade.B >= GRADE_PROOF_SAMPLE_MIN &&
+        !monotonicAB),
+  );
+
+  // Recalculate rolling thresholds when n >= 100 resolved signals have raw scores
+  let minQualityA = 75;
+  let minQualityB = 60;
+  let minNetEdgeA = 0.45;
+  let minNetEdgeB = 0.4;
+  let thresholdSource: "ledger_calibrated" | "default_unproven" = "default_unproven";
+
+  const scoredResolved = input.resolvedSignals
+    .filter((r) => (r.status === "win" || r.status === "loss" || r.status === "expired") && r.rawScore != null)
+    .slice(-300);
+
+  if (scoredResolved.length >= GRADE_PROOF_SAMPLE_MIN && !calibrationDegraded) {
+    // Find lowest quality score cutoffs (between 60..88) whose resolved bucket has strictly positive net expectancy
+    const expAbove = (cut: number) => {
+      const sub = scoredResolved.filter((r) => (r.rawScore ?? 0) >= cut);
+      if (sub.length < 20) return null;
+      const avg = sub.reduce((a, r) => a + (r.netR ?? r.rMultiple ?? 0), 0) / sub.length;
+      return avg;
+    };
+    let bestACut = 75;
+    let bestAExp = -Infinity;
+    for (let cut = 70; cut <= 88; cut += 2) {
+      const e = expAbove(cut);
+      if (e != null && e > bestAExp) {
+        bestAExp = e;
+        bestACut = cut;
+      }
+    }
+    let bestBCut = 60;
+    let bestBExp = -Infinity;
+    for (let cut = 56; cut <= Math.max(58, bestACut - 6); cut += 2) {
+      const e = expAbove(cut);
+      if (e != null && e > bestBExp) {
+        bestBExp = e;
+        bestBCut = cut;
+      }
+    }
+    if (bestAExp > 0 && bestAExp > bestBExp) {
+      minQualityA = bestACut;
+      minQualityB = bestBCut;
+      minNetEdgeA = Math.max(0.4, round(bestAExp, 2));
+      minNetEdgeB = Math.max(0.4, round(Math.max(0.4, bestBExp), 2));
+      thresholdSource = "ledger_calibrated";
+    }
+  }
+
+  const maxAllowedGrade: "A" | "B" =
+    calibrationDegraded || gradeOrderingInverted ? "B" : "A";
+
+  const label = calibrationDegraded
+    ? "uncalibrated — calibration degraded"
+    : gradeOrderingInverted
+      ? "uncalibrated — grade ordering inverted"
+      : monotonicVerified
+        ? "calibrated (ledger-verified A > B > C)"
+        : "uncalibrated";
+
+  return {
+    monitorStatus: calibrationDegraded ? "degraded" : (input.monitorStatus ?? "warning"),
+    calibrationDegraded,
+    maxAllowedGrade,
+    monotonicVerified,
+    gradeOrderingInverted,
+    label,
+    resolvedByGrade,
+    expectancyByGrade,
+    rollingThresholds: {
+      source: thresholdSource,
+      minQualityA,
+      minQualityB,
+      minNetEdgeA,
+      minNetEdgeB,
+    },
+  };
+}
+

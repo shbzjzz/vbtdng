@@ -257,6 +257,8 @@ export function summarizeTrades(
     winRate: w.winRate,
     prob: cal.prob,
     breakevenWinRate: cal.breakeven,
+    grossExpectancyR: Math.round((cal.prob * params.rr - (1 - cal.prob)) * 10000) / 10000,
+    costR: Math.round(w.costR * 10000) / 10000,
     expectancyR: cal.expectancyR,
     profitFactor: Math.min(w.profitFactor, 20),
     wilsonLower: wilsonLower(all.wins, all.trades),

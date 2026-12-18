@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Download,
   Edit3,
   ExternalLink,
   Play,
@@ -18,8 +19,10 @@ import { api, fmtPrice, fmtRelativeTime, fmtTimestamp } from '../lib/api';
 import { formatDisplaySymbol } from '../lib/ticket';
 import type {
   Grade,
+  GradeCalibrationPolicy,
   HistoricalPatternReport,
   MacroOverview,
+  MeasuredSlippageProfile,
   PaperAccount,
   Pattern5yVerdict,
   QuoteData,
@@ -86,6 +89,7 @@ function isMarketClosed(s: SignalCandidate): boolean {
 }
 
 function isWatchlistOnly(s: SignalCandidate): boolean {
+  const effectiveEdge = s.netEdgeR ?? s.edgeR ?? null;
   return (
     s.grade === 'C' ||
     s.grade === 'D' ||
@@ -94,7 +98,7 @@ function isWatchlistOnly(s: SignalCandidate): boolean {
     isSignalStale(s) ||
     isMarketClosed(s) ||
     (s.status != null && s.status !== 'open') ||
-    (s.edgeR != null && Math.round(s.edgeR * 100) / 100 <= 0)
+    (effectiveEdge != null && Math.round(effectiveEdge * 100) / 100 <= 0)
   );
 }
 
@@ -259,8 +263,11 @@ export function SignalsView({
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState<string>('all');
   const [ledgerPage, setLedgerPage] = useState(1);
   const [stats, setStats] = useState<SignalStats | null>(null);
+  const [calibrationPolicy, setCalibrationPolicy] = useState<GradeCalibrationPolicy | null>(null);
+  const [slippageProfile, setSlippageProfile] = useState<MeasuredSlippageProfile | null>(null);
   const [monitoring, setMonitoring] = useState<ResearchMonitoringSummary | null>(null);
   const [verifyingOutcomes, setVerifyingOutcomes] = useState(false);
+  const [exportingLedger, setExportingLedger] = useState<'csv' | 'json' | null>(null);
 
   // Tasks & Paper Auto-Trade state
   const [tasks, setTasks] = useState<ScanTask[]>([]);
@@ -343,6 +350,8 @@ export function SignalsView({
       });
       setSavedSignals(unique);
       setStats(res.stats || null);
+      setCalibrationPolicy(res.calibrationPolicy || null);
+      setSlippageProfile(res.slippageProfile || res.stats?.measuredSlippage || null);
       setMonitoring(metricsRes?.monitoring || null);
       setShadowLogs(res.shadowLogs || []);
       setLedgerPage((prev) => {
@@ -1122,13 +1131,24 @@ export function SignalsView({
                           Boolean(sig.pattern5y?.freshnessGate?.stale);
                         const tradeBlocked = isWatchlistOnly(sig) || stale || marketClosed;
                         const quoteSource = sig.dataQuality?.quoteSource || sig.dataSource || null;
+                        const effectiveNetEdge = sig.netEdgeR ?? sig.edgeR ?? null;
+                        const calibrationBanner =
+                          sig.gradeCalibrationLabel ||
+                          (sig.uncalibrated ? 'uncalibrated' : null);
+                        const proofLabel =
+                          sig.gradeProofLabel ||
+                          (sig.gradeResolvedN != null
+                            ? sig.gradeProven
+                              ? `n=${sig.gradeResolvedN}/100 — proven`
+                              : `n=${sig.gradeResolvedN}/100 — unproven`
+                            : 'n=0/100 — unproven');
                         return (
                           <div
                             key={`${sig.symbol}-${sig.timeframe}-${sig.setup}`}
                             className="rounded-xl bg-[#121821] border border-white/[0.07] p-4 flex flex-col justify-between gap-3.5 hover:border-white/[0.14] transition-colors"
                           >
                             {/* Header: Clean Symbol + Direction */}
-                            <div>
+                            <div className="space-y-2">
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-baseline gap-2 min-w-0">
                                   <span className="text-[15px] font-semibold text-slate-50 truncate" title={sig.symbol}>
@@ -1137,6 +1157,11 @@ export function SignalsView({
                                   <span className="font-mono-num text-xs text-slate-400 shrink-0">
                                     {sig.timeframe}
                                   </span>
+                                  {sig.rawGrade && sig.rawGrade !== sig.grade && (
+                                    <span className="font-mono-num text-[10px] text-amber-300 shrink-0">
+                                      capped {sig.rawGrade}→{sig.grade}
+                                    </span>
+                                  )}
                                 </div>
                                 <span
                                   className={`text-xs font-bold tracking-wide shrink-0 ${
@@ -1148,15 +1173,15 @@ export function SignalsView({
                               </div>
 
                               {/* Clean unboxed metadata line */}
-                              <div className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                 <span className="text-slate-300">
                                   {sig.setupLabel || sig.setup || 'Trend setup'}
                                 </span>
                                 <span className="text-slate-600">·</span>
                                 <span className="font-mono-num">
-                                  {sig.prob != null
+                                  {sig.gradeProven && sig.prob != null
                                     ? `${Math.round(sig.prob * 100)}% win est.`
-                                    : `Score ${sig.strength}`}
+                                    : proofLabel}
                                 </span>
                                 {sig.qualityScore != null && (
                                   <>
@@ -1164,20 +1189,16 @@ export function SignalsView({
                                     <span className="font-mono-num text-slate-500">Q{sig.qualityScore}</span>
                                   </>
                                 )}
-                                {sig.edgeR != null && (
-                                  <>
-                                    <span className="text-slate-600">·</span>
-                                    <span
-                                      className={`font-mono-num ${
-                                        sig.edgeR >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
-                                      }`}
-                                    >
-                                      {sig.edgeR >= 0 ? '+' : ''}
-                                      {sig.edgeR.toFixed(2)}R
-                                    </span>
-                                  </>
-                                )}
                               </div>
+
+                              {calibrationBanner && (
+                                <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-1">
+                                  <span className="font-medium">{calibrationBanner}</span>
+                                  <span className="font-mono-num text-[10px] text-amber-300/90">
+                                    {proofLabel}
+                                  </span>
+                                </div>
+                              )}
                             </div>
 
                             {/* Price Levels: Flat hairline row (no nested dark box!) */}
@@ -1209,6 +1230,49 @@ export function SignalsView({
                                     {fmtPrice(sig.takeProfit, sig.symbol)}
                                   </div>
                                 </div>
+                              </div>
+                            )}
+
+                            {/* Gross / Cost (Spread + Measured Slippage) / Net Edge */}
+                            {(sig.grossEdgeR != null || effectiveNetEdge != null) && (
+                              <div className="rounded-lg bg-[#0A0D12] border border-white/[0.06] px-2.5 py-1.5 font-mono-num text-[11px] flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                                <span className="text-slate-400">
+                                  Gross{' '}
+                                  <strong className="text-slate-200">
+                                    {sig.grossEdgeR != null
+                                      ? `${sig.grossEdgeR >= 0 ? '+' : ''}${sig.grossEdgeR.toFixed(2)}R`
+                                      : '—'}
+                                  </strong>
+                                </span>
+                                <span className="text-slate-500">
+                                  Cost{' '}
+                                  <span className="text-amber-300">
+                                    -{(sig.totalCostR ?? ((sig.spreadCostR ?? 0) + (sig.measuredSlippageR ?? 0))).toFixed(2)}R
+                                  </span>
+                                  {sig.measuredSlippageR != null
+                                    ? ` (slip ${sig.measuredSlippageR.toFixed(2)}R)`
+                                    : ''}
+                                </span>
+                                <span
+                                  className={`font-semibold ${
+                                    effectiveNetEdge != null && effectiveNetEdge >= 0.4
+                                      ? 'text-emerald-400'
+                                      : effectiveNetEdge != null && effectiveNetEdge > 0
+                                        ? 'text-amber-300'
+                                        : 'text-rose-400'
+                                  }`}
+                                >
+                                  Net{' '}
+                                  {effectiveNetEdge != null
+                                    ? `${effectiveNetEdge >= 0 ? '+' : ''}${effectiveNetEdge.toFixed(2)}R`
+                                    : '—'}
+                                </span>
+                              </div>
+                            )}
+
+                            {sig.gradeCappedReason && (
+                              <div className="text-[11px] text-amber-300/90 leading-snug">
+                                {sig.gradeCappedReason}
                               </div>
                             )}
 
@@ -1275,6 +1339,11 @@ export function SignalsView({
                                       stopLoss: sig.stopLoss,
                                       takeProfit: sig.takeProfit,
                                       note: `Grade ${sig.grade} ${sig.setup || ''} ${sig.timeframe}`,
+                                      signalContext: {
+                                        netEdgeR: effectiveNetEdge,
+                                        pattern5yState: sig.pattern5y?.state ?? null,
+                                        timeframe: sig.timeframe,
+                                      },
                                     })
                                   }
                                   className={`flex-1 h-9 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
@@ -1458,6 +1527,17 @@ export function SignalsView({
                 </button>
                 {deepSections.verdict && (
                   <div className="px-4 pb-4 pt-1 border-t border-white/[0.06] space-y-3">
+                    {(item.uncalibrated || item.gradeCalibrationLabel || item.gradeProofLabel) && (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium">
+                          {item.gradeCalibrationLabel || (item.uncalibrated ? 'uncalibrated' : `Grade ${item.grade}`)}
+                          {item.rawGrade && item.rawGrade !== item.grade ? ` (capped from ${item.rawGrade})` : ''}
+                        </span>
+                        <span className="font-mono-num text-[10px] text-amber-300">
+                          {item.gradeProofLabel || `n=${item.gradeResolvedN ?? 0}/100 — unproven`}
+                        </span>
+                      </div>
+                    )}
                     {levelsBlocked ? (
                       <div className="rounded-lg bg-[#0A0D12] border border-amber-500/25 px-3 py-2.5 text-xs text-amber-300">
                         {marketClosed
@@ -1479,13 +1559,23 @@ export function SignalsView({
                           <div className="text-emerald-400 font-semibold">{fmtPrice(item.takeProfit, item.symbol)}</div>
                         </div>
                         <div>
-                          <div className="text-[10px] text-slate-500 font-sans">Edge / Win Est.</div>
-                          <div className={item.edgeR != null && item.edgeR < 0 ? 'text-rose-400' : 'text-slate-200'}>
-                            {item.edgeR != null ? `${item.edgeR >= 0 ? '+' : ''}${item.edgeR.toFixed(2)}R` : '—'}
-                            {item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
+                          <div className="text-[10px] text-slate-500 font-sans">Net Edge (Gross − Cost)</div>
+                          <div className={(item.netEdgeR ?? item.edgeR ?? 0) < 0 ? 'text-rose-400 font-semibold' : 'text-slate-200 font-semibold'}>
+                            {(item.netEdgeR ?? item.edgeR) != null
+                              ? `${(item.netEdgeR ?? item.edgeR)! >= 0 ? '+' : ''}${(item.netEdgeR ?? item.edgeR)!.toFixed(2)}R`
+                              : '—'}
+                            {item.gradeProven && item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
                           </div>
+                          {item.grossEdgeR != null && (
+                            <div className="text-[10px] text-slate-400">
+                              Gross {item.grossEdgeR >= 0 ? '+' : ''}{item.grossEdgeR.toFixed(2)}R − Cost {(item.totalCostR ?? 0).toFixed(2)}R
+                            </div>
+                          )}
                         </div>
                       </div>
+                    )}
+                    {item.gradeCappedReason && (
+                      <div className="text-[11px] text-amber-300/90">{item.gradeCappedReason}</div>
                     )}
 
                     {item.direction !== 'neutral' && item.pattern5y && (
@@ -1624,6 +1714,11 @@ export function SignalsView({
                               stopLoss: item.stopLoss,
                               takeProfit: item.takeProfit,
                               note: `Deep MTF ${item.timeframe} Grade ${item.grade}`,
+                              signalContext: {
+                                netEdgeR: item.netEdgeR ?? item.edgeR ?? null,
+                                pattern5yState: item.pattern5y?.state ?? null,
+                                timeframe: item.timeframe,
+                              },
                             })
                           }
                           className="w-full sm:w-auto px-4 h-9 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
@@ -1732,6 +1827,17 @@ export function SignalsView({
                           </span>
                         </div>
 
+                        {(item.uncalibrated || item.gradeCalibrationLabel || item.gradeProofLabel) && (
+                          <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-1 text-[10px] text-amber-200 flex flex-wrap items-center justify-between gap-1">
+                            <span>
+                              {item.gradeCalibrationLabel || (item.uncalibrated ? 'uncalibrated' : `Grade ${item.grade}`)}
+                            </span>
+                            <span className="font-mono-num text-amber-300">
+                              {item.gradeProofLabel || `n=${item.gradeResolvedN ?? 0}/100 — unproven`}
+                            </span>
+                          </div>
+                        )}
+
                         {levelsBlocked ? (
                           <div className="rounded-lg bg-[#0A0D12] border border-amber-500/25 px-3 py-2 text-xs text-amber-300">
                             {marketClosed
@@ -1753,11 +1859,18 @@ export function SignalsView({
                               <div className="text-emerald-400">{fmtPrice(item.takeProfit, item.symbol)}</div>
                             </div>
                             <div>
-                              <div className="text-[10px] text-slate-500">Edge / Prob</div>
-                              <div className={item.edgeR != null && item.edgeR < 0 ? 'text-rose-400' : 'text-slate-200'}>
-                                {item.edgeR != null ? `${item.edgeR >= 0 ? '+' : ''}${item.edgeR.toFixed(2)}R` : '—'}
-                                {item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
+                              <div className="text-[10px] text-slate-500">Net Edge</div>
+                              <div className={(item.netEdgeR ?? item.edgeR ?? 0) < 0 ? 'text-rose-400' : 'text-slate-200'}>
+                                {(item.netEdgeR ?? item.edgeR) != null
+                                  ? `${(item.netEdgeR ?? item.edgeR)! >= 0 ? '+' : ''}${(item.netEdgeR ?? item.edgeR)!.toFixed(2)}R`
+                                  : '—'}
+                                {item.gradeProven && item.prob != null ? ` · ${Math.round(item.prob * 100)}%` : ''}
                               </div>
+                              {item.grossEdgeR != null && (
+                                <div className="text-[9px] text-slate-400">
+                                  G {item.grossEdgeR >= 0 ? '+' : ''}{item.grossEdgeR.toFixed(2)} − C {(item.totalCostR ?? 0).toFixed(2)}
+                                </div>
+                              )}
                             </div>
                           </div>
                         )}
@@ -1820,6 +1933,11 @@ export function SignalsView({
                                   stopLoss: item.stopLoss,
                                   takeProfit: item.takeProfit,
                                   note: `Deep MTF ${item.timeframe} Grade ${item.grade}`,
+                                  signalContext: {
+                                    netEdgeR: item.netEdgeR ?? item.edgeR ?? null,
+                                    pattern5yState: item.pattern5y?.state ?? null,
+                                    timeframe: item.timeframe,
+                                  },
                                 })
                               }
                               className="w-full h-9 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
@@ -2108,13 +2226,15 @@ export function SignalsView({
                   </div>
                 </div>
                 <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
-                  <div className="text-[11px] text-slate-400 truncate">Win Rate</div>
+                  <div className="text-[11px] text-slate-400 truncate">Win Rate (n ≥ 100)</div>
                   <div className="font-mono-num text-sm sm:text-base font-semibold text-slate-100 truncate">
-                    {stats?.winRate != null ? `${stats.winRate.toFixed(1)}%` : '—'}
+                    {(stats?.n ?? stats?.resolved ?? 0) >= 100 && stats?.winRate != null
+                      ? `${stats.winRate.toFixed(1)}%`
+                      : `n=${stats?.n ?? stats?.resolved ?? 0}/100 — unproven`}
                   </div>
                 </div>
                 <div className="rounded-xl bg-[#11161D] border border-white/8 px-3 py-2.5 min-w-0">
-                  <div className="text-[11px] text-slate-400 truncate">Net R</div>
+                  <div className="text-[11px] text-slate-400 truncate">Net R (After Slippage)</div>
                   <div
                     className={`font-mono-num text-sm sm:text-base font-semibold truncate ${
                       stats?.netR == null
@@ -2135,6 +2255,18 @@ export function SignalsView({
                     {stats?.profitFactor != null ? stats.profitFactor.toFixed(2) : '—'}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {calibrationPolicy && (calibrationPolicy.calibrationDegraded || calibrationPolicy.label) && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <strong>Grade Policy:</strong> {calibrationPolicy.label || 'uncalibrated'} · Max allowed live grade:{' '}
+                  <strong className="font-mono-num">Grade {calibrationPolicy.maxAllowedGrade}</strong>
+                </span>
+                <span className="font-mono-num text-[11px] text-amber-300">
+                  Min net edge for A/B: +{calibrationPolicy.rollingThresholds.minNetEdgeB.toFixed(2)}R
+                </span>
               </div>
             )}
 
@@ -2168,6 +2300,42 @@ export function SignalsView({
               >
                 {verifyingOutcomes ? 'Verifying...' : 'Verify Outcomes'}
               </button>
+              <button
+                type="button"
+                disabled={exportingLedger !== null}
+                onClick={async () => {
+                  setExportingLedger('csv');
+                  try {
+                    await api.exportSignalsLedger('csv');
+                  } catch (e) {
+                    flashToast(e instanceof Error ? e.message : 'CSV export failed', false);
+                  } finally {
+                    setExportingLedger(null);
+                  }
+                }}
+                className="h-10 px-3 rounded-lg bg-[#11161D] hover:bg-white/[0.06] border border-white/10 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {exportingLedger === 'csv' ? 'Exporting…' : 'Export CSV'}
+              </button>
+              <button
+                type="button"
+                disabled={exportingLedger !== null}
+                onClick={async () => {
+                  setExportingLedger('json');
+                  try {
+                    await api.exportSignalsLedger('json');
+                  } catch (e) {
+                    flashToast(e instanceof Error ? e.message : 'JSON export failed', false);
+                  } finally {
+                    setExportingLedger(null);
+                  }
+                }}
+                className="h-10 px-3 rounded-lg bg-[#11161D] hover:bg-white/[0.06] border border-white/10 text-xs text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {exportingLedger === 'json' ? 'Exporting…' : 'Export JSON'}
+              </button>
               {savedSignals.length > 0 && (
                 <button
                   type="button"
@@ -2186,16 +2354,240 @@ export function SignalsView({
                       stats?.totalSignals ?? ((stats?.n ?? stats?.resolved ?? 0) + (stats?.open ?? 0))
                     } signals (${stats?.n ?? stats?.resolved ?? 0} resolved · ${stats?.open ?? 0} open)`}
               </span>
-              {stats?.totalNetR != null && (
-                <span className="font-mono-num">
-                  Cumulative Net R:{' '}
-                  <strong className={stats.totalNetR >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                    {stats.totalNetR >= 0 ? '+' : ''}
-                    {stats.totalNetR.toFixed(2)}R
-                  </strong>
-                </span>
-              )}
+              <div className="flex flex-wrap items-center gap-3 font-mono-num">
+                {slippageProfile && (
+                  <span className="text-slate-400">
+                    Measured SL Slippage ({slippageProfile.overall.source}, n={slippageProfile.slSamples}):{' '}
+                    <strong className="text-amber-300">
+                      median {slippageProfile.overall.medianR.toFixed(2)}R / p75 {slippageProfile.overall.p75R.toFixed(2)}R
+                    </strong>
+                  </span>
+                )}
+                {stats?.totalNetR != null && (
+                  <span>
+                    Cumulative Net R:{' '}
+                    <strong className={stats.totalNetR >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                      {stats.totalNetR >= 0 ? '+' : ''}
+                      {stats.totalNetR.toFixed(2)}R
+                    </strong>
+                  </span>
+                )}
+              </div>
             </div>
+
+            {/* Per-Grade Breakdown (All-Time vs Last-30) */}
+            {stats?.byGrade && (
+              <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-slate-100">
+                    Signal Ledger Performance by Grade (Net of Spread + Measured Slippage)
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    Accuracy claims suppressed until n ≥ 100 resolved signals per grade
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/8 text-slate-400">
+                      <tr>
+                        <th className="py-2 pr-3 font-medium">Grade</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Resolved / Proof</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Win Rate</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Avg Gross R</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Expectancy (Net R)</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Profit Factor</th>
+                        <th className="py-2 pl-2.5 font-medium text-right">Last-30 Net R</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/6 font-mono-num">
+                      {GRADES.map((g) => {
+                        const row = stats.byGrade?.[g];
+                        if (!row) return null;
+                        return (
+                          <tr key={g}>
+                            <td className="py-2 pr-3 font-sans">
+                              <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${gradeStyle(g)}`}>
+                                Grade {g}
+                              </span>
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-slate-300 whitespace-nowrap">
+                              {row.proofLabel}
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-slate-200 whitespace-nowrap">
+                              {row.proven && row.winRate != null ? `${row.winRate.toFixed(1)}%` : 'unproven'}
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-slate-300">
+                              {row.avgR != null ? `${row.avgR >= 0 ? '+' : ''}${row.avgR.toFixed(2)}R` : '—'}
+                            </td>
+                            <td
+                              className={`py-2 px-2.5 text-right font-semibold ${
+                                row.netR == null
+                                  ? 'text-slate-400'
+                                  : row.netR > 0
+                                    ? 'text-emerald-400'
+                                    : 'text-rose-400'
+                              }`}
+                            >
+                              {row.netR != null ? `${row.netR >= 0 ? '+' : ''}${row.netR.toFixed(2)}R` : '—'}
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-slate-200">
+                              {row.profitFactor != null ? row.profitFactor.toFixed(2) : '—'}
+                            </td>
+                            <td
+                              className={`py-2 pl-2.5 text-right ${
+                                row.last30?.netR == null
+                                  ? 'text-slate-400'
+                                  : row.last30.netR > 0
+                                    ? 'text-emerald-400'
+                                    : 'text-rose-400'
+                              }`}
+                            >
+                              {row.last30?.netR != null
+                                ? `${row.last30.netR >= 0 ? '+' : ''}${row.last30.netR.toFixed(2)}R (n=${row.last30.n})`
+                                : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Per-Symbol / Timeframe Breakdown */}
+            {stats?.bySymbolTimeframe && Object.keys(stats.bySymbolTimeframe).length > 0 && (
+              <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-100">
+                  Per-Symbol / Timeframe Ledger Breakdown (All-Time &amp; Last-30)
+                </div>
+                <div className="overflow-x-auto max-h-64">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/8 text-slate-400">
+                      <tr>
+                        <th className="py-2 pr-3 font-medium">Symbol · TF</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Resolved (n)</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Win Rate</th>
+                        <th className="py-2 px-2.5 font-medium text-right">Expectancy (Net R)</th>
+                        <th className="py-2 px-2.5 font-medium text-right">PF</th>
+                        <th className="py-2 pl-2.5 font-medium text-right">Last-30 Net R</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/6 font-mono-num">
+                      {Object.entries(stats.bySymbolTimeframe)
+                        .sort((a, b) => b[1].n - a[1].n)
+                        .slice(0, 20)
+                        .map(([key, row]) => (
+                          <tr key={key}>
+                            <td className="py-1.5 pr-3 font-sans text-slate-200 whitespace-nowrap">{key}</td>
+                            <td className="py-1.5 px-2.5 text-right text-slate-300">{row.n}</td>
+                            <td className="py-1.5 px-2.5 text-right text-slate-300">
+                              {row.proven && row.winRate != null ? `${row.winRate.toFixed(1)}%` : `${row.n}/100`}
+                            </td>
+                            <td
+                              className={`py-1.5 px-2.5 text-right ${
+                                row.netR == null
+                                  ? 'text-slate-400'
+                                  : row.netR > 0
+                                    ? 'text-emerald-400'
+                                    : 'text-rose-400'
+                              }`}
+                            >
+                              {row.netR != null ? `${row.netR >= 0 ? '+' : ''}${row.netR.toFixed(2)}R` : '—'}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right text-slate-300">
+                              {row.profitFactor != null ? row.profitFactor.toFixed(2) : '—'}
+                            </td>
+                            <td className="py-1.5 pl-2.5 text-right text-slate-300">
+                              {row.last30?.netR != null
+                                ? `${row.last30.netR >= 0 ? '+' : ''}${row.last30.netR.toFixed(2)}R (n=${row.last30.n})`
+                                : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Gate Measured Effects & Factor Audit */}
+            {((stats?.gateEffects && stats.gateEffects.length > 0) ||
+              (stats?.factorAudit && stats.factorAudit.length > 0)) && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {stats?.gateEffects && stats.gateEffects.length > 0 && (
+                  <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-2">
+                    <div className="text-xs font-semibold text-slate-100">
+                      Gate Measured Effect (Passed vs Blocked Expectancy)
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="border-b border-white/8 text-slate-400">
+                          <tr>
+                            <th className="py-1.5 pr-2 font-medium">Gate</th>
+                            <th className="py-1.5 px-2 font-medium text-right">Passed E[R]</th>
+                            <th className="py-1.5 px-2 font-medium text-right">Blocked E[R]</th>
+                            <th className="py-1.5 pl-2 font-medium text-right">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/6 font-mono-num">
+                          {stats.gateEffects.map((g) => (
+                            <tr key={g.gate}>
+                              <td className="py-1.5 pr-2 font-sans text-slate-200">{g.gate}</td>
+                              <td className="py-1.5 px-2 text-right text-slate-300">
+                                {g.passedExpectancyR != null ? `${g.passedExpectancyR >= 0 ? '+' : ''}${g.passedExpectancyR.toFixed(2)}R (${g.passedCount})` : `— (${g.passedCount})`}
+                              </td>
+                              <td className="py-1.5 px-2 text-right text-slate-300">
+                                {g.blockedExpectancyR != null ? `${g.blockedExpectancyR >= 0 ? '+' : ''}${g.blockedExpectancyR.toFixed(2)}R (${g.blockedCount})` : `— (${g.blockedCount})`}
+                              </td>
+                              <td className={`py-1.5 pl-2 text-right font-sans ${g.advisoryOnly ? 'text-amber-300' : 'text-slate-400'}`}>
+                                {g.statusLabel}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {stats?.factorAudit && stats.factorAudit.length > 0 && (
+                  <div className="rounded-xl bg-[#11161D] border border-white/8 p-4 space-y-2">
+                    <div className="text-xs font-semibold text-slate-100">
+                      Scoring Factor Audit (Kept vs Zero-Weighted Inputs)
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="border-b border-white/8 text-slate-400">
+                          <tr>
+                            <th className="py-1.5 pr-2 font-medium">Input Factor</th>
+                            <th className="py-1.5 px-2 font-medium text-right">Passed Net R</th>
+                            <th className="py-1.5 px-2 font-medium text-right">Spread</th>
+                            <th className="py-1.5 pl-2 font-medium text-right">Weight</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/6 font-mono-num">
+                          {stats.factorAudit.map((f) => (
+                            <tr key={f.factor}>
+                              <td className="py-1.5 pr-2 font-sans text-slate-200">{f.factor}</td>
+                              <td className="py-1.5 px-2 text-right text-slate-300">
+                                {f.passedAvgNetR != null ? `${f.passedAvgNetR >= 0 ? '+' : ''}${f.passedAvgNetR.toFixed(2)}R` : '—'}
+                              </td>
+                              <td className="py-1.5 px-2 text-right text-slate-300">
+                                {f.predictiveSpreadR != null ? `${f.predictiveSpreadR >= 0 ? '+' : ''}${f.predictiveSpreadR.toFixed(2)}R` : '—'}
+                              </td>
+                              <td className={`py-1.5 pl-2 text-right font-sans ${f.status === 'zero_weighted' ? 'text-amber-300' : 'text-emerald-400'}`}>
+                                {f.status === 'zero_weighted' ? '0 (removed)' : 'kept'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <ResearchMetricsPanel
               report={stats?.calibrationReport}
@@ -2624,9 +3016,22 @@ export function SignalsView({
                             {fmtPrice(s.stopLoss, s.symbol)} / {fmtPrice(s.takeProfit, s.symbol)}
                           </td>
                           <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
-                            {s.status !== 'open'
-                              ? `${s.exitReason || s.status} (${s.netR != null ? `${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R` : ''})`
-                              : 'open'}
+                            <div>
+                              {s.status !== 'open'
+                                ? `${s.exitReason || s.status} (${s.netR != null ? `${s.netR >= 0 ? '+' : ''}${s.netR.toFixed(2)}R` : ''})`
+                                : 'open (pending)'}
+                              {s.taken && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] text-sky-300">
+                                  Taken
+                                </span>
+                              )}
+                            </div>
+                            {(s.grossEdgeR != null || s.measuredSlippageR != null) && (
+                              <div className="text-[10px] font-mono-num text-slate-500">
+                                {s.grossEdgeR != null ? `Gross ${s.grossEdgeR >= 0 ? '+' : ''}${s.grossEdgeR.toFixed(2)}R` : ''}
+                                {s.measuredSlippageR != null ? ` · Slip ${s.measuredSlippageR.toFixed(2)}R` : ''}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 text-right whitespace-nowrap">
                             {s.status !== 'open' ? (

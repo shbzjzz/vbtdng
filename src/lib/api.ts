@@ -11,16 +11,20 @@ import type {
   ChatSession,
   GlobalKillSwitchState,
   Grade,
+  GradeCalibrationPolicy,
   HistoricalPatternReport,
   JournalAnalytics,
   JournalEntry,
   KillSwitchAuditEntry,
   MacroOverview,
+  MeasuredSlippageProfile,
   NotificationItem,
   NotificationPreferences,
   PaperAccount,
+  PaperAuditLogEntry,
   PaperOrder,
   PasswordResetAuditEntry,
+  PositionEvidenceResponse,
   PositionSizingResult,
   ProtectiveOrder,
   QuoteData,
@@ -33,11 +37,19 @@ import type {
   SignalCandidate,
   SignalCardData,
   SignalStats,
+  SmallAccountPreTradeCheckResult,
   ToolTraceItem,
   VaultStatus,
   VerifyResult,
   WorkspaceUserSummary,
 } from './types';
+import type {
+  SavedSignalReplayRunSummary,
+  SignalReplayComparison,
+  SignalReplayConfig,
+  SignalReplayJobState,
+  SignalReplayResult,
+} from '../../shared/backtest-types';
 
 let inMemorySessionToken: string | null = null;
 const unauthorizedListeners = new Set<() => void>();
@@ -573,8 +585,34 @@ export const api = {
     return request<{
       signals: SignalCandidate[];
       stats: SignalStats;
+      calibrationPolicy?: GradeCalibrationPolicy;
+      slippageProfile?: MeasuredSlippageProfile;
       shadowLogs?: import('./types').Shadow5yLogEntry[];
     }>(`/api/signals?${params.toString()}`);
+  },
+  exportSignalsLedger: async (format: 'csv' | 'json') => {
+    const res = await fetch(`/api/signals/export?format=${encodeURIComponent(format)}`, {
+      credentials: 'include',
+      headers: {
+        'X-Vibe-CSRF': '1',
+        ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`Export failed (${res.status})`);
+    }
+    const text = await res.text();
+    const mime =
+      format === 'json' ? 'application/json;charset=utf-8;' : 'text/csv;charset=utf-8;';
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vibe-signal-ledger-${new Date().toISOString().slice(0, 10)}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   evaluateSignals: () =>
     request<{ evaluation: { checked: number; resolved: number }; stats: SignalStats }>(
@@ -768,6 +806,24 @@ export const api = {
     request<{ ok: boolean }>(`/api/paper/protective/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  pretradeCheckPaperOrder: (payload: {
+    accountId: string;
+    symbol: string;
+    side: 'buy' | 'sell';
+    qty: number;
+    entry?: number | null;
+    stopLoss?: number | null;
+    riskPct?: number | null;
+    signalContext?: {
+      netEdgeR?: number | null;
+      pattern5yState?: string | null;
+      timeframe?: string | null;
+    } | null;
+  }) =>
+    request<SmallAccountPreTradeCheckResult>('/api/paper/pretrade-check', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   placePaperOrder: (payload: {
     accountId: string;
     symbol: string;
@@ -784,6 +840,11 @@ export const api = {
     timeInForce?: 'GTC' | 'DAY' | 'GTD';
     expiresAt?: number | null;
     note?: string;
+    signalContext?: {
+      netEdgeR?: number | null;
+      pattern5yState?: string | null;
+      timeframe?: string | null;
+    } | null;
   }) =>
     request<{
       ok: boolean;
@@ -791,6 +852,8 @@ export const api = {
       message?: string;
       error?: string;
       warnings?: string[];
+      reentryBlocked?: boolean;
+      preTradeCheck?: SmallAccountPreTradeCheckResult;
       account?: PaperAccount;
     }>('/api/paper/order', {
       method: 'POST',
@@ -840,6 +903,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(accountId ? { accountId } : {}),
     }),
+  paperAccountAudit: (accountId: string, symbol?: string, limit = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (symbol) params.set('symbol', symbol);
+    return request<{ entries: PaperAuditLogEntry[] }>(
+      `/api/paper/accounts/${encodeURIComponent(accountId)}/audit?${params.toString()}`,
+    );
+  },
+  paperPositionEvidence: (accountId: string, symbol: string) =>
+    request<PositionEvidenceResponse>(
+      `/api/paper/accounts/${encodeURIComponent(accountId)}/positions/${encodeURIComponent(symbol)}/evidence`,
+    ),
+  repairPaperPositionEntry: (
+    accountId: string,
+    symbol: string,
+    payload: { newEntryPrice: number; reason: string; orderId?: string },
+  ) =>
+    request<{
+      ok: boolean;
+      repairedOrderIds: string[];
+      repairedOrders?: PaperOrder[];
+      snapshot?: PaperAccount;
+      evidence?: PositionEvidenceResponse;
+    }>(
+      `/api/paper/accounts/${encodeURIComponent(accountId)}/positions/${encodeURIComponent(symbol)}/repair-entry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   // --- Backtest ---
   listBacktests: () => request<{ runs: BacktestRun[] }>('/api/backtests'),
@@ -848,6 +940,55 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
       timeoutMs: 60_000,
+    }),
+
+  // --- AI Agent / Signal Engine Historical Backtest ---
+  startSignalEngineBacktest: (
+    payload: Partial<SignalReplayConfig> & { autoSave?: boolean; name?: string },
+  ) =>
+    request<{ jobId: string; status: string }>('/api/backtest/signal-engine/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 20_000,
+    }),
+  getSignalEngineJob: (jobId: string) =>
+    request<SignalReplayJobState>(
+      `/api/backtest/signal-engine/jobs/${encodeURIComponent(jobId)}`,
+      { timeoutMs: 60_000 },
+    ),
+  cancelSignalEngineJob: (jobId: string) =>
+    request<{ ok: boolean; status: string }>(
+      `/api/backtest/signal-engine/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' },
+    ),
+  listSignalReplayRuns: (limit = 50) =>
+    request<{ runs: SavedSignalReplayRunSummary[] }>(
+      `/api/backtest/signal-engine/runs?limit=${limit}`,
+    ),
+  getSignalReplayRun: (id: string) =>
+    request<{ summary: SavedSignalReplayRunSummary; result: SignalReplayResult }>(
+      `/api/backtest/signal-engine/runs/${encodeURIComponent(id)}`,
+      { timeoutMs: 30_000 },
+    ),
+  saveSignalReplayRun: (name: string, result: SignalReplayResult) =>
+    request<{ summary: SavedSignalReplayRunSummary; result: SignalReplayResult }>(
+      '/api/backtest/signal-engine/runs',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, result }),
+        timeoutMs: 30_000,
+      },
+    ),
+  deleteSignalReplayRun: (id: string) =>
+    request<{ ok: boolean }>(
+      `/api/backtest/signal-engine/runs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  compareSignalReplayRuns: (ids: string[]) =>
+    request<SignalReplayComparison>('/api/backtest/signal-engine/compare', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+      timeoutMs: 30_000,
     }),
 
   // --- Trade Journal & AI Coach ---

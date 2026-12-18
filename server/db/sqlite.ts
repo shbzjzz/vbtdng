@@ -109,6 +109,46 @@ export class D1DatabaseShim implements D1LikeDatabase {
       }
     }
 
+    // Backfill original_filled_price for legacy filled rows before installing immutability trigger
+    this.db.exec(
+      `UPDATE paper_orders
+         SET original_filled_price = filled_price
+       WHERE status = 'filled'
+         AND filled_price IS NOT NULL
+         AND original_filled_price IS NULL`,
+    );
+
+    // Enforce DB-level write-once immutability on filled paper_orders rows:
+    // account_id, symbol, side, filled_qty, filled_at, original_filled_price can NEVER mutate.
+    // filled_price can ONLY mutate via an explicit audited repair that advances entry_edited_at with a non-empty entry_edit_reason.
+    this.db.exec(`DROP TRIGGER IF EXISTS trg_paper_orders_immutable_fill`);
+    this.db.exec(`
+      CREATE TRIGGER trg_paper_orders_immutable_fill
+      BEFORE UPDATE ON paper_orders
+      WHEN OLD.status = 'filled'
+      BEGIN
+        SELECT CASE
+          WHEN NEW.account_id IS NOT OLD.account_id
+            OR NEW.symbol IS NOT OLD.symbol
+            OR NEW.side IS NOT OLD.side
+            OR NEW.filled_qty IS NOT OLD.filled_qty
+            OR NEW.filled_at IS NOT OLD.filled_at
+            OR (OLD.original_filled_price IS NOT NULL AND NEW.original_filled_price IS NOT OLD.original_filled_price)
+          THEN RAISE(ABORT, 'IMMUTABLE_FILL_VIOLATION: filled paper order core attributes cannot be modified')
+        END;
+        SELECT CASE
+          WHEN NEW.filled_price IS NOT OLD.filled_price
+            AND (
+              NEW.entry_edited_at IS NULL
+              OR (OLD.entry_edited_at IS NOT NULL AND NEW.entry_edited_at <= OLD.entry_edited_at)
+              OR NEW.entry_edit_reason IS NULL
+              OR length(trim(NEW.entry_edit_reason)) = 0
+            )
+          THEN RAISE(ABORT, 'IMMUTABLE_ENTRY_PRICE_VIOLATION: filled_price cannot be changed without an explicit audited edit')
+        END;
+      END;
+    `);
+
     try {
       this.db.exec(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(is_owner) WHERE is_owner = 1",

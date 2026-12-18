@@ -819,8 +819,18 @@ export function HistoricalPatternCard({
             <Info className="h-3.5 w-3.5 text-sky-400" />
             <span>Method Transparency &amp; Walk-Forward Self-Test</span>
           </div>
-          <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-[10px] text-slate-300">
-            {wf.calibrationLabel}
+          <span
+            className={`px-2 py-0.5 rounded border text-[10px] font-medium ${
+              wf.belowBaseRate || (wf.edgeVsBasePct != null && wf.edgeVsBasePct < 0)
+                ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                : 'bg-white/5 border-white/10 text-slate-300'
+            }`}
+          >
+            {wf.belowBaseRate || (wf.edgeVsBasePct != null && wf.edgeVsBasePct < 0)
+              ? wf.calibrationLabel.toLowerCase().includes('below base rate')
+                ? wf.calibrationLabel
+                : `below base rate — context only (${wf.calibrationLabel})`
+              : wf.calibrationLabel}
           </span>
         </div>
 
@@ -890,6 +900,11 @@ export function HistoricalPatternCard({
                   : 'n/a'}
               </span>
             </div>
+            {(wf.belowBaseRate || (wf.edgeVsBasePct != null && wf.edgeVsBasePct < 0)) && (
+              <div className="pt-1 text-[10px] font-sans text-amber-300 border-t border-white/6">
+                Walk-forward hit rate is below base rate — context only (never used to upgrade grades).
+              </div>
+            )}
           </div>
 
           {/* Window Position & Grade Policy */}

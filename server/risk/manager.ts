@@ -610,6 +610,8 @@ export interface PositionSizingInput {
   existingSymbolNotionalUsd?: number | null;
   maxRiskPerTradePct?: number | null;
   side?: "buy" | "sell";
+  /** Optional historical FX conversion metadata used by deterministic backtest replay (never falls back to live spot). */
+  fxConversionOverride?: FxConversionMeta | null;
 }
 
 export interface PositionSizingResult {
@@ -705,7 +707,10 @@ export async function calculatePositionSize(
     };
   }
 
-  const fxConversion = await resolveFxPairConversion(symbol, input.entry);
+  const fxConversion =
+    input.fxConversionOverride !== undefined && input.fxConversionOverride !== null
+      ? input.fxConversionOverride
+      : await resolveFxPairConversion(symbol, input.entry);
 
   if (!fxConversion.exact) {
     const pipsToStop = pair ? Math.round((dist / pipSize) * 10) / 10 : null;
@@ -1236,3 +1241,389 @@ export function buildRiskDashboard(input: {
     breaches,
   };
 }
+
+export const SMALL_ACCOUNT_DEFAULT_RISK_PCT = 1.0;
+export const SMALL_ACCOUNT_WARN_RISK_PCT = 2.0;
+export const POST_SL_REENTRY_MIN_NET_EDGE_R = 0.6;
+export const POST_SL_REENTRY_ALLOWED_TIMEFRAMES = ["4h", "1d"] as const;
+
+export interface CurrencyDirectionalLeg {
+  currency: string;
+  direction: "LONG" | "SHORT";
+}
+
+export function extractCurrencyDirectionalLegs(
+  symbol: string,
+  side: "buy" | "sell",
+): CurrencyDirectionalLeg[] {
+  const pair = fxPair(symbol);
+  if (!pair) return [];
+  if (side === "buy") {
+    return [
+      { currency: pair.base, direction: "LONG" },
+      { currency: pair.quote, direction: "SHORT" },
+    ];
+  }
+  return [
+    { currency: pair.base, direction: "SHORT" },
+    { currency: pair.quote, direction: "LONG" },
+  ];
+}
+
+export interface CorrelatedExposureGroup {
+  currency: string;
+  direction: "LONG" | "SHORT";
+  label: string;
+  existingPositions: Array<{
+    symbol: string;
+    side: "buy" | "sell";
+    riskUsd: number;
+    estimatedRisk: boolean;
+  }>;
+  proposedSymbol: string;
+  proposedSide: "buy" | "sell";
+  proposedRiskUsd: number;
+  combinedRiskUsd: number;
+  combinedRiskPct: number;
+}
+
+export interface CurrencyCorrelationResult {
+  hasOverlap: boolean;
+  groups: CorrelatedExposureGroup[];
+  maxCombinedRiskUsd: number;
+  maxCombinedRiskPct: number;
+  warning: string | null;
+}
+
+export function analyzeCurrencyCorrelationRisk(input: {
+  openPositions: Array<{
+    symbol: string;
+    qty: number;
+    avgCost: number;
+    lastPrice?: number;
+    marketValue?: number;
+    stopLoss?: number | null;
+    convToUsd?: number | null;
+    riskUsd?: number | null;
+  }>;
+  proposed: {
+    symbol: string;
+    side: "buy" | "sell";
+    qty: number;
+    entryPrice: number;
+    stopLoss?: number | null;
+    convToUsd: number;
+    riskUsd?: number | null;
+  };
+  equityUsd: number;
+}): CurrencyCorrelationResult {
+  const equity = Math.max(0, Number(input.equityUsd) || 0);
+  const propCanonical = detectMarket(input.proposed.symbol).canonical;
+  const propLegs = extractCurrencyDirectionalLegs(propCanonical, input.proposed.side);
+  if (propLegs.length === 0) {
+    return {
+      hasOverlap: false,
+      groups: [],
+      maxCombinedRiskUsd: 0,
+      maxCombinedRiskPct: 0,
+      warning: null,
+    };
+  }
+
+  const propRiskUsd =
+    input.proposed.riskUsd != null && Number.isFinite(input.proposed.riskUsd) && input.proposed.riskUsd >= 0
+      ? input.proposed.riskUsd
+      : input.proposed.stopLoss != null &&
+          Number.isFinite(input.proposed.stopLoss) &&
+          input.proposed.stopLoss > 0
+        ? Math.abs(input.proposed.entryPrice - input.proposed.stopLoss) *
+          Math.abs(input.proposed.qty) *
+          Math.max(0, input.proposed.convToUsd)
+        : 0;
+
+  const groups: CorrelatedExposureGroup[] = [];
+  for (const leg of propLegs) {
+    const overlapping: CorrelatedExposureGroup["existingPositions"] = [];
+    for (const pos of input.openPositions) {
+      if (!(Math.abs(pos.qty) > 1e-9)) continue;
+      const posCanonical = detectMarket(pos.symbol).canonical;
+      const posSide: "buy" | "sell" = pos.qty > 0 ? "buy" : "sell";
+      // Closing an opposite-side position reduces exposure, not correlated addition
+      if (posCanonical === propCanonical && posSide !== input.proposed.side) continue;
+      const posLegs = extractCurrencyDirectionalLegs(posCanonical, posSide);
+      const matchesLeg = posLegs.some(
+        (pl) => pl.currency === leg.currency && pl.direction === leg.direction,
+      );
+      if (!matchesLeg) continue;
+
+      let posRiskUsd = 0;
+      let estimatedRisk = false;
+      if (pos.riskUsd != null && Number.isFinite(pos.riskUsd) && pos.riskUsd > 0) {
+        posRiskUsd = pos.riskUsd;
+      } else if (
+        pos.stopLoss != null &&
+        Number.isFinite(pos.stopLoss) &&
+        pos.stopLoss > 0 &&
+        pos.avgCost > 0
+      ) {
+        const conv = pos.convToUsd && pos.convToUsd > 0 ? pos.convToUsd : 1;
+        posRiskUsd = Math.abs(pos.avgCost - pos.stopLoss) * Math.abs(pos.qty) * conv;
+      } else {
+        // Fallback 1% notional proxy when an open position has no attached SL
+        posRiskUsd = Math.max(0, Math.abs(pos.marketValue ?? 0) * 0.01);
+        estimatedRisk = true;
+      }
+      overlapping.push({
+        symbol: posCanonical,
+        side: posSide,
+        riskUsd: Math.round(posRiskUsd * 100) / 100,
+        estimatedRisk,
+      });
+    }
+
+    if (overlapping.length > 0) {
+      const existingSum = overlapping.reduce((s, o) => s + o.riskUsd, 0);
+      const combinedRiskUsd = Math.round((existingSum + propRiskUsd) * 100) / 100;
+      const combinedRiskPct =
+        equity > 0 ? Math.round((combinedRiskUsd / equity) * 10_000) / 100 : 0;
+      groups.push({
+        currency: leg.currency,
+        direction: leg.direction,
+        label: `${leg.direction} ${leg.currency}`,
+        existingPositions: overlapping,
+        proposedSymbol: propCanonical,
+        proposedSide: input.proposed.side,
+        proposedRiskUsd: Math.round(propRiskUsd * 100) / 100,
+        combinedRiskUsd,
+        combinedRiskPct,
+      });
+    }
+  }
+
+  if (groups.length === 0) {
+    return {
+      hasOverlap: false,
+      groups: [],
+      maxCombinedRiskUsd: Math.round(propRiskUsd * 100) / 100,
+      maxCombinedRiskPct: equity > 0 ? Math.round((propRiskUsd / equity) * 10_000) / 100 : 0,
+      warning: null,
+    };
+  }
+
+  groups.sort((a, b) => b.combinedRiskUsd - a.combinedRiskUsd);
+  const top = groups[0];
+  const openDesc = top.existingPositions
+    .map((p) => `${p.side.toUpperCase()} ${p.symbol} ($${p.riskUsd.toFixed(2)})`)
+    .join(", ");
+  const warning = `Currency correlation warning (${top.label}): ${input.proposed.side.toUpperCase()} ${propCanonical} ($${top.proposedRiskUsd.toFixed(2)}) overlaps with open ${openDesc} — combined correlated risk $${top.combinedRiskUsd.toFixed(2)} (${top.combinedRiskPct.toFixed(2)}% of $${equity.toFixed(2)} equity).`;
+
+  return {
+    hasOverlap: true,
+    groups,
+    maxCombinedRiskUsd: top.combinedRiskUsd,
+    maxCombinedRiskPct: top.combinedRiskPct,
+    warning,
+  };
+}
+
+export interface RecentSlExitRecord {
+  orderId?: string;
+  symbol: string;
+  direction: "buy" | "sell";
+  closedAt: number;
+  exitPrice?: number | null;
+  exitReason?: string | null;
+  rMultiple: number | null;
+}
+
+export interface SameDayPostSlReentryResult {
+  blocked: boolean;
+  sameDaySlCount: number;
+  overrideQualified: boolean;
+  requiredMinNetEdgeR: number;
+  requiredTimeframes: readonly string[];
+  reason: string | null;
+  lastSlExit: RecentSlExitRecord | null;
+}
+
+export function checkSameDayPostSlReentry(input: {
+  recentSlExitsToday: RecentSlExitRecord[];
+  symbol: string;
+  side: "buy" | "sell";
+  netEdgeR?: number | null;
+  pattern5yState?: string | null;
+  timeframe?: string | null;
+}): SameDayPostSlReentryResult {
+  const canonical = detectMarket(input.symbol).canonical;
+  const matching = input.recentSlExitsToday
+    .filter(
+      (e) =>
+        detectMarket(e.symbol).canonical === canonical && e.direction === input.side,
+    )
+    .sort((a, b) => b.closedAt - a.closedAt);
+
+  if (matching.length === 0) {
+    return {
+      blocked: false,
+      sameDaySlCount: 0,
+      overrideQualified: false,
+      requiredMinNetEdgeR: POST_SL_REENTRY_MIN_NET_EDGE_R,
+      requiredTimeframes: POST_SL_REENTRY_ALLOWED_TIMEFRAMES,
+      reason: null,
+      lastSlExit: null,
+    };
+  }
+
+  const tf = (input.timeframe ?? "").toLowerCase();
+  const tfAllowed = tf === "4h" || tf === "1d";
+  const edgeOk =
+    input.netEdgeR != null &&
+    Number.isFinite(input.netEdgeR) &&
+    input.netEdgeR >= POST_SL_REENTRY_MIN_NET_EDGE_R;
+  const patternOk = input.pattern5yState === "confirmed";
+  const overrideQualified = edgeOk && patternOk && tfAllowed;
+
+  if (overrideQualified) {
+    return {
+      blocked: false,
+      sameDaySlCount: matching.length,
+      overrideQualified: true,
+      requiredMinNetEdgeR: POST_SL_REENTRY_MIN_NET_EDGE_R,
+      requiredTimeframes: POST_SL_REENTRY_ALLOWED_TIMEFRAMES,
+      reason: `Same-day post-SL re-entry permitted by strict override (${input.side.toUpperCase()} ${canonical}: net edge +${(input.netEdgeR as number).toFixed(2)}R >= +${POST_SL_REENTRY_MIN_NET_EDGE_R.toFixed(2)}R and 5Y confirmed on ${tf.toUpperCase()}).`,
+      lastSlExit: matching[0],
+    };
+  }
+
+  const missing: string[] = [];
+  if (!edgeOk) {
+    missing.push(
+      `net edge >= +${POST_SL_REENTRY_MIN_NET_EDGE_R.toFixed(2)}R (current: ${
+        input.netEdgeR != null && Number.isFinite(input.netEdgeR)
+          ? `${input.netEdgeR >= 0 ? "+" : ""}${input.netEdgeR.toFixed(2)}R`
+          : "unavailable"
+      })`,
+    );
+  }
+  if (!patternOk) {
+    missing.push(`5Y pattern confirmed (current: ${input.pattern5yState ?? "unavailable"})`);
+  }
+  if (!tfAllowed) {
+    missing.push(`timeframe 4h or 1d (current: ${tf || "unspecified"})`);
+  }
+
+  return {
+    blocked: true,
+    sameDaySlCount: matching.length,
+    overrideQualified: false,
+    requiredMinNetEdgeR: POST_SL_REENTRY_MIN_NET_EDGE_R,
+    requiredTimeframes: POST_SL_REENTRY_ALLOWED_TIMEFRAMES,
+    reason: `Same-day re-entry blocked: ${input.side.toUpperCase()} ${canonical} already hit stop-loss today (${matching.length}x). Re-entry on the same day requires ${missing.join(" AND ")}.`,
+    lastSlExit: matching[0],
+  };
+}
+
+export interface SmallAccountPreTradeCheckResult {
+  defaultRiskPct: number;
+  warnThresholdPct: number;
+  plannedRiskUsd: number | null;
+  plannedRiskPct: number | null;
+  highRiskWarning: string | null;
+  reentryGuard: SameDayPostSlReentryResult;
+  correlation: CurrencyCorrelationResult;
+  blocked: boolean;
+  warnings: string[];
+}
+
+export function evaluateSmallAccountPreTradeCheck(input: {
+  equityUsd: number;
+  openPositions: Array<{
+    symbol: string;
+    qty: number;
+    avgCost: number;
+    lastPrice?: number;
+    marketValue?: number;
+    stopLoss?: number | null;
+    convToUsd?: number | null;
+    riskUsd?: number | null;
+  }>;
+  recentSlExitsToday: RecentSlExitRecord[];
+  proposed: {
+    symbol: string;
+    side: "buy" | "sell";
+    qty: number;
+    entryPrice: number;
+    stopLoss?: number | null;
+    convToUsd: number;
+    riskPctOverride?: number | null;
+  };
+  signalContext?: {
+    netEdgeR?: number | null;
+    pattern5yState?: string | null;
+    timeframe?: string | null;
+  } | null;
+}): SmallAccountPreTradeCheckResult {
+  const equity = Math.max(0, Number(input.equityUsd) || 0);
+  const hasSl =
+    input.proposed.stopLoss != null &&
+    Number.isFinite(input.proposed.stopLoss) &&
+    input.proposed.stopLoss > 0 &&
+    input.proposed.entryPrice > 0;
+  const plannedRiskUsd = hasSl
+    ? Math.round(
+        Math.abs(input.proposed.entryPrice - (input.proposed.stopLoss as number)) *
+          Math.abs(input.proposed.qty) *
+          Math.max(0, input.proposed.convToUsd) *
+          100,
+      ) / 100
+    : null;
+  const plannedRiskPct =
+    input.proposed.riskPctOverride != null && Number.isFinite(input.proposed.riskPctOverride)
+      ? Math.round(input.proposed.riskPctOverride * 100) / 100
+      : plannedRiskUsd != null && equity > 0
+        ? Math.round((plannedRiskUsd / equity) * 10_000) / 100
+        : null;
+
+  const highRiskWarning =
+    plannedRiskPct != null && plannedRiskPct > SMALL_ACCOUNT_WARN_RISK_PCT + 0.01
+      ? `Small-account risk warning: planned trade risk ${plannedRiskPct.toFixed(2)}%${
+          plannedRiskUsd != null ? ` ($${plannedRiskUsd.toFixed(2)})` : ""
+        } exceeds ${SMALL_ACCOUNT_WARN_RISK_PCT.toFixed(0)}% guideline (default ${SMALL_ACCOUNT_DEFAULT_RISK_PCT.toFixed(0)}%).`
+      : null;
+
+  const reentryGuard = checkSameDayPostSlReentry({
+    recentSlExitsToday: input.recentSlExitsToday,
+    symbol: input.proposed.symbol,
+    side: input.proposed.side,
+    netEdgeR: input.signalContext?.netEdgeR ?? null,
+    pattern5yState: input.signalContext?.pattern5yState ?? null,
+    timeframe: input.signalContext?.timeframe ?? null,
+  });
+
+  const correlation = analyzeCurrencyCorrelationRisk({
+    openPositions: input.openPositions,
+    proposed: {
+      ...input.proposed,
+      riskUsd: plannedRiskUsd,
+    },
+    equityUsd: equity,
+  });
+
+  const warnings: string[] = [];
+  if (highRiskWarning) warnings.push(highRiskWarning);
+  if (correlation.warning) warnings.push(correlation.warning);
+  if (reentryGuard.overrideQualified && reentryGuard.reason) warnings.push(reentryGuard.reason);
+
+  return {
+    defaultRiskPct: SMALL_ACCOUNT_DEFAULT_RISK_PCT,
+    warnThresholdPct: SMALL_ACCOUNT_WARN_RISK_PCT,
+    plannedRiskUsd,
+    plannedRiskPct,
+    highRiskWarning,
+    reentryGuard,
+    correlation,
+    blocked: reentryGuard.blocked,
+    warnings,
+  };
+}
+

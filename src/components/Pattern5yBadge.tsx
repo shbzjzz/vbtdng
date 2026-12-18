@@ -123,15 +123,19 @@ export function evaluatePatternAgreementClient(params: {
     else if (isBull5y) rawState = 'contradicts';
   }
 
+  const belowBaseRate = Boolean(v.belowBaseRate);
+  const belowBaseSuffix = belowBaseRate ? ' · below base rate — context only' : '';
+
   if (!timeframeEligible) {
     const summary =
       biasLabel === 'Neutral'
-        ? `5Y context (${span}): Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText})`
-        : `5Y context (${span}): ${biasLabel} ${dominantPct}% · proj ${projText}`;
+        ? `5Y context (${span}): Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText})${belowBaseSuffix}`
+        : `5Y context (${span}): ${biasLabel} ${dominantPct}% · proj ${projText}${belowBaseSuffix}`;
     return {
       state: 'neutral',
       rawState,
       timeframeEligible: false,
+      belowBaseRate,
       badgeLabel: null,
       contextText: summary,
       methodNote: PATTERN_CONFIRMATION_METHOD_NOTE_CLIENT,
@@ -143,13 +147,14 @@ export function evaluatePatternAgreementClient(params: {
 
   if (rawState === 'confirmed') {
     const dirTag = params.direction === 'buy' ? 'BUY' : 'SELL';
-    const label = `5Y ✓ Confirms ${dirTag} · ${biasLabel} ${dominantPct}% · proj ${projText} · ${span}`;
+    const label = `5Y ✓ Confirms ${dirTag} · ${biasLabel} ${dominantPct}% · proj ${projText} · ${span}${belowBaseSuffix}`;
     return {
       state: 'confirmed',
       rawState: 'confirmed',
       timeframeEligible: true,
+      belowBaseRate,
       badgeLabel: label,
-      contextText: `5Y confirms ${dirTag}: ${biasLabel} ${dominantPct}%, proj ${projText}, k=${v.k}, ${span}`,
+      contextText: `5Y confirms ${dirTag}: ${biasLabel} ${dominantPct}%, proj ${projText}, k=${v.k}, ${span}${belowBaseSuffix}`,
       methodNote: PATTERN_CONFIRMATION_METHOD_NOTE_CLIENT,
       gateVersion: PATTERN_5Y_GATE_VERSION_CLIENT,
       freshnessGate: v.freshnessGate ?? null,
@@ -159,13 +164,14 @@ export function evaluatePatternAgreementClient(params: {
 
   if (rawState === 'contradicts') {
     const dirTag = params.direction === 'buy' ? 'BUY' : 'SELL';
-    const label = `5Y ⚠ Contradicts · ${biasLabel} ${dominantPct}% · proj ${projText} · ${span}`;
+    const label = `5Y ⚠ Contradicts · ${biasLabel} ${dominantPct}% · proj ${projText} · ${span}${belowBaseSuffix}`;
     return {
       state: 'contradicts',
       rawState: 'contradicts',
       timeframeEligible: true,
+      belowBaseRate,
       badgeLabel: label,
-      contextText: `5Y contradicts ${dirTag}: ${biasLabel} ${dominantPct}%, proj ${projText}, k=${v.k}, ${span}`,
+      contextText: `5Y contradicts ${dirTag}: ${biasLabel} ${dominantPct}%, proj ${projText}, k=${v.k}, ${span}${belowBaseSuffix}`,
       methodNote: PATTERN_CONFIRMATION_METHOD_NOTE_CLIENT,
       gateVersion: PATTERN_5Y_GATE_VERSION_CLIENT,
       freshnessGate: v.freshnessGate ?? null,
@@ -177,8 +183,9 @@ export function evaluatePatternAgreementClient(params: {
     state: 'neutral',
     rawState: 'neutral',
     timeframeEligible: true,
+    belowBaseRate,
     badgeLabel: null,
-    contextText: `5Y: Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText} · ${span})`,
+    contextText: `5Y: Neutral (${v.bullishPct}B/${v.bearishPct}S/${v.sidewaysPct}F · proj ${projText} · ${span})${belowBaseSuffix}`,
     methodNote: PATTERN_CONFIRMATION_METHOD_NOTE_CLIENT,
     gateVersion: PATTERN_5Y_GATE_VERSION_CLIENT,
     freshnessGate: v.freshnessGate ?? null,
@@ -218,6 +225,7 @@ export function Pattern5yBadge({ confirmation, onClick, compact = false }: Patte
   if (!confirmation) return null;
 
   const { state, timeframeEligible, badgeLabel, contextText, verdict } = confirmation;
+  const isBelowBaseRate = Boolean(confirmation.belowBaseRate || verdict?.belowBaseRate);
   const cacheLabel = verdict ? fmtCacheAge(verdict.cacheAgeSec) : null;
   const tooltip = buildGateTooltip(confirmation, Boolean(onClick));
 
@@ -250,6 +258,11 @@ export function Pattern5yBadge({ confirmation, onClick, compact = false }: Patte
         } ${compact ? 'text-[10px]' : 'text-[11px]'}`}
       >
         <span className="truncate">{label}</span>
+        {isBelowBaseRate && !label.includes('below base rate') && (
+          <span className="text-[10px] text-amber-300 shrink-0 font-medium">
+            below base rate — context only
+          </span>
+        )}
         {cacheLabel && state !== 'computing' && (
           <span className="text-[10px] text-slate-500 font-mono-num shrink-0 hidden sm:inline">
             {cacheLabel}
@@ -266,16 +279,34 @@ export function Pattern5yBadge({ confirmation, onClick, compact = false }: Patte
         type="button"
         onClick={onClick}
         title={tooltip}
-        className={`w-full text-left rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/15 transition-colors px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer ${
-          compact ? 'text-[10px]' : 'text-[11px]'
-        }`}
+        className={`w-full text-left rounded-lg border transition-colors px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer ${
+          isBelowBaseRate
+            ? 'border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/15'
+            : 'border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/15'
+        } ${compact ? 'text-[10px]' : 'text-[11px]'}`}
       >
-        <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300 min-w-0">
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          <span className="truncate">{badgeLabel}</span>
+        <span
+          className={`inline-flex items-center gap-1.5 font-medium min-w-0 ${
+            isBelowBaseRate ? 'text-amber-200' : 'text-emerald-300'
+          }`}
+        >
+          {isBelowBaseRate ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+          ) : (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          )}
+          <span className="truncate">
+            {isBelowBaseRate && !badgeLabel.includes('below base rate')
+              ? `${badgeLabel} · below base rate — context only`
+              : badgeLabel}
+          </span>
         </span>
         {cacheLabel && (
-          <span className="text-[10px] text-emerald-400/75 font-mono-num shrink-0 hidden sm:inline">
+          <span
+            className={`text-[10px] font-mono-num shrink-0 hidden sm:inline ${
+              isBelowBaseRate ? 'text-amber-400/75' : 'text-emerald-400/75'
+            }`}
+          >
             {cacheLabel}
           </span>
         )}

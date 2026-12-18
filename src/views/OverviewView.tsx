@@ -25,6 +25,10 @@ import {
 } from '../lib/api';
 import { subscribePortfolioChanged } from '../lib/events';
 import { buildPositionChartLevels, formatDisplaySymbol } from '../lib/ticket';
+import {
+  checkPositionReconciliationUi,
+  PositionAuditRepairModal,
+} from '../components/PositionAuditRepairModal';
 import type { TradePrefill } from './AgentView';
 import type {
   AppView,
@@ -92,6 +96,7 @@ export function OverviewView({
   const [showRiskDetails, setShowRiskDetails] = useState(false);
   const [showProtective, setShowProtective] = useState(false);
   const [showCalendar, setShowCalendar] = useState(false);
+  const [auditTarget, setAuditTarget] = useState<{ accountId: string; symbol: string } | null>(null);
   const [dismissInviteNotice, setDismissInviteNotice] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('vibe_invite_notice_dismissed') === '1';
@@ -275,6 +280,7 @@ export function OverviewView({
         const notional = Math.abs(p.marketValue ?? p.qty * p.lastPrice);
         const exposurePct = denomNav > 0 ? (notional / denomNav) * 100 : 0;
         const side: 'buy' | 'sell' = p.qty >= 0 ? 'buy' : 'sell';
+        const recon = checkPositionReconciliationUi(p);
         return {
           key: `${acc.id}:${p.symbol}`,
           accountId: acc.id,
@@ -291,6 +297,7 @@ export function OverviewView({
           stopLoss: levels.stopLoss ?? null,
           takeProfit: levels.takeProfit ?? null,
           tranches: levels.tranches,
+          reconciliation: recon,
         };
       });
     });
@@ -843,6 +850,34 @@ export function OverviewView({
                               · {riskMode === 'mt5_free' ? 'High exposure (advisory)' : 'Over cap (strict)'}
                             </span>
                           )}
+                          {item.reconciliation && item.reconciliation.ok && (
+                            <span
+                              className="font-medium text-emerald-400/85 whitespace-nowrap"
+                              title={`Verified: formula ${fmtMoney(item.reconciliation.expectedUnrealizedPnl)} matches shown ${fmtMoney(item.reconciliation.reportedUnrealizedPnl)}`}
+                            >
+                              · Reconciled ✓
+                            </span>
+                          )}
+                          {item.reconciliation && !item.reconciliation.ok && (
+                            <span
+                              className="font-semibold text-rose-400 whitespace-nowrap"
+                              title={item.reconciliation.message ?? 'Floating P/L mismatch'}
+                            >
+                              · P/L Mismatch (exp {fmtMoney(item.reconciliation.expectedUnrealizedPnl)} vs shown {fmtMoney(item.reconciliation.reportedUnrealizedPnl)})
+                            </span>
+                          )}
+                          {item.reconciliation?.entryPriceModified && (
+                            <span
+                              className="font-medium text-amber-300 whitespace-nowrap"
+                              title={
+                                item.reconciliation.lastEntryEditReason
+                                  ? `Audited entry edit: ${item.reconciliation.lastEntryEditReason}`
+                                  : 'Entry price repaired via audit log'
+                              }
+                            >
+                              · Entry Edited
+                            </span>
+                          )}
                         </div>
                       </div>
                       <div className="text-right font-mono-num shrink-0">
@@ -853,13 +888,29 @@ export function OverviewView({
                         >
                           {fmtMoney(item.unrealizedPnl)}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => openPositionChart(item)}
-                          className="text-[11px] text-slate-400 hover:text-emerald-300 cursor-pointer mt-0.5"
-                        >
-                          View chart
-                        </button>
+                        <div className="flex items-center justify-end gap-2 mt-0.5">
+                          {item.accountId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAuditTarget({
+                                  accountId: item.accountId,
+                                  symbol: item.symbol,
+                                })
+                              }
+                              className="text-[11px] text-slate-400 hover:text-amber-300 cursor-pointer"
+                            >
+                              Audit
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openPositionChart(item)}
+                            className="text-[11px] text-slate-400 hover:text-emerald-300 cursor-pointer"
+                          >
+                            View chart
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1083,6 +1134,14 @@ export function OverviewView({
           </section>
         </div>
       </div>
+      {auditTarget && (
+        <PositionAuditRepairModal
+          accountId={auditTarget.accountId}
+          symbol={auditTarget.symbol}
+          onClose={() => setAuditTarget(null)}
+          onRepaired={() => void loadPortfolio()}
+        />
+      )}
     </div>
   );
 }

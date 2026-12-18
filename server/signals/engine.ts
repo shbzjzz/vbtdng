@@ -4,7 +4,22 @@ import { fxSessions, intervalMs, marketClock, roundPrice } from "../market/time.
 import { verifyPrice } from "../market/verify.ts";
 import type { AppRepo } from "../repo.ts";
 import type { CandleBar, Grade, MarketKind, MarketQuote, MarketRegime } from "../types.ts";
-import { formatCostPct, MAX_COST_R, roundTripCost } from "./costs.ts";
+import {
+  applyNetEdgeCostModel,
+  computeMeasuredSlippageProfile,
+  formatCostPct,
+  MAX_COST_R,
+  MIN_NET_EDGE_FOR_AB,
+  roundTripCost,
+  type MeasuredSlippageProfile,
+} from "./costs.ts";
+import {
+  buildCalibrationReport,
+  buildGradeCalibrationPolicy,
+  GRADE_PROOF_SAMPLE_MIN,
+  type GradeCalibrationPolicy,
+} from "./calibration.ts";
+import { evaluateResearchHealth } from "./monitor.ts";
 import {
   defaultExitStrategyForRegime,
   type ExitStrategyKind,
@@ -104,6 +119,9 @@ export interface SignalFactor {
   detail: string;
   score: number;
   weight: number;
+  passed?: boolean;
+  status?: "kept" | "zero_weighted";
+  removedReason?: string;
 }
 
 export interface SignalCandidate {
@@ -145,6 +163,24 @@ export interface SignalCandidate {
   prob: number | null;
   probCalibration: "calibrated_pooled" | "calibrated_symbol" | "uncalibrated_low_sample";
   edgeR: number | null;
+  grossEdgeR?: number | null;
+  spreadCostR?: number | null;
+  measuredSlippageR?: number | null;
+  totalCostR?: number | null;
+  netEdgeR?: number | null;
+  slippageSource?: "measured_paper_fills" | "market_prior_fallback" | null;
+  slippageSampleSize?: number | null;
+  slippageBps?: number | null;
+  spreadAtSignalPct?: number | null;
+  gradeCalibrationLabel?: string | null;
+  gradeCappedFrom?: Grade | null;
+  gradeResolvedCount?: number | null;
+  gradeProofTarget?: number | null;
+  gradeProven?: boolean | null;
+  gradeProofLabel?: string | null;
+  suppressedFromABReason?: string | null;
+  gateStates?: Record<string, boolean> | null;
+  signalSourceVersion?: string | null;
   costPct: number;
   costR: number | null;
   quoteAsOf: string | null;
@@ -219,8 +255,10 @@ export function validateAll(
       .map((p: any) => p.computedAt)
       .sort()
       .pop() ?? "";
+  const firstTs = ctx.bars[0]?.ts ?? 0;
   const lastTs = ctx.bars[ctx.i]?.ts ?? ctx.i;
-  const key = `${symbol}|${timeframe}|${lastTs}|${poolStamp}|${costPct}`;
+  const lastClose = ctx.bars[ctx.i]?.close ?? 0;
+  const key = `${symbol}|${timeframe}|${firstTs}|${ctx.bars.length}|${lastTs}|${lastClose}|${poolStamp}|${costPct}`;
   const hit = validationCache.get(key);
   if (hit && Date.now() - hit.at < VALIDATION_TTL) return hit.stats;
   const replay = { rr: params.rr, atrMult: 1.1, maxHold: params.maxHold, costPct };
@@ -260,6 +298,7 @@ export function confluenceFactors(
   const b = ctx.bars[k];
   const htf = ctx.htfTrend[k];
 
+  // --- KEPT CORE STRUCTURAL FACTORS ---
   f.push({
     name: `Higher-timeframe trend (${htfLabel(timeframe)})`,
     detail:
@@ -267,7 +306,9 @@ export function confluenceFactors(
         ? "not enough higher-timeframe history"
         : `EMA20 ${htf === 1 ? "above" : "below"} EMA50 — ${htf === dir ? "aligned" : "against"} the trade`,
     score: htf === 0 ? 0 : htf === dir ? 1 : -0.5,
-    weight: 20,
+    weight: 25,
+    passed: htf === dir,
+    status: "kept",
   });
 
   {
@@ -297,7 +338,14 @@ export function confluenceFactors(
               ? "20 above 50, 200 mixed"
               : "20 below 50, 200 mixed";
     }
-    f.push({ name: "EMA trend stack (20/50/200)", detail, score, weight: 15 });
+    f.push({
+      name: "EMA trend stack (20/50/200)",
+      detail,
+      score,
+      weight: 20,
+      passed: score > 0,
+      status: "kept",
+    });
   }
 
   {
@@ -321,7 +369,9 @@ export function confluenceFactors(
         score >= 1 ? "ideal" : score > 0 ? "acceptable" : "poor"
       } for a ${(SETUP_LABELS[hit.id] ?? hit.id).split(" (")[0].toLowerCase()}`,
       score,
-      weight: 10,
+      weight: 20,
+      passed: score >= 0.5,
+      status: "kept",
     });
   }
 
@@ -334,6 +384,8 @@ export function confluenceFactors(
       detail: `${ratio.toFixed(2)}x average on the trigger bar`,
       score,
       weight: 10,
+      passed: score > 0,
+      status: "kept",
     });
   }
 
@@ -355,10 +407,33 @@ export function confluenceFactors(
           ? "no opposing swing level within reach"
           : `${room.toFixed(1)}R to the nearest ${dir === 1 ? "resistance" : "support"}`,
       score,
-      weight: 10,
+      weight: 15,
+      passed: score > 0,
+      status: "kept",
     });
   }
 
+  {
+    const ap = ctx.atrPct[k];
+    const med = ctx.atrPctMedian;
+    let score = 0.3;
+    let detail = "ATR normal";
+    if (ap != null && med) {
+      const r = ap / med;
+      score = r >= 0.6 && r <= 2 ? 1 : r < 0.6 ? 0 : r > 2.5 ? -1 : 0.5;
+      detail = `ATR ${r.toFixed(2)}x its 100-bar median`;
+    }
+    f.push({
+      name: "Volatility regime",
+      detail,
+      score,
+      weight: 10,
+      passed: score >= 0.5,
+      status: "kept",
+    });
+  }
+
+  // --- ZERO-WEIGHTED NOISY / REDUNDANT INPUTS (retained at weight=0 for ledger predictive audit) ---
   {
     let score = 1;
     let detail = "regular session";
@@ -384,7 +459,15 @@ export function confluenceFactors(
         ? `${sessions.map((s) => s.name).join(" + ")} session`
         : "Asian session only";
     }
-    f.push({ name: "Liquidity session", detail, score, weight: 10 });
+    f.push({
+      name: "Liquidity session",
+      detail: `${detail} (zero-weighted — spread measured directly)`,
+      score,
+      weight: 0,
+      passed: score >= 0.7,
+      status: "zero_weighted",
+      removedReason: "Noisy clock heuristic; execution spread & slippage are measured directly",
+    });
   }
 
   {
@@ -393,23 +476,13 @@ export function confluenceFactors(
     const inDir = dir === 1 ? pos : 1 - pos;
     f.push({
       name: "Trigger bar close",
-      detail: `closed in the ${inDir >= 0.65 ? "top" : inDir >= 0.5 ? "upper" : "lower"} third of its range`,
+      detail: `closed in the ${inDir >= 0.65 ? "top" : inDir >= 0.5 ? "upper" : "lower"} third of its range (zero-weighted)`,
       score: inDir >= 0.65 ? 1 : inDir >= 0.5 ? 0.5 : 0,
-      weight: 5,
+      weight: 0,
+      passed: inDir >= 0.65,
+      status: "zero_weighted",
+      removedReason: "Single-bar close location noise without proven OOS predictive value",
     });
-  }
-
-  {
-    const ap = ctx.atrPct[k];
-    const med = ctx.atrPctMedian;
-    let score = 0.3;
-    let detail = "ATR normal";
-    if (ap != null && med) {
-      const r = ap / med;
-      score = r >= 0.6 && r <= 2 ? 1 : r < 0.6 ? 0 : r > 2.5 ? -1 : 0.5;
-      detail = `ATR ${r.toFixed(2)}x its 100-bar median`;
-    }
-    f.push({ name: "Volatility regime", detail, score, weight: 5 });
   }
 
   {
@@ -420,9 +493,12 @@ export function confluenceFactors(
       name: "Momentum agreement",
       detail: `${rocOk ? "ROC rising" : "ROC falling"}, MACD histogram ${
         macdOk ? "with" : "against"
-      } the trade`,
+      } the trade (zero-weighted)`,
       score,
-      weight: 5,
+      weight: 0,
+      passed: rocOk && macdOk,
+      status: "zero_weighted",
+      removedReason: "Redundant with primary EMA/MACD setup trigger",
     });
   }
 
@@ -432,9 +508,12 @@ export function confluenceFactors(
       name: "News sentiment (entity-matched)",
       detail: `${sentiment.label} on ${sentiment.matchedCount} matched headline${
         sentiment.matchedCount === 1 ? "" : "s"
-      } (confidence ${pct(sentiment.confidence)})`,
+      } (zero-weighted — high-impact events gated separately)`,
       score: s >= 0.25 ? 1 : s <= -0.25 ? -1 : 0,
-      weight: 5,
+      weight: 0,
+      passed: s >= 0.25,
+      status: "zero_weighted",
+      removedReason: "Uncalibrated headline polarity; macro blackouts remain enforced via calendar gate",
     });
   }
 
@@ -1098,7 +1177,9 @@ export async function analyzeSymbol(
       Number(a.watchOnly) - Number(b.watchOnly) ||
       (b.stats?.expectancyR ?? -9) - (a.stats?.expectancyR ?? -9) ||
       b.confluence - a.confluence ||
-      b.k - a.k,
+      b.k - a.k ||
+      a.hit.id.localeCompare(b.hit.id) ||
+      a.hit.dir - b.hit.dir,
   );
 
   const best = evaluated[0];
@@ -1145,7 +1226,20 @@ export async function analyzeSymbol(
   const takeProfit = levels.takeProfit;
   const factors = confluenceFactors(ctx, best.k, hit, timeframe, market, sentiment, dist, price);
   const confluence = weightedConfluence(factors);
-  const edge = st?.expectancyR ?? 0;
+  const grossEdge = st
+    ? st.grossExpectancyR ?? st.expectancyR + (st.costR ?? costR)
+    : 0;
+  // Compute real cost model: spread + measured/empirical slippage
+  const netCostModel = applyNetEdgeCostModel({
+    grossEdgeR: grossEdge,
+    entry: roundPrice(market, detected.canonical, price),
+    stopLoss,
+    market,
+    symbol: detected.canonical,
+    spreadPct: bidAskSpread,
+    slippageProfile: null,
+  });
+  const edge = netCostModel.netEdgeR;
   const htfVal = ctx.htfTrend[best.k];
   const htfAligned = htfVal === 0 ? 0 : htfVal === dir ? 1 : -1;
   const eventGateBlocks = Boolean(sentiment?.eventRiskGate?.blocksNewEntry);
@@ -1160,7 +1254,7 @@ export async function analyzeSymbol(
     oosTrades: st?.outOfSample?.trades ?? 0,
     oosWinRate: st?.outOfSample?.winRate ?? 0,
     edgeR: edge,
-    costR,
+    costR: netCostModel.totalCostR,
     hasHighImpactBlock: Boolean(effectiveHighImpactBlock),
     verifiedStatus: verify?.status ?? "unknown",
     watchOnly: best.watchOnly,
@@ -1183,11 +1277,13 @@ export async function analyzeSymbol(
   );
 
   // One deterministic grade & quality mapping used everywhere (Scanner, Deep MTF, Agent, Ledger, Notifications).
+  // Enforce +0.40R net edge floor after spread + measured slippage for Grade A/B!
   const derived = deriveGradeAndQuality({
     rawQualityScore,
     edgeR: edge,
     costR,
     maxCostR: MAX_COST_R,
+    minNetEdgeForAB: MIN_NET_EDGE_FOR_AB,
     watchOnly: best.watchOnly,
     blocked: Boolean(effectiveHighImpactBlock),
     stale: isStale,
@@ -1195,6 +1291,10 @@ export async function analyzeSymbol(
   });
   const grade: Grade = derived.grade;
   const qualityScore = derived.qualityScore;
+  const suppressedFromABReason =
+    edge < MIN_NET_EDGE_FOR_AB && !best.watchOnly && !effectiveHighImpactBlock && !isStale && clock.open
+      ? `Net edge ${edge >= 0 ? "+" : ""}${edge.toFixed(2)}R (gross ${grossEdge >= 0 ? "+" : ""}${grossEdge.toFixed(2)}R minus ${netCostModel.totalCostR.toFixed(2)}R spread+slippage) is below +${MIN_NET_EDGE_FOR_AB.toFixed(2)}R floor — suppressed from A/B`
+      : null;
 
   const gateReasons: string[] = [];
   const rejectionReasons: string[] = [];
@@ -1214,15 +1314,26 @@ export async function analyzeSymbol(
     rejectionReasons.push(`Net R:R below minimum (${levels.netRiskReward.toFixed(2)}R after costs)`);
   }
   if (effectiveHighImpactBlock) rejectionReasons.push(effectiveHighImpactBlock);
-  if (edge <= 0) rejectionReasons.push(`Non-positive historical expectancy (${edge.toFixed(2)}R)`);
+  if (suppressedFromABReason) rejectionReasons.push(suppressedFromABReason);
+  else if (edge <= 0) rejectionReasons.push(`Non-positive net expectancy after costs (${edge.toFixed(2)}R)`);
   if (best.watchOnly) rejectionReasons.push("Watch-only directional bias without primary setup trigger");
+
+  const gateStates: Record<string, boolean> = {
+    fresh_open: clock.open && !isStale,
+    event_clear: !effectiveHighImpactBlock,
+    spread_cost_ok: costR <= MAX_COST_R,
+    net_edge_floor: edge >= MIN_NET_EDGE_FOR_AB,
+    net_rr_ok: levels.meetsMinNetRr,
+    regime_fit: regimeSuitability.suitability !== "avoid",
+    mtf_aligned:
+      mtfAlignment.alignmentState === "full_alignment" ||
+      mtfAlignment.alignmentState === "partial_alignment",
+    primary_setup: !best.watchOnly,
+  };
 
   let strength = qualityScore;
   if (!clock.open && grade !== "D") strength = Math.min(strength, 68);
   if (verify?.status === "single_source" || !quote) strength = Math.max(10, strength - 3);
-  if (sentiment && sentiment.confidence >= 0.3 && sentiment.score * dir <= -0.3) {
-    strength = Math.max(10, strength - 4);
-  }
   if (grade === "A") strength = Math.max(75, Math.min(98, strength));
   else if (grade === "B") strength = Math.max(60, Math.min(74, strength));
   else if (grade === "C") strength = Math.max(40, Math.min(59, strength));
@@ -1328,6 +1439,24 @@ export async function analyzeSymbol(
     prob: st?.prob ?? null,
     probCalibration,
     edgeR: edge,
+    grossEdgeR: netCostModel.grossEdgeR,
+    spreadCostR: netCostModel.spreadCostR,
+    measuredSlippageR: netCostModel.measuredSlippageR,
+    totalCostR: netCostModel.totalCostR,
+    netEdgeR: netCostModel.netEdgeR,
+    slippageSource: netCostModel.slippageSource,
+    slippageSampleSize: netCostModel.slippageSampleSize,
+    slippageBps: netCostModel.slippageBps,
+    spreadAtSignalPct: bidAskSpread,
+    gradeCalibrationLabel: "uncalibrated",
+    gradeCappedFrom: null,
+    gradeResolvedCount: 0,
+    gradeProofTarget: GRADE_PROOF_SAMPLE_MIN,
+    gradeProven: false,
+    gradeProofLabel: `n=0/${GRADE_PROOF_SAMPLE_MIN} — unproven`,
+    suppressedFromABReason,
+    gateStates,
+    signalSourceVersion: "unified_v2",
     costR: Math.round(costR * 1000) / 1000,
     rationale,
   };
@@ -1380,6 +1509,8 @@ export function deriveGradeAndQuality(input: {
   edgeR?: number | null;
   costR?: number | null;
   maxCostR?: number;
+  minNetEdgeForAB?: number | null;
+  maxAllowedGrade?: "A" | "B";
   watchOnly?: boolean;
   blocked?: boolean;
   stale?: boolean;
@@ -1397,13 +1528,25 @@ export function deriveGradeAndQuality(input: {
     return { grade: "D", qualityScore: Math.min(raw, 39) };
   }
   const roundedEdge = edge != null && Number.isFinite(edge) ? Math.round(edge * 100) / 100 : null;
+  const abFloor = input.minNetEdgeForAB;
   if (roundedEdge == null || roundedEdge <= 0 || input.watchOnly) {
     if (raw >= 40) {
       return { grade: "C", qualityScore: Math.min(raw, 59) };
     }
     return { grade: "D", qualityScore: Math.min(raw, 39) };
   }
-  if (raw >= 75 && roundedEdge >= 0.03 && costR <= maxCostR) {
+  if (abFloor != null && roundedEdge < abFloor) {
+    if (raw >= 40) {
+      return { grade: "C", qualityScore: Math.min(raw, 59) };
+    }
+    return { grade: "D", qualityScore: Math.min(raw, 39) };
+  }
+  if (
+    input.maxAllowedGrade !== "B" &&
+    raw >= 75 &&
+    roundedEdge >= Math.max(0.03, abFloor ?? 0.03) &&
+    costR <= maxCostR
+  ) {
     return { grade: "A", qualityScore: Math.max(75, Math.min(100, raw)) };
   }
   if (raw >= 60 && costR <= maxCostR * 1.15) {
@@ -1413,6 +1556,135 @@ export function deriveGradeAndQuality(input: {
     return { grade: "C", qualityScore: Math.min(59, Math.max(40, raw)) };
   }
   return { grade: "D", qualityScore: Math.min(39, raw) };
+}
+
+/**
+ * Applies the live ledger calibration policy + rolling measured paper fill slippage
+ * to any SignalCandidate (used uniformly by Scanner, Deep MTF, and Agent).
+ * - Recalculates netEdgeR = grossEdgeR - (spreadCostR + measuredSlippageR).
+ * - Suppresses any signal with netEdgeR < +0.40R out of Grade A/B into C/D.
+ * - Caps all grades at B and labels "uncalibrated — calibration degraded" when
+ *   calibration monitor is DEGRADED.
+ * - Stamps per-grade resolved count `n=X/100 — unproven` until n >= 100.
+ */
+export function applySignalAccuracyPolicy(
+  cand: SignalCandidate,
+  opts: {
+    calibrationPolicy?: GradeCalibrationPolicy | null;
+    slippageProfile?: MeasuredSlippageProfile | null;
+    minNetEdgeForAB?: number;
+  },
+): SignalCandidate {
+  const minNetEdgeForAB = opts.minNetEdgeForAB ?? MIN_NET_EDGE_FOR_AB;
+  const policy = opts.calibrationPolicy ?? null;
+  const grossEdgeR = cand.grossEdgeR ?? cand.edgeR ?? 0;
+
+  let next = { ...cand };
+
+  if (cand.direction === "buy" || cand.direction === "sell") {
+    const costModel = applyNetEdgeCostModel({
+      grossEdgeR,
+      entry: cand.entry,
+      stopLoss: cand.stopLoss,
+      market: cand.market,
+      symbol: cand.symbol,
+      spreadPct: cand.spreadAtSignalPct ?? cand.dataQuality?.spreadPct ?? null,
+      slippageProfile: opts.slippageProfile ?? null,
+    });
+
+    next.grossEdgeR = costModel.grossEdgeR;
+    next.spreadCostR = costModel.spreadCostR;
+    next.measuredSlippageR = costModel.measuredSlippageR;
+    next.totalCostR = costModel.totalCostR;
+    next.netEdgeR = costModel.netEdgeR;
+    next.edgeR = costModel.netEdgeR;
+    next.slippageSource = costModel.slippageSource;
+    next.slippageSampleSize = costModel.slippageSampleSize;
+    next.slippageBps = costModel.slippageBps;
+
+    const watchOnly = cand.setup === "directional_bias";
+    const blocked = Boolean(cand.dataQuality?.blockedBy);
+    const stale = Boolean(cand.dataQuality?.stale);
+    const marketClosed = cand.marketOpen === false;
+
+    const minQualA = policy?.rollingThresholds.minQualityA ?? 75;
+    const minQualB = policy?.rollingThresholds.minQualityB ?? 60;
+    const adjustedRawQuality =
+      policy?.rollingThresholds.source === "ledger_calibrated" && cand.qualityScore >= minQualA
+        ? Math.max(75, cand.qualityScore)
+        : policy?.rollingThresholds.source === "ledger_calibrated" &&
+            cand.qualityScore < minQualA &&
+            cand.qualityScore >= minQualB
+          ? Math.min(74, Math.max(60, cand.qualityScore))
+          : cand.qualityScore;
+
+    const uncappedDerived = deriveGradeAndQuality({
+      rawQualityScore: adjustedRawQuality,
+      edgeR: costModel.netEdgeR,
+      costR: cand.costR ?? costModel.spreadCostR,
+      maxCostR: MAX_COST_R,
+      minNetEdgeForAB,
+      maxAllowedGrade: "A",
+      watchOnly,
+      blocked,
+      stale,
+      marketClosed,
+    });
+
+    const cappedDerived = deriveGradeAndQuality({
+      rawQualityScore: adjustedRawQuality,
+      edgeR: costModel.netEdgeR,
+      costR: cand.costR ?? costModel.spreadCostR,
+      maxCostR: MAX_COST_R,
+      minNetEdgeForAB,
+      maxAllowedGrade: policy?.maxAllowedGrade ?? "A",
+      watchOnly,
+      blocked,
+      stale,
+      marketClosed,
+    });
+
+    next.grade = cappedDerived.grade;
+    next.qualityScore = cappedDerived.qualityScore;
+    next.gradeCappedFrom =
+      uncappedDerived.grade !== cappedDerived.grade ? uncappedDerived.grade : null;
+
+    // Keep strength coherent with grade band
+    if (next.grade === "A") next.strength = Math.max(75, Math.min(98, next.qualityScore));
+    else if (next.grade === "B") next.strength = Math.max(60, Math.min(74, next.qualityScore));
+    else if (next.grade === "C") next.strength = Math.max(40, Math.min(59, next.qualityScore));
+    else next.strength = Math.max(10, Math.min(39, next.qualityScore));
+
+    if (costModel.netEdgeR < minNetEdgeForAB) {
+      next.suppressedFromABReason = `Net edge ${costModel.netEdgeR >= 0 ? "+" : ""}${costModel.netEdgeR.toFixed(2)}R (gross ${costModel.grossEdgeR >= 0 ? "+" : ""}${costModel.grossEdgeR.toFixed(2)}R − ${costModel.totalCostR.toFixed(2)}R spread+slippage) < +${minNetEdgeForAB.toFixed(2)}R floor`;
+    } else {
+      next.suppressedFromABReason = null;
+    }
+
+    next.gateStates = {
+      ...(cand.gateStates ?? {}),
+      net_edge_floor: costModel.netEdgeR >= minNetEdgeForAB,
+      calibration_healthy: !(policy?.calibrationDegraded ?? false),
+    };
+  }
+
+  const gradeKey = next.grade as "A" | "B" | "C" | "D";
+  const resolvedCount = policy?.resolvedByGrade[gradeKey] ?? 0;
+  const gradeProven = resolvedCount >= GRADE_PROOF_SAMPLE_MIN && !(policy?.calibrationDegraded ?? false);
+
+  next.gradeResolvedCount = resolvedCount;
+  next.gradeProofTarget = GRADE_PROOF_SAMPLE_MIN;
+  next.gradeProven = gradeProven;
+  next.gradeProofLabel = gradeProven
+    ? `n=${resolvedCount}/${GRADE_PROOF_SAMPLE_MIN} — proven`
+    : `n=${resolvedCount}/${GRADE_PROOF_SAMPLE_MIN} — unproven`;
+  next.gradeCalibrationLabel = policy?.label ?? "uncalibrated";
+  if (!gradeProven || policy?.calibrationDegraded) {
+    next.prob = null;
+    next.probCalibration = "uncalibrated_low_sample";
+  }
+
+  return next;
 }
 
 export const SIGNAL_DRIFT_MAX_PCT = 1.5;
@@ -1532,7 +1804,7 @@ export function applyLiveQuoteGuard<
 export const actionable = (c: SignalCandidate) =>
   c.direction !== "neutral" &&
   (c.grade === "A" || c.grade === "B") &&
-  (c.edgeR ?? 0) >= 0.01 &&
+  (c.netEdgeR ?? c.edgeR ?? 0) >= MIN_NET_EDGE_FOR_AB &&
   c.marketOpen !== false &&
   !c.dataQuality?.stale &&
   !c.dataQuality?.blockedBy;
@@ -1758,6 +2030,309 @@ export async function scanSymbols(
   return scanWide(symbols, { ...options, timeframes: [options?.timeframe ?? "1h"] });
 }
 
+// --- UNIFIED SINGLE SIGNAL SOURCE (shared identically by Scanner, Deep MTF, and Agent) ---
+interface UnifiedCacheEntry {
+  candidate: SignalCandidate;
+  quote: MarketQuote | null;
+  verify: Awaited<ReturnType<typeof verifyPrice>> | null;
+  sentiment: SentimentResult | null;
+  cachedAt: number;
+}
+
+const UNIFIED_SIGNAL_TTL_MS = 45_000;
+const unifiedSignalCache = new Map<string, UnifiedCacheEntry>();
+
+export function clearUnifiedSignalCache(): void {
+  unifiedSignalCache.clear();
+}
+
+export async function loadLiveAccuracyContext(repo?: AppRepo | null): Promise<{
+  calibrationPolicy: GradeCalibrationPolicy;
+  slippageProfile: MeasuredSlippageProfile;
+}> {
+  if (!repo) {
+    return {
+      calibrationPolicy: buildGradeCalibrationPolicy({ resolvedSignals: [] }),
+      slippageProfile: computeMeasuredSlippageProfile([]),
+    };
+  }
+  const [resolved, slipSamples] = await Promise.all([
+    repo.resolvedSignals(500).catch(() => []),
+    repo.listPaperSlippageRecords(300).catch(() => []),
+  ]);
+  const samples = resolved.map((r) => ({
+    id: r.id,
+    symbol: r.symbol,
+    market: r.market,
+    setup: r.setup ?? null,
+    timeframe: r.timeframe,
+    direction: r.direction,
+    grade: r.grade ?? null,
+    status: r.status,
+    regime: r.regime ?? null,
+    rawScore: r.qualityScore ?? null,
+    rawProb: r.prob ?? null,
+    rMultiple: r.rMultiple ?? null,
+    netR: r.netR ?? null,
+    createdAt: r.createdAt,
+    signalTs: r.signalTs ?? r.createdAt,
+    exitTs: r.exitTs ?? null,
+  }));
+  const calReport = buildCalibrationReport(samples);
+  const monitor = evaluateResearchHealth({ resolvedSignals: samples, calibrationReport: calReport });
+  const calibrationPolicy = buildGradeCalibrationPolicy({
+    resolvedSignals: samples,
+    calibrationReport: calReport,
+    monitorStatus: monitor.status,
+  });
+  const slippageProfile = computeMeasuredSlippageProfile(slipSamples);
+  return { calibrationPolicy, slippageProfile };
+}
+
+export interface SignalSourceDisagreement {
+  hasDisagreement: boolean;
+  symbol: string;
+  timeframe: string;
+  differences: string[];
+}
+
+/**
+ * Verifies that Scanner, Deep MTF, and Agent produce identical grade, net edge,
+ * and 5Y confirmation state for the same symbol/timeframe. Any mismatch is surfaced
+ * as an explicit data error rather than two conflicting opinions.
+ */
+export function detectSignalSourceDisagreement(
+  sourceAName: string,
+  a: SignalCandidate | null | undefined,
+  sourceBName: string,
+  b: SignalCandidate | null | undefined,
+): SignalSourceDisagreement {
+  const symbol = a?.symbol ?? b?.symbol ?? "UNKNOWN";
+  const timeframe = a?.timeframe ?? b?.timeframe ?? "unknown";
+  const differences: string[] = [];
+  if (!a || !b) {
+    if (Boolean(a) !== Boolean(b)) {
+      differences.push(`${sourceAName} returned ${a ? "candidate" : "null"} vs ${sourceBName} returned ${b ? "candidate" : "null"}`);
+    }
+    return { hasDisagreement: differences.length > 0, symbol, timeframe, differences };
+  }
+  if (a.direction !== b.direction) {
+    differences.push(`direction mismatch (${sourceAName}=${a.direction} vs ${sourceBName}=${b.direction})`);
+  }
+  if (a.grade !== b.grade) {
+    differences.push(`grade mismatch (${sourceAName}=${a.grade} vs ${sourceBName}=${b.grade})`);
+  }
+  const edgeA = a.netEdgeR ?? a.edgeR ?? null;
+  const edgeB = b.netEdgeR ?? b.edgeR ?? null;
+  if (edgeA !== edgeB && (edgeA == null || edgeB == null || Math.abs(edgeA - edgeB) > 1e-4)) {
+    differences.push(`edgeR mismatch (${sourceAName}=${edgeA} vs ${sourceBName}=${edgeB})`);
+  }
+  const p5A = a.pattern5y?.state ?? null;
+  const p5B = b.pattern5y?.state ?? null;
+  if (p5A !== p5B) {
+    differences.push(`pattern5y state mismatch (${sourceAName}=${p5A} vs ${sourceBName}=${p5B})`);
+  }
+  return {
+    hasDisagreement: differences.length > 0,
+    symbol,
+    timeframe,
+    differences,
+  };
+}
+
+/**
+ * Single unified signal source used by Scanner, Deep MTF, and Agent.
+ * - Uses canonical short-TTL cache keyed by (userScope, symbol, timeframe) so
+ *   Scanner, Deep, and Agent return identical grade, netEdgeR, calibration label,
+ *   and 5Y state for the same symbol/timeframe.
+ * - Applies live rolling ledger calibration policy (including DEGRADED cap) and
+ *   measured paper fill slippage cost model.
+ * - Auto-logs EVERY generated A/B/C/D directional signal to the Signal Ledger
+ *   (taken or not).
+ */
+export async function getUnifiedSignals(
+  repo: AppRepo | null | undefined,
+  symbols: string[],
+  options?: {
+    timeframe?: string;
+    timeframes?: string[];
+    includeSentiment?: boolean;
+    source?: string;
+    logToLedger?: boolean;
+    bypassCache?: boolean;
+    maxPatternWaitMs?: number;
+    now?: Date;
+    calibrationPolicy?: GradeCalibrationPolicy;
+    slippageProfile?: MeasuredSlippageProfile;
+    analyzeFn?: (symbol: string, timeframe: string) => Promise<SignalCandidate | null>;
+  },
+): Promise<{
+  candidates: SignalCandidate[];
+  calibrationPolicy: GradeCalibrationPolicy;
+  slippageProfile: MeasuredSlippageProfile;
+  pendingPatternSymbols: string[];
+  quotesBySymbol: Map<string, MarketQuote | null>;
+  loggedCount: number;
+}> {
+  const uniqueSymbols = [
+    ...new Set(symbols.map((s) => detectMarket(String(s).trim()).canonical).filter(Boolean)),
+  ];
+  const tfs = resolveScanTimeframes(options?.timeframe, options?.timeframes);
+  const nowMs = options?.now?.getTime() ?? Date.now();
+  const userScope = repo?.userId ?? "__global__";
+  const source = options?.source ?? "unified";
+
+  const liveCtx =
+    options?.calibrationPolicy && options?.slippageProfile
+      ? null
+      : await loadLiveAccuracyContext(repo);
+  const calibrationPolicy = options?.calibrationPolicy ?? liveCtx!.calibrationPolicy;
+  const slippageProfile = options?.slippageProfile ?? liveCtx!.slippageProfile;
+
+  const cachedHits: SignalCandidate[] = [];
+  const missingPairs: Array<{ sym: string; tf: string }> = [];
+  const quotesBySymbol = new Map<string, MarketQuote | null>();
+
+  for (const sym of uniqueSymbols) {
+    for (const tf of tfs) {
+      const key = `${userScope}|${sym}|${tf}`;
+      const hit = !options?.bypassCache ? unifiedSignalCache.get(key) : null;
+      if (hit && nowMs - hit.cachedAt < UNIFIED_SIGNAL_TTL_MS) {
+        const reapplied = applySignalAccuracyPolicy(hit.candidate, {
+          calibrationPolicy,
+          slippageProfile,
+        });
+        cachedHits.push(reapplied);
+        if (hit.quote) quotesBySymbol.set(sym, hit.quote);
+      } else {
+        missingPairs.push({ sym, tf });
+      }
+    }
+  }
+
+  let freshlyScanned: SignalCandidate[] = [];
+  let pendingPatternSymbols: string[] = [];
+
+  if (missingPairs.length > 0) {
+    const symsToScan = [...new Set(missingPairs.map((p) => p.sym))];
+    const tfsToScan = [...new Set(missingPairs.map((p) => p.tf))];
+    const raw = options?.analyzeFn
+      ? (
+          await Promise.all(
+            missingPairs.map((p) => options.analyzeFn!(p.sym, p.tf).catch(() => null)),
+          )
+        ).filter((c): c is SignalCandidate => c !== null)
+      : await scanWide(symsToScan, {
+          timeframes: tfsToScan,
+          now: options?.now,
+          includeSentiment: options?.includeSentiment ?? true,
+          quotesOut: quotesBySymbol,
+        });
+    const wantedSet = new Set(missingPairs.map((p) => `${p.sym}|${p.tf}`));
+    const filtered = raw.filter((c) => wantedSet.has(`${detectMarket(c.symbol).canonical}|${c.timeframe}`));
+    const withAccuracy = filtered.map((c) =>
+      applySignalAccuracyPolicy(c, { calibrationPolicy, slippageProfile }),
+    );
+    const attached = options?.analyzeFn
+      ? { candidates: withAccuracy, pendingSymbols: [] }
+      : await attachPattern5yConfirmation(withAccuracy, {
+          enable: true,
+          maxWaitMs: options?.maxPatternWaitMs ?? 1200,
+          quotesBySymbol,
+        });
+    freshlyScanned = attached.candidates;
+    pendingPatternSymbols = attached.pendingSymbols;
+
+    for (const c of freshlyScanned) {
+      const canonical = detectMarket(c.symbol).canonical;
+      const key = `${userScope}|${canonical}|${c.timeframe}`;
+      unifiedSignalCache.set(key, {
+        candidate: c,
+        quote: quotesBySymbol.get(canonical) ?? null,
+        verify: null,
+        sentiment: null,
+        cachedAt: nowMs,
+      });
+    }
+    if (unifiedSignalCache.size > 600) {
+      for (const [k, v] of unifiedSignalCache) {
+        if (nowMs - v.cachedAt >= UNIFIED_SIGNAL_TTL_MS) unifiedSignalCache.delete(k);
+      }
+    }
+  }
+
+  // Merge cached + fresh, deduplicating by (canonical symbol, timeframe)
+  const mergedMap = new Map<string, SignalCandidate>();
+  for (const c of [...cachedHits, ...freshlyScanned]) {
+    mergedMap.set(`${detectMarket(c.symbol).canonical}|${c.timeframe}`, c);
+  }
+  const candidates = [...mergedMap.values()].sort(gradeRankCompare);
+
+  // Auto-log EVERY generated A/B/C/D directional signal to the Signal Ledger (taken or not)
+  let loggedCount = 0;
+  if (repo && options?.logToLedger !== false) {
+    const directional = candidates.filter((c) => c.direction === "buy" || c.direction === "sell");
+    await Promise.allSettled(
+      directional.map(async (c) => {
+        const res = await repo.insertSignal({ cand: c, source });
+        if (!res.duplicate) loggedCount++;
+      }),
+    );
+  }
+
+  return {
+    candidates,
+    calibrationPolicy,
+    slippageProfile,
+    pendingPatternSymbols,
+    quotesBySymbol,
+    loggedCount,
+  };
+}
+
+export async function getUnifiedSymbolSignals(
+  repo: AppRepo | null | undefined,
+  rawSymbol: string,
+  options?: {
+    timeframes?: string[];
+    includeSentiment?: boolean;
+    source?: string;
+    logToLedger?: boolean;
+    bypassCache?: boolean;
+    now?: Date;
+    calibrationPolicy?: GradeCalibrationPolicy;
+    slippageProfile?: MeasuredSlippageProfile;
+    analyzeFn?: (symbol: string, timeframe: string) => Promise<SignalCandidate | null>;
+  },
+) {
+  const detected = detectMarket(rawSymbol);
+  const tfs = resolveScanTimeframes(undefined, options?.timeframes ?? ["15m", "1h", "4h", "1d"]);
+  const res = await getUnifiedSignals(repo, [detected.canonical], {
+    ...options,
+    timeframes: tfs,
+  });
+  const quote = options?.analyzeFn
+    ? null
+    : res.quotesBySymbol.get(detected.canonical) ?? (await withCap(getQuote(detected.canonical), 4_000, null));
+  const verify = options?.analyzeFn ? null : await withCap(verifyPrice(detected.canonical), 3_500, null);
+  const sentiment =
+    options?.includeSentiment === false || options?.analyzeFn
+      ? null
+      : await withCap(getSentiment(detected.canonical, { includeWeb: false }), 3_500, null);
+  return {
+    symbol: detected.canonical,
+    market: detected.market,
+    quote,
+    verify,
+    sentiment,
+    results: tfs.map((tf) => res.candidates.find((c) => c.timeframe === tf) ?? null),
+    candidates: res.candidates,
+    calibrationPolicy: res.calibrationPolicy,
+    slippageProfile: res.slippageProfile,
+    analyzedAt: (options?.now ?? new Date()).toISOString(),
+  };
+}
+
 export function validationText(c: SignalCandidate): string {
   const st =
     c.validation?.find((v) => v && v.setupId === c.setup && (v.dir === 1) === (c.direction === "buy")) ??
@@ -1799,6 +2374,20 @@ export function compact(c: SignalCandidate) {
     prob: c.prob,
     probCalibration: c.probCalibration,
     edgeR: c.edgeR,
+    grossEdgeR: c.grossEdgeR ?? c.edgeR,
+    spreadCostR: c.spreadCostR ?? c.costR,
+    measuredSlippageR: c.measuredSlippageR ?? null,
+    totalCostR: c.totalCostR ?? c.costR,
+    netEdgeR: c.netEdgeR ?? c.edgeR,
+    slippageSource: c.slippageSource ?? null,
+    slippageSampleSize: c.slippageSampleSize ?? null,
+    gradeCalibrationLabel: c.gradeCalibrationLabel ?? "uncalibrated",
+    gradeCappedFrom: c.gradeCappedFrom ?? null,
+    gradeResolvedCount: c.gradeResolvedCount ?? 0,
+    gradeProofTarget: c.gradeProofTarget ?? GRADE_PROOF_SAMPLE_MIN,
+    gradeProven: Boolean(c.gradeProven),
+    gradeProofLabel: c.gradeProofLabel ?? `n=0/${GRADE_PROOF_SAMPLE_MIN} — unproven`,
+    suppressedFromABReason: c.suppressedFromABReason ?? null,
     costPct: c.costPct,
     costR: c.costR,
     confluence: c.confluence,
@@ -1910,6 +2499,19 @@ export async function signalCard(
     prob: c.prob,
     probCalibration: c.probCalibration,
     edgeR: c.edgeR,
+    grossEdgeR: c.grossEdgeR ?? c.edgeR,
+    spreadCostR: c.spreadCostR ?? c.costR,
+    measuredSlippageR: c.measuredSlippageR ?? null,
+    totalCostR: c.totalCostR ?? c.costR,
+    netEdgeR: c.netEdgeR ?? c.edgeR,
+    slippageSource: c.slippageSource ?? null,
+    gradeCalibrationLabel: c.gradeCalibrationLabel ?? "uncalibrated",
+    gradeCappedFrom: c.gradeCappedFrom ?? null,
+    gradeResolvedCount: c.gradeResolvedCount ?? 0,
+    gradeProofTarget: c.gradeProofTarget ?? GRADE_PROOF_SAMPLE_MIN,
+    gradeProven: Boolean(c.gradeProven),
+    gradeProofLabel: c.gradeProofLabel ?? `n=0/${GRADE_PROOF_SAMPLE_MIN} — unproven`,
+    suppressedFromABReason: c.suppressedFromABReason ?? null,
     costPct: c.costPct,
     costR: c.costR,
     confluence: c.confluence,

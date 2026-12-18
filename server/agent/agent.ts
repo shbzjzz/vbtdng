@@ -11,8 +11,11 @@ import {
   actionable,
   analyzeDeepMtf,
   analyzeSymbol,
+  applySignalAccuracyPolicy,
   attachPattern5yConfirmation,
   compact,
+  getUnifiedSignals,
+  getUnifiedSymbolSignals,
   gradeRankCompare,
   groupByGrade,
   resolveScanTimeframes,
@@ -874,18 +877,20 @@ export async function executeTool(
       );
       const t0 = Date.now();
       const snapKey = `scan_snapshot:${repo.userId ?? "global"}`;
-      const quotesBySymbol = new Map<string, MarketQuote | null>();
-      const [cands, fg, cal, cachedSnap] = await Promise.all([
-        scanWide(symbols, {
+      const [unified, fg, cal, cachedSnap] = await Promise.all([
+        getUnifiedSignals(repo, symbols, {
           timeframe: tfArg,
           timeframes: tfs,
           includeSentiment: true,
-          quotesOut: quotesBySymbol,
+          source: "agent_scan",
+          logToLedger: true,
+          maxPatternWaitMs: 4500,
         }),
         fetchFearGreed().catch(() => null),
         fetchEconomicCalendar().catch(() => []),
         repo.kvGet<Record<string, any>>(snapKey).catch(() => null),
       ]);
+      const cands = unified.candidates;
       let ranked = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
       // If live scan returned 0 directional setups (e.g. transient upstream timeout) but a recent (<15m) Scanner snapshot exists for matching universe, surface those verified setups instead of falsely claiming none exist.
       if (
@@ -904,36 +909,15 @@ export async function executeTool(
               c.direction !== "neutral" &&
               (uni === "all" || allowedSet.has(detectMarket(String(c.symbol ?? "")).canonical)),
           )
+          .map((c: any) =>
+            applySignalAccuracyPolicy(c, {
+              calibrationPolicy: unified.calibrationPolicy,
+              slippageProfile: unified.slippageProfile,
+            }),
+          )
           .sort(gradeRankCompare);
       }
-      const onPatternResolved = (canonical: string, verdict: Pattern5yVerdict) => {
-        void repo
-          .backfillComputingShadow5y(canonical, (direction, timeframe, signalStale, signalMarketOpen) => {
-            const ag = evaluatePatternAgreement({
-              direction,
-              timeframe,
-              verdict,
-              signalStale,
-              signalMarketOpen,
-            });
-            return {
-              state: ag.state,
-              rawState: ag.rawState,
-              timeframeEligible: ag.timeframeEligible,
-              verdict: ag.verdict,
-              full: ag,
-            };
-          })
-          .catch(() => {});
-      };
-      const { candidates: rankedWith5y, pendingSymbols: pendingPatternSymbols } =
-        await attachPattern5yConfirmation(ranked, {
-          maxWaitMs: 4500,
-          concurrency: 6,
-          quotesBySymbol,
-          onResolved: onPatternResolved,
-        });
-      ranked = rankedWith5y;
+      const pendingPatternSymbols = unified.pendingPatternSymbols;
 
       const compactRanked = ranked.map(compact);
       const byGrade = groupByGrade(compactRanked);
@@ -1059,18 +1043,14 @@ export async function executeTool(
 
     case "deep_analysis": {
       const symbol = str("symbol");
-      const deep = await analyzeDeepMtf(symbol, { includeSentiment: true });
+      const deep = await getUnifiedSymbolSignals(repo, symbol, {
+        includeSentiment: true,
+        source: "agent_deep",
+        logToLedger: true,
+      });
       const list = deep.candidates;
       if (!list.length) return { summary: `Could not analyze ${symbol} (no data)`, data: { error: "no data" } };
-      const rankedBase = [...list].sort(gradeRankCompare);
-      const quotesMap = deep.quote
-        ? new Map([[detectMarket(deep.symbol).canonical, deep.quote]])
-        : undefined;
-      const { candidates: ranked } = await attachPattern5yConfirmation(rankedBase, {
-        maxWaitMs: 4500,
-        concurrency: 2,
-        quotesBySymbol: quotesMap,
-      });
+      const ranked = [...list].sort(gradeRankCompare);
       const best = ranked.find(actionable) ?? ranked[0];
       const compactList = ranked.map(compact);
       const byGrade = groupByGrade(compactList);
@@ -1369,6 +1349,8 @@ export async function executeTool(
         allowUnprotected: false,
         note: str("note") || "agent",
         source: "agent",
+        actorType: "agent",
+        actorId: "muse",
       });
       const snap = r.ok ? await getAccountSnapshot(repo, accountId).catch(() => null) : null;
       return {

@@ -5,6 +5,8 @@ import type {
   JournalEntry,
   KillSwitchAuditEntry,
   NotificationPreferences,
+  PaperActorType,
+  PaperAuditLogEntry,
   ProtectiveOrder,
   RegistrationInvite,
   RiskLimits,
@@ -120,6 +122,11 @@ function orderFromRow(r: Record<string, unknown>) {
     attachedStopLoss: num(r.attached_stop_loss),
     attachedTakeProfit: num(r.attached_take_profit),
     attachedTrailingStopPct: num(r.attached_trailing_stop_pct),
+    originalFilledPrice: num(r.original_filled_price),
+    entryEditedAt: num(r.entry_edited_at),
+    entryEditReason: str(r.entry_edit_reason),
+    actorType: (str(r.actor_type) as PaperActorType | null) ?? null,
+    actorId: str(r.actor_id),
     timeInForce,
     expiresAt,
     note,
@@ -284,6 +291,32 @@ function backtestFromRow(r: Record<string, unknown>) {
   };
 }
 
+function signalReplaySummaryFromRow(r: Record<string, unknown>) {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    mode: String(r.mode) as "signal_engine_replay" | "ai_agent_replay",
+    symbol: String(r.symbol),
+    market: String(r.market),
+    timeframe: String(r.timeframe) as "15m" | "30m" | "1h" | "4h" | "1d",
+    startDate: String(r.start_date),
+    endDate: String(r.end_date),
+    engineVersion: String(r.engine_version),
+    dataSource: String(r.data_source),
+    completenessScorePct: num0(r.completeness_score_pct),
+    isIncompleteDataExperiment: Boolean(num0(r.is_incomplete_data)),
+    netReturnPct: num0(r.net_return_pct),
+    netPnlUsd: num0(r.net_pnl_usd),
+    profitFactor: num(r.profit_factor),
+    winRatePct: num(r.win_rate_pct),
+    expectancyR: num(r.expectancy_r),
+    maxDrawdownPct: num0(r.max_drawdown_pct),
+    totalTrades: num0(r.total_trades),
+    config: parse<Record<string, unknown>>(r.config_json, {}),
+    createdAt: num0(r.created_at),
+  };
+}
+
 function signalFromRow(r: Record<string, unknown>) {
   const dq = parse<Record<string, unknown> | null>(r.data_quality, null);
   const rawQuality = num(r.quality_score) ?? num0(r.strength);
@@ -302,6 +335,14 @@ function signalFromRow(r: Record<string, unknown>) {
     stale,
     marketClosed,
   });
+  const GRADE_ORDER: Record<string, number> = { A: 4, B: 3, C: 2, D: 1 };
+  const storedGrade = str(r.grade);
+  const effectiveGrade =
+    storedGrade &&
+    GRADE_ORDER[storedGrade] &&
+    GRADE_ORDER[storedGrade] < GRADE_ORDER[normalized.grade]
+      ? (storedGrade as "A" | "B" | "C" | "D")
+      : normalized.grade;
   return {
     id: String(r.id),
     symbol: String(r.symbol),
@@ -311,7 +352,7 @@ function signalFromRow(r: Record<string, unknown>) {
     strength: num0(r.strength),
     qualityScore: normalized.qualityScore,
     regime: str(r.regime),
-    grade: normalized.grade,
+    grade: effectiveGrade,
     setup,
     setupLabel: str(r.setup_label),
     entry: num0(r.entry),
@@ -326,6 +367,11 @@ function signalFromRow(r: Record<string, unknown>) {
     confluence: num(r.confluence),
     prob: num(r.prob),
     edgeR,
+    grossEdgeR: num(r.gross_edge_r),
+    measuredSlippageR: num(r.measured_slippage_r),
+    spreadAtSignalPct: num(r.spread_at_signal_pct),
+    gateStates: parse<Record<string, boolean> | null>(r.gate_states, null),
+    taken: bool(r.taken),
     costPct: num(r.cost_pct),
     costR,
     dataQuality: dq,
@@ -441,8 +487,11 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
     userId && USER_SETTINGS.has(key) ? `user:${userId}:${key}` : key;
 
   const changed = async (r: { meta?: { changes?: number } }, id: string, status: string) => {
-    const n = Number(r?.meta?.changes);
-    if (Number.isFinite(n) && n > 0) return true;
+    const raw = r?.meta?.changes;
+    if (raw !== undefined && raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return n > 0;
+    }
     const row = await first<{ status?: string }>("SELECT status FROM paper_orders WHERE id = ?", id);
     return row?.status === status;
   };
@@ -792,6 +841,8 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       attachedTakeProfit?: number | null;
       attachedTrailingStopPct?: number | null;
       feeCurrency?: string | null;
+      actorType?: PaperActorType;
+      actorId?: string | null;
       internalProtectiveExit?: boolean;
     }) {
       if (userId && !(await this.getAccount(input.accountId))) {
@@ -809,6 +860,15 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       }
       const { timeInForce, expiresAt } = parseOrderTif(input.note ?? null);
       const { internalProtectiveExit: _internalFlag, ...orderFields } = input;
+      const inferredActorType: PaperActorType =
+        input.actorType ??
+        (input.source === "agent"
+          ? "agent"
+          : input.source === "stop_out" || (typeof input.source === "string" && input.source.startsWith("protective_"))
+            ? "system"
+            : input.source === "automation" || input.source === "signal_task"
+              ? "automation"
+              : "user");
       const row = {
         id: uid(),
         ...orderFields,
@@ -816,6 +876,11 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         status: "pending",
         filledPrice: null,
         filledQty: null,
+        originalFilledPrice: null,
+        entryEditedAt: null,
+        entryEditReason: null,
+        actorType: inferredActorType,
+        actorId: input.actorId ?? userId ?? null,
         fee: 0,
         feeCurrency: input.feeCurrency ?? "USD",
         slippage: 0,
@@ -836,8 +901,9 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         `INSERT INTO paper_orders (
           id, account_id, symbol, market, side, type, qty, limit_price, stop_price, status,
           fee, fee_currency, slippage, spread_cost, swap_cost, exit_reason, protective_order_id,
-          attached_stop_loss, attached_take_profit, attached_trailing_stop_pct, note, source, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          attached_stop_loss, attached_take_profit, attached_trailing_stop_pct,
+          actor_type, actor_id, note, source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         row.id,
         row.accountId,
         row.symbol,
@@ -858,6 +924,8 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
         row.attachedStopLoss,
         row.attachedTakeProfit,
         row.attachedTrailingStopPct,
+        row.actorType,
+        row.actorId,
         row.note,
         row.source,
         row.createdAt,
@@ -925,10 +993,20 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       const r = userId
         ? await run(
             `UPDATE paper_orders
-             SET status = 'filled', filled_price = ?, filled_qty = ?, fee = ?, fee_currency = ?,
-                 slippage = ?, spread_cost = ?, swap_cost = ?, exit_reason = COALESCE(?, exit_reason),
-                 r_multiple = ?, filled_at = ?
+             SET status = 'filled',
+                 filled_price = ?,
+                 original_filled_price = COALESCE(original_filled_price, ?),
+                 filled_qty = ?,
+                 fee = ?,
+                 fee_currency = ?,
+                 slippage = ?,
+                 spread_cost = ?,
+                 swap_cost = ?,
+                 exit_reason = COALESCE(?, exit_reason),
+                 r_multiple = ?,
+                 filled_at = ?
              WHERE id = ? AND status = 'pending' AND account_id IN (SELECT id FROM paper_accounts WHERE user_id = ?)`,
+            fill.filledPrice,
             fill.filledPrice,
             fill.filledQty,
             fill.fee,
@@ -944,10 +1022,20 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           )
         : await run(
             `UPDATE paper_orders
-             SET status = 'filled', filled_price = ?, filled_qty = ?, fee = ?, fee_currency = ?,
-                 slippage = ?, spread_cost = ?, swap_cost = ?, exit_reason = COALESCE(?, exit_reason),
-                 r_multiple = ?, filled_at = ?
+             SET status = 'filled',
+                 filled_price = ?,
+                 original_filled_price = COALESCE(original_filled_price, ?),
+                 filled_qty = ?,
+                 fee = ?,
+                 fee_currency = ?,
+                 slippage = ?,
+                 spread_cost = ?,
+                 swap_cost = ?,
+                 exit_reason = COALESCE(?, exit_reason),
+                 r_multiple = ?,
+                 filled_at = ?
              WHERE id = ? AND status = 'pending'`,
+            fill.filledPrice,
             fill.filledPrice,
             fill.filledQty,
             fill.fee,
@@ -961,6 +1049,171 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
             id,
           );
       return await changed(r, id, "filled");
+    },
+
+    async appendPaperAudit(input: {
+      accountId: string;
+      symbol?: string | null;
+      entityType: PaperAuditLogEntry["entityType"];
+      entityId: string;
+      action: PaperAuditLogEntry["action"];
+      actorType: PaperActorType;
+      actorId?: string | null;
+      before?: Record<string, unknown> | null;
+      after?: Record<string, unknown> | null;
+      reason?: string | null;
+    }): Promise<PaperAuditLogEntry> {
+      const entry: PaperAuditLogEntry = {
+        id: uid(),
+        userId: userId ?? null,
+        accountId: input.accountId,
+        symbol: input.symbol ?? null,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        action: input.action,
+        actorType: input.actorType,
+        actorId: input.actorId ?? userId ?? null,
+        before: input.before ?? null,
+        after: input.after ?? null,
+        reason: input.reason ?? null,
+        createdAt: now(),
+      };
+      await run(
+        `INSERT INTO paper_audit_log (
+          id, user_id, account_id, symbol, entity_type, entity_id,
+          action, actor_type, actor_id, before_json, after_json, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        entry.id,
+        entry.userId,
+        entry.accountId,
+        entry.symbol,
+        entry.entityType,
+        entry.entityId,
+        entry.action,
+        entry.actorType,
+        entry.actorId,
+        entry.before ? JSON.stringify(entry.before) : null,
+        entry.after ? JSON.stringify(entry.after) : null,
+        entry.reason,
+        entry.createdAt,
+      );
+      return entry;
+    },
+
+    async listPaperAudit(
+      accountId: string,
+      opts?: { symbol?: string | null; limit?: number },
+    ): Promise<PaperAuditLogEntry[]> {
+      if (userId && !(await this.getAccount(accountId))) return [];
+      const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 500);
+      const rows = opts?.symbol
+        ? await all<Record<string, unknown>>(
+            `SELECT * FROM paper_audit_log
+             WHERE account_id = ? AND symbol = ?
+             ORDER BY created_at DESC LIMIT ?`,
+            accountId,
+            opts.symbol,
+            limit,
+          )
+        : await all<Record<string, unknown>>(
+            `SELECT * FROM paper_audit_log
+             WHERE account_id = ?
+             ORDER BY created_at DESC LIMIT ?`,
+            accountId,
+            limit,
+          );
+      return rows.map((r) => ({
+        id: String(r.id),
+        userId: str(r.user_id),
+        accountId: String(r.account_id),
+        symbol: str(r.symbol),
+        entityType: String(r.entity_type) as PaperAuditLogEntry["entityType"],
+        entityId: String(r.entity_id),
+        action: String(r.action) as PaperAuditLogEntry["action"],
+        actorType: String(r.actor_type) as PaperActorType,
+        actorId: str(r.actor_id),
+        before: parse<Record<string, unknown> | null>(r.before_json, null),
+        after: parse<Record<string, unknown> | null>(r.after_json, null),
+        reason: str(r.reason),
+        createdAt: num0(r.created_at),
+      }));
+    },
+
+    async repairFilledOrderEntry(input: {
+      orderId: string;
+      newFilledPrice: number;
+      reason: string;
+      actorType?: PaperActorType;
+      actorId?: string | null;
+    }) {
+      const cleanReason = String(input.reason ?? "").trim().slice(0, 400);
+      if (!cleanReason) {
+        throw new Error("A non-empty audit reason is required to edit a filled order's entry price.");
+      }
+      if (!Number.isFinite(input.newFilledPrice) || input.newFilledPrice <= 0) {
+        throw new Error("New entry price must be a positive finite number.");
+      }
+      const existing = await this.getOrder(input.orderId);
+      if (!existing) throw new Error("Filled order not found.");
+      if (existing.status !== "filled") {
+        throw new Error("Only filled orders can have their entry price repaired.");
+      }
+      const editTs = Math.max(now(), (existing.entryEditedAt ?? 0) + 1);
+      const r = userId
+        ? await run(
+            `UPDATE paper_orders
+             SET filled_price = ?,
+                 original_filled_price = COALESCE(original_filled_price, filled_price),
+                 entry_edited_at = ?,
+                 entry_edit_reason = ?
+             WHERE id = ? AND status = 'filled'
+               AND account_id IN (SELECT id FROM paper_accounts WHERE user_id = ?)`,
+            input.newFilledPrice,
+            editTs,
+            cleanReason,
+            input.orderId,
+            userId,
+          )
+        : await run(
+            `UPDATE paper_orders
+             SET filled_price = ?,
+                 original_filled_price = COALESCE(original_filled_price, filled_price),
+                 entry_edited_at = ?,
+                 entry_edit_reason = ?
+             WHERE id = ? AND status = 'filled'`,
+            input.newFilledPrice,
+            editTs,
+            cleanReason,
+            input.orderId,
+          );
+      const updatedCount = Number(r?.meta?.changes ?? 0);
+      if (updatedCount <= 0) {
+        throw new Error("Entry price repair did not update any filled order.");
+      }
+      const updated = await this.getOrder(input.orderId);
+      await this.appendPaperAudit({
+        accountId: existing.accountId,
+        symbol: existing.symbol,
+        entityType: "order",
+        entityId: existing.id,
+        action: "entry_repaired",
+        actorType: input.actorType ?? "user",
+        actorId: input.actorId ?? userId ?? null,
+        before: {
+          filledPrice: existing.filledPrice,
+          originalFilledPrice: existing.originalFilledPrice ?? existing.filledPrice,
+          entryEditedAt: existing.entryEditedAt,
+          entryEditReason: existing.entryEditReason,
+        },
+        after: {
+          filledPrice: updated?.filledPrice ?? input.newFilledPrice,
+          originalFilledPrice: updated?.originalFilledPrice ?? existing.originalFilledPrice ?? existing.filledPrice,
+          entryEditedAt: editTs,
+          entryEditReason: cleanReason,
+        },
+        reason: cleanReason,
+      });
+      return updated;
     },
 
     async cancelOrder(id: string) {
@@ -1122,6 +1375,173 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       );
     },
 
+    async listPaperSlippageRecords(limit = 500): Promise<
+      Array<{
+        symbol: string;
+        market: string;
+        kind: "stop_loss" | "take_profit" | "trailing_stop" | "breakeven" | "market" | "limit";
+        side: "buy" | "sell";
+        triggerPrice: number | null;
+        filledPrice: number;
+        recordedSlippagePrice: number | null;
+        plannedRiskPrice: number | null;
+        filledAt: number;
+      }>
+    > {
+      const lim = Math.min(Math.max(limit, 1), 1000);
+      const acctFilter = userId
+        ? "AND o.account_id IN (SELECT id FROM paper_accounts WHERE user_id = ?)"
+        : "";
+      const args: unknown[] = userId ? [userId, lim] : [lim];
+
+      // 1) Triggered protective orders (SL / TP / Trailing / Breakeven) joined to closing & parent entry orders
+      const protRows = await all<Record<string, unknown>>(
+        `SELECT p.symbol, o.market, p.kind, p.side, p.trigger_price, o.filled_price,
+                o.slippage, o.filled_at, parent.filled_price AS parent_entry_price,
+                parent.attached_stop_loss AS parent_sl
+         FROM paper_protective_orders p
+         JOIN paper_orders o ON o.id = p.triggered_order_id
+         LEFT JOIN paper_orders parent ON parent.id = p.parent_order_id
+         WHERE p.status = 'triggered' AND o.status = 'filled' AND o.filled_price IS NOT NULL
+         ${acctFilter}
+         ORDER BY o.filled_at DESC LIMIT ?`,
+        ...args,
+      );
+
+      const out: Array<{
+        symbol: string;
+        market: string;
+        kind: "stop_loss" | "take_profit" | "trailing_stop" | "breakeven" | "market" | "limit";
+        side: "buy" | "sell";
+        triggerPrice: number | null;
+        filledPrice: number;
+        recordedSlippagePrice: number | null;
+        plannedRiskPrice: number | null;
+        filledAt: number;
+      }> = [];
+
+      const seenOrderIds = new Set<string>();
+      for (const r of protRows) {
+        const filledPrice = num(r.filled_price);
+        if (!(filledPrice != null && filledPrice > 0)) continue;
+        const triggerPrice = num(r.trigger_price);
+        const parentEntry = num(r.parent_entry_price);
+        const parentSl = num(r.parent_sl) ?? triggerPrice;
+        const plannedRisk =
+          parentEntry != null && parentSl != null && Math.abs(parentEntry - parentSl) > 0
+            ? Math.abs(parentEntry - parentSl)
+            : null;
+        const rawKind = String(r.kind ?? "stop_loss");
+        const kind = (
+          ["stop_loss", "take_profit", "trailing_stop", "breakeven"].includes(rawKind)
+            ? rawKind
+            : "stop_loss"
+        ) as "stop_loss" | "take_profit" | "trailing_stop" | "breakeven";
+        out.push({
+          symbol: String(r.symbol),
+          market: String(r.market ?? "forex"),
+          kind,
+          side: String(r.side) === "sell" ? "sell" : "buy",
+          triggerPrice,
+          filledPrice,
+          recordedSlippagePrice: num(r.slippage),
+          plannedRiskPrice: plannedRisk,
+          filledAt: num0(r.filled_at),
+        });
+      }
+
+      // 2) Filled orders with explicit non-zero recorded slippage (excluding those already captured)
+      const orderRows = await all<Record<string, unknown>>(
+        `SELECT o.id, o.symbol, o.market, o.type, o.side, o.filled_price, o.slippage,
+                o.attached_stop_loss, o.exit_reason, o.filled_at, o.protective_order_id
+         FROM paper_orders o
+         WHERE o.status = 'filled' AND o.filled_price IS NOT NULL
+           AND o.slippage > 0 AND o.protective_order_id IS NULL
+         ${acctFilter}
+         ORDER BY o.filled_at DESC LIMIT ?`,
+        ...args,
+      );
+      for (const r of orderRows) {
+        const oid = String(r.id);
+        if (seenOrderIds.has(oid)) continue;
+        seenOrderIds.add(oid);
+        const filledPrice = num(r.filled_price);
+        if (!(filledPrice != null && filledPrice > 0)) continue;
+        const attachedSl = num(r.attached_stop_loss);
+        const plannedRisk =
+          attachedSl != null && Math.abs(filledPrice - attachedSl) > 0
+            ? Math.abs(filledPrice - attachedSl)
+            : null;
+        const exitReason = str(r.exit_reason);
+        const kind =
+          exitReason === "stop_loss"
+            ? "stop_loss"
+            : exitReason === "take_profit"
+              ? "take_profit"
+              : String(r.type) === "limit"
+                ? "limit"
+                : "market";
+        out.push({
+          symbol: String(r.symbol),
+          market: String(r.market ?? "forex"),
+          kind,
+          side: String(r.side) === "sell" ? "sell" : "buy",
+          triggerPrice: null,
+          filledPrice,
+          recordedSlippagePrice: num(r.slippage),
+          plannedRiskPrice: plannedRisk,
+          filledAt: num0(r.filled_at),
+        });
+      }
+
+      return out;
+    },
+
+    async listRecentSlExits(
+      accountId: string,
+      sinceMs: number,
+    ): Promise<
+      Array<{
+        orderId: string;
+        symbol: string;
+        direction: "buy" | "sell";
+        closedDirection: "buy" | "sell";
+        exitReason: string;
+        closedAt: number;
+        rMultiple: number | null;
+        exitPrice: number | null;
+      }>
+    > {
+      if (userId && !(await this.getAccount(accountId))) return [];
+      const rows = await all<Record<string, unknown>>(
+        `SELECT o.id AS order_id, o.symbol, o.side AS closing_side, o.exit_reason, o.filled_at, o.r_multiple, o.filled_price
+         FROM paper_orders o
+         WHERE o.account_id = ?
+           AND o.status = 'filled'
+           AND o.filled_at >= ?
+           AND o.exit_reason IN ('stop_loss', 'trailing_stop', 'margin_stop_out')
+         ORDER BY o.filled_at DESC LIMIT 100`,
+        accountId,
+        sinceMs,
+      );
+      return rows.map((r) => {
+        // Closing order side is OPPOSITE to the position direction that was stopped out:
+        // e.g. a SELL position is closed by a BUY SL order -> closedDirection = 'sell'.
+        const closingSide = String(r.closing_side) === "sell" ? "sell" : "buy";
+        const closedDirection: "buy" | "sell" = closingSide === "buy" ? "sell" : "buy";
+        return {
+          orderId: String(r.order_id ?? ""),
+          symbol: String(r.symbol).toUpperCase(),
+          direction: closedDirection,
+          closedDirection,
+          exitReason: String(r.exit_reason ?? "stop_loss"),
+          closedAt: num0(r.filled_at),
+          rMultiple: num(r.r_multiple),
+          exitPrice: num(r.filled_price),
+        };
+      });
+    },
+
     // --- Trade Journal ---
     async listJournal(limit = 100): Promise<JournalEntry[]> {
       const rows = userId
@@ -1256,6 +1676,17 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           await run(`UPDATE trade_journal SET ${sets.join(", ")} WHERE id = ?`, ...vals);
         }
       }
+      const r = userId
+        ? await first<Record<string, unknown>>(
+            "SELECT * FROM trade_journal WHERE id = ? AND user_id = ?",
+            id,
+            userId,
+          )
+        : await first<Record<string, unknown>>("SELECT * FROM trade_journal WHERE id = ?", id);
+      return r ? journalFromRow(r) : null;
+    },
+
+    async getJournalEntry(id: string): Promise<JournalEntry | null> {
       const r = userId
         ? await first<Record<string, unknown>>(
             "SELECT * FROM trade_journal WHERE id = ? AND user_id = ?",
@@ -1461,15 +1892,25 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       const pattern5yJson = (cand as { pattern5y?: unknown }).pattern5y
         ? JSON.stringify((cand as { pattern5y?: unknown }).pattern5y)
         : null;
+      const gateStatesJson = (cand as { gateStates?: unknown }).gateStates
+        ? JSON.stringify((cand as { gateStates?: unknown }).gateStates)
+        : null;
+      const grossEdgeR = (cand as { grossEdgeR?: number | null }).grossEdgeR ?? cand.edgeR ?? null;
+      const measuredSlippageR = (cand as { measuredSlippageR?: number | null }).measuredSlippageR ?? null;
+      const spreadAtSignalPct =
+        (cand as { spreadAtSignalPct?: number | null }).spreadAtSignalPct ??
+        (dq?.spreadPct != null ? Number(dq.spreadPct) : null);
+      const takenFlag = (cand as { taken?: boolean }).taken ? 1 : 0;
       await db.batch([
         db
           .prepare(
             `INSERT INTO signals (
               id, user_id, symbol, market, timeframe, direction, strength, quality_score, regime, grade, setup, setup_label,
               entry, stop_loss, take_profit, risk_reward, time_horizon, stop_atr, trigger, trigger_bar, signal_ts,
-              confluence, prob, edge_r, cost_pct, cost_r, data_quality, session_label, event_risk, factors,
+              confluence, prob, edge_r, gross_edge_r, measured_slippage_r, spread_at_signal_pct, gate_states, taken,
+              cost_pct, cost_r, data_quality, session_label, event_risk, factors,
               sentiment, levels, news_used, validation, rationale, source, task_id, pattern_5y, status, created_at, analyzed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
           )
           .bind(
             sid,
@@ -1496,6 +1937,11 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
             cand.confluence,
             cand.prob,
             cand.edgeR,
+            grossEdgeR,
+            measuredSlippageR,
+            spreadAtSignalPct,
+            gateStatesJson,
+            takenFlag,
             cand.costPct,
             cand.costR,
             JSON.stringify(dq),
@@ -1536,6 +1982,25 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       ]);
       const inserted = await this.getSignal(sid);
       return { ...inserted!, duplicate: false };
+    },
+
+    async markSignalTaken(symbol: string, direction: string): Promise<void> {
+      const sym = symbol.toUpperCase();
+      const dir = direction.toLowerCase();
+      if (userId) {
+        await run(
+          "UPDATE signals SET taken = 1 WHERE user_id = ? AND UPPER(symbol) = ? AND LOWER(direction) = ? AND status = 'open'",
+          userId,
+          sym,
+          dir,
+        );
+      } else {
+        await run(
+          "UPDATE signals SET taken = 1 WHERE UPPER(symbol) = ? AND LOWER(direction) = ? AND status = 'open'",
+          sym,
+          dir,
+        );
+      }
     },
 
     async updateSignalPattern5y(signalId: string, pattern5y: unknown) {
@@ -1878,6 +2343,10 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           strength: s.strength,
           maxFavorable: s.maxFavorable,
           maxAdverse: s.maxAdverse,
+          spreadAtSignalPct: s.spreadAtSignalPct,
+          measuredSlippageR: s.measuredSlippageR,
+          grossEdgeR: s.grossEdgeR,
+          edgeR: s.edgeR,
         };
       });
     },
@@ -1912,6 +2381,7 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
       opt("pnl_pct", p.pnlPct ?? null);
       opt("r_multiple", p.rMultiple ?? null);
       opt("net_r", p.netR ?? null);
+      opt("measured_slippage_r", p.measuredSlippageR);
       opt("bars_held", p.barsHeld ?? null);
       opt("entry_price", p.entryPrice ?? null);
       vals.push(id);
@@ -1948,12 +2418,22 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           prob: s.prob ?? null,
           symbol: s.symbol,
           market: s.market,
+          entry: s.entry,
+          stopLoss: s.stopLoss,
+          takeProfit: s.takeProfit,
+          edgeR: s.edgeR,
+          grossEdgeR: s.grossEdgeR,
+          measuredSlippageR: s.measuredSlippageR,
+          spreadAtSignalPct: s.spreadAtSignalPct,
+          gateStates: s.gateStates,
+          taken: s.taken,
+          factors: s.factors,
           rMultiple: s.rMultiple,
           netR: s.netR,
           pnlPct: s.pnlPct,
           exitReason: s.exitReason,
           createdAt: s.createdAt,
-          signalTs: s.createdAt,
+          signalTs: s.signalTs ?? s.createdAt,
           exitTs: s.exitTs,
           strength: s.strength,
           pattern5y: s.pattern5y ?? null,
@@ -2549,6 +3029,123 @@ export function createRepo(db: D1LikeDatabase, userId: string | null = null) {
           )
         : await first<Record<string, unknown>>("SELECT * FROM backtest_runs WHERE id = ?", id);
       return r ? backtestFromRow(r) : null;
+    },
+
+    // --- Saved AI Agent / Signal Engine Replay Backtests ---
+    async saveSignalReplayRun({
+      name,
+      result,
+    }: {
+      name: string;
+      result: import("../shared/backtest-types.ts").SignalReplayResult;
+    }) {
+      const id = uid();
+      const createdAt = now();
+      const cleanName = name.trim().slice(0, 120) || `${result.config.symbol} ${result.config.timeframe} Replay`;
+      await run(
+        `INSERT INTO signal_replay_runs (
+          id, user_id, name, mode, symbol, market, timeframe, start_date, end_date,
+          engine_version, config_fingerprint, data_source, completeness_score_pct,
+          is_incomplete_data, net_return_pct, net_pnl_usd, profit_factor, win_rate_pct,
+          expectancy_r, max_drawdown_pct, total_trades, config_json, result_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        userId,
+        cleanName,
+        result.mode,
+        result.config.symbol,
+        result.dataQuality.market,
+        result.config.timeframe,
+        result.config.startDate,
+        result.config.endDate,
+        result.engineVersion,
+        result.configFingerprint,
+        result.dataQuality.dataSource,
+        result.dataQuality.completenessScorePct,
+        result.dataQuality.isIncompleteDataExperiment ? 1 : 0,
+        result.overall.netReturnPct,
+        result.overall.netPnlUsd,
+        result.overall.profitFactor,
+        result.overall.winRatePct,
+        result.overall.expectancyR,
+        result.overall.maxDrawdownPct,
+        result.overall.totalTrades,
+        JSON.stringify(result.config),
+        JSON.stringify(result),
+        createdAt,
+      );
+      return (await this.getSignalReplayRun(id))!;
+    },
+
+    async listSignalReplayRuns(limit = 50) {
+      const lim = Math.min(Math.max(1, limit), 200);
+      const rows = userId
+        ? await all<Record<string, unknown>>(
+            `SELECT id, name, mode, symbol, market, timeframe, start_date, end_date,
+                    engine_version, data_source, completeness_score_pct, is_incomplete_data,
+                    net_return_pct, net_pnl_usd, profit_factor, win_rate_pct, expectancy_r,
+                    max_drawdown_pct, total_trades, config_json, created_at
+             FROM signal_replay_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
+            userId,
+            lim,
+          )
+        : await all<Record<string, unknown>>(
+            `SELECT id, name, mode, symbol, market, timeframe, start_date, end_date,
+                    engine_version, data_source, completeness_score_pct, is_incomplete_data,
+                    net_return_pct, net_pnl_usd, profit_factor, win_rate_pct, expectancy_r,
+                    max_drawdown_pct, total_trades, config_json, created_at
+             FROM signal_replay_runs ORDER BY created_at DESC LIMIT ?`,
+            lim,
+          );
+      return rows.map(signalReplaySummaryFromRow);
+    },
+
+    async getSignalReplayRun(id: string) {
+      const r = userId
+        ? await first<Record<string, unknown>>(
+            "SELECT * FROM signal_replay_runs WHERE id = ? AND user_id = ?",
+            id,
+            userId,
+          )
+        : await first<Record<string, unknown>>(
+            "SELECT * FROM signal_replay_runs WHERE id = ?",
+            id,
+          );
+      if (!r) return null;
+      return {
+        summary: signalReplaySummaryFromRow(r),
+        result: parse<import("../shared/backtest-types.ts").SignalReplayResult | null>(
+          r.result_json,
+          null,
+        ),
+      };
+    },
+
+    async deleteSignalReplayRun(id: string) {
+      if (userId) {
+        const res = await run(
+          "DELETE FROM signal_replay_runs WHERE id = ? AND user_id = ?",
+          id,
+          userId,
+        );
+        return (res.meta?.changes ?? 0) > 0;
+      }
+      const res = await run("DELETE FROM signal_replay_runs WHERE id = ?", id);
+      return (res.meta?.changes ?? 0) > 0;
+    },
+
+    async getSignalReplayRunsByIds(ids: string[]) {
+      const clean = [...new Set(ids.map((x) => String(x).trim()).filter(Boolean))].slice(0, 8);
+      if (!clean.length) return [];
+      const out: Array<{
+        summary: ReturnType<typeof signalReplaySummaryFromRow>;
+        result: import("../shared/backtest-types.ts").SignalReplayResult;
+      }> = [];
+      for (const id of clean) {
+        const item = await this.getSignalReplayRun(id);
+        if (item?.result) out.push({ summary: item.summary, result: item.result });
+      }
+      return out;
     },
 
     // --- Chat Sessions & Attachments ---

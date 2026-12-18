@@ -219,8 +219,26 @@ export interface SignalCandidate {
   prob?: number | null;
   probCalibration?: 'calibrated_pooled' | 'calibrated_symbol' | 'uncalibrated_low_sample' | null;
   edgeR?: number | null;
+  grossEdgeR?: number | null;
+  spreadCostR?: number | null;
+  measuredSlippageR?: number | null;
+  totalCostR?: number | null;
+  netEdgeR?: number | null;
+  slippageSource?: string | null;
+  slippageSampleSize?: number | null;
+  slippageBps?: number | null;
+  spreadAtSignalPct?: number | null;
   costPct?: number | null;
   costR?: number | null;
+  rawGrade?: Grade | null;
+  gradeCappedReason?: string | null;
+  gradeCalibrationLabel?: string | null;
+  gradeResolvedN?: number | null;
+  gradeProofLabel?: string | null;
+  gradeProven?: boolean;
+  uncalibrated?: boolean;
+  taken?: boolean;
+  gateStates?: Record<string, boolean> | null;
   sentimentScore?: number;
   sentimentLabel?: string;
   sentimentSummary?: string;
@@ -254,6 +272,9 @@ export interface SignalCandidate {
     detail: string;
     score: number;
     weight: number;
+    passed?: boolean;
+    status?: 'kept' | 'zero_weighted';
+    removedReason?: string;
   }>;
   tradePlan?: {
     status?: string;
@@ -359,12 +380,16 @@ export interface Pattern5yVerdict {
   cached: boolean;
   gateVersion?: string;
   freshnessGate?: FreshnessGateResult;
+  belowBaseRate?: boolean;
+  walkForwardHitRatePct?: number | null;
+  walkForwardBaseRatePct?: number | null;
 }
 
 export interface Pattern5yConfirmation {
   state: Pattern5yAgreementState;
   rawState: Pattern5yAgreementState;
   timeframeEligible: boolean;
+  belowBaseRate?: boolean;
   badgeLabel: string | null;
   contextText: string;
   methodNote: string;
@@ -460,6 +485,21 @@ export interface SignalCardData {
   prob?: number | null;
   probCalibration?: string | null;
   edgeR?: number | null;
+  grossEdgeR?: number | null;
+  spreadCostR?: number | null;
+  measuredSlippageR?: number | null;
+  totalCostR?: number | null;
+  netEdgeR?: number | null;
+  slippageSource?: string | null;
+  slippageSampleSize?: number | null;
+  slippageBps?: number | null;
+  rawGrade?: Grade | null;
+  gradeCappedReason?: string | null;
+  gradeCalibrationLabel?: string | null;
+  gradeResolvedN?: number | null;
+  gradeProofLabel?: string | null;
+  gradeProven?: boolean;
+  uncalibrated?: boolean;
   confluence?: number;
   strength?: number;
   blockedBy?: string | null;
@@ -574,6 +614,93 @@ export interface ResearchMonitoringSummary {
   note: string;
 }
 
+export interface SlippageDistributionBucket {
+  sampleSize: number;
+  slSampleSize: number;
+  source: string;
+  medianBps: number;
+  p75Bps: number;
+  meanBps: number;
+  maxBps: number;
+  medianR: number;
+  p75R: number;
+  meanR: number;
+  maxR: number;
+}
+
+export interface MeasuredSlippageProfile {
+  computedAt?: string;
+  totalSamples: number;
+  slSamples: number;
+  overall: SlippageDistributionBucket;
+  byMarket?: Record<string, SlippageDistributionBucket>;
+  bySymbol: Record<string, SlippageDistributionBucket>;
+}
+
+export interface GradeCalibrationPolicy {
+  monitorStatus: 'healthy' | 'warning' | 'degraded' | 'insufficient_evidence' | string;
+  calibrationDegraded: boolean;
+  maxAllowedGrade: 'A' | 'B';
+  monotonicVerified: boolean;
+  gradeOrderingInverted: boolean;
+  label: string | null;
+  resolvedByGrade: Record<Grade, number>;
+  expectancyByGrade: Record<Grade, number | null>;
+  rollingThresholds: {
+    source: string;
+    minQualityA: number;
+    minQualityB: number;
+    minNetEdgeA: number;
+    minNetEdgeB: number;
+  };
+}
+
+export interface SignalStatsBucket {
+  n: number;
+  wins: number;
+  losses: number;
+  expired: number;
+  winRate: number | null;
+  wilsonLower?: number | null;
+  avgR: number | null;
+  netR: number | null;
+  totalNetR?: number | null;
+  profitFactor: number | null;
+  avgWinR?: number | null;
+  avgLossR?: number | null;
+}
+
+export interface WindowedSignalStatsBucket extends SignalStatsBucket {
+  last30: SignalStatsBucket;
+  allTime: SignalStatsBucket;
+  proven: boolean;
+  proofTarget: number;
+  remainingForProof: number;
+  proofLabel: string;
+}
+
+export interface GateMeasuredEffectRow {
+  gate: string;
+  passedCount: number;
+  passedExpectancyR: number | null;
+  blockedCount: number;
+  blockedExpectancyR: number | null;
+  benefitR: number | null;
+  blockRatePct: number;
+  advisoryOnly: boolean;
+  statusLabel: string;
+}
+
+export interface FactorAuditRow {
+  factor: string;
+  passedN: number;
+  passedAvgNetR: number | null;
+  failedN: number;
+  failedAvgNetR: number | null;
+  predictiveSpreadR: number | null;
+  status: 'kept' | 'zero_weighted';
+}
+
 export interface SignalStats {
   n?: number;
   totalSignals?: number;
@@ -594,7 +721,61 @@ export interface SignalStats {
   maxConsecutiveLosses?: number;
   profitFactor?: number | null;
   calibrationReport?: CalibrationReportSummary;
+  byGrade?: Record<string, WindowedSignalStatsBucket>;
+  bySymbolTimeframe?: Record<string, WindowedSignalStatsBucket>;
+  bySetup?: Record<string, SignalStatsBucket>;
+  byDirection?: Record<string, SignalStatsBucket>;
+  byTimeframe?: Record<string, SignalStatsBucket>;
+  byMarket?: Record<string, SignalStatsBucket>;
+  bySymbol?: Record<string, SignalStatsBucket>;
+  last30d?: SignalStatsBucket;
+  last30Signals?: SignalStatsBucket;
+  gateEffects?: GateMeasuredEffectRow[];
+  factorAudit?: FactorAuditRow[];
+  measuredSlippage?: MeasuredSlippageProfile | null;
   byPattern5y?: Pattern5yStatsBreakdown;
+}
+
+export interface SmallAccountPreTradeCheckResult {
+  defaultRiskPct: number;
+  warnThresholdPct: number;
+  plannedRiskUsd: number | null;
+  plannedRiskPct: number | null;
+  highRiskWarning: string | null;
+  reentryGuard: {
+    blocked: boolean;
+    sameDaySlCount: number;
+    overrideQualified: boolean;
+    requiredMinNetEdgeR: number;
+    requiredTimeframes: string[];
+    reason: string | null;
+    lastSlExit: {
+      symbol: string;
+      side: 'buy' | 'sell';
+      closedAt: number;
+      exitReason: string | null;
+      rMultiple: number | null;
+    } | null;
+  };
+  correlation: {
+    hasOverlap: boolean;
+    groups: Array<{
+      currency: string;
+      direction: 'LONG' | 'SHORT';
+      label: string;
+      existingPositions: Array<{ symbol: string; side: 'buy' | 'sell'; qty: number; riskUsd: number }>;
+      proposedSymbol: string;
+      proposedSide: 'buy' | 'sell';
+      proposedRiskUsd: number;
+      combinedRiskUsd: number;
+      combinedRiskPct: number;
+    }>;
+    maxCombinedRiskUsd: number;
+    maxCombinedRiskPct: number;
+    warning: string | null;
+  };
+  blocked: boolean;
+  warnings: string[];
 }
 
 export interface ProtectiveOrder {
@@ -616,6 +797,45 @@ export interface ProtectiveOrder {
   triggeredAt: number | null;
 }
 
+export interface PositionReconciliationCheck {
+  ok: boolean;
+  expectedUnrealizedPnl: number;
+  reportedUnrealizedPnl: number;
+  diffUsd: number;
+  formula: string;
+  fillOrderIds: string[];
+  originalAvgCost: number | null;
+  entryPriceModified: boolean;
+  lastEntryEditAt: number | null;
+  lastEntryEditReason: string | null;
+}
+
+export interface PaperAuditLogEntry {
+  id: string;
+  userId: string | null;
+  accountId: string;
+  symbol: string | null;
+  entityType: 'order' | 'position' | 'protection' | 'journal';
+  entityId: string;
+  action: string;
+  actorType: 'user' | 'agent' | 'automation' | 'system';
+  actorId: string | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  reason: string | null;
+  createdAt: number;
+}
+
+export interface PositionEvidenceResponse {
+  accountId?: string;
+  accountName?: string;
+  symbol: string;
+  position: PaperPosition | null;
+  orders: PaperOrder[];
+  protectiveOrders?: ProtectiveOrder[];
+  auditLog: PaperAuditLogEntry[];
+}
+
 export interface PaperPosition {
   symbol: string;
   market: string;
@@ -626,6 +846,11 @@ export interface PaperPosition {
   unrealizedPnl: number;
   unrealizedPct: number;
   openedAt?: number;
+  valuationStatus?: 'exact' | 'incomplete';
+  valuationCurrency?: string;
+  conversionRate?: number | null;
+  valuationNote?: string | null;
+  reconciliation?: PositionReconciliationCheck;
 }
 
 export interface PaperBrokerProfile {
@@ -703,6 +928,11 @@ export interface PaperOrder {
   limitPrice?: number | null;
   stopPrice?: number | null;
   filledPrice?: number | null;
+  originalFilledPrice?: number | null;
+  entryEditedAt?: number | null;
+  entryEditReason?: string | null;
+  actorType?: 'user' | 'agent' | 'automation' | 'system' | null;
+  actorId?: string | null;
   filledQty?: number | null;
   fee?: number | null;
   feeUsd?: number | null;
@@ -995,6 +1225,7 @@ export interface WalkForwardValidationSummary {
   naiveMajorityRatePct: number | null;
   edgeVsBasePct: number | null;
   calibrated: boolean;
+  belowBaseRate?: boolean;
   calibrationLabel: string;
 }
 
@@ -1267,6 +1498,8 @@ export interface JournalEntry {
   grossPnlUsd?: number | null;
   feeUsd?: number | null;
   feesUsd?: number | null;
+  slippageUsd?: number | null;
+  spreadCostUsd?: number | null;
   pnlUsd: number | null;
   rMultiple: number | null;
   strategyTag: string | null;

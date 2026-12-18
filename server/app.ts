@@ -67,6 +67,7 @@ import { verifyPrice } from "./market/verify.ts";
 import {
   buildRiskDashboard,
   calculatePositionSize,
+  evaluateSmallAccountPreTradeCheck,
   quoteCurrencyToUsd,
   resolveFxPairConversion,
   setRiskQuoteProvider,
@@ -77,9 +78,11 @@ import {
   getAccountSnapshot,
   getActivePaperBroker,
   getPaperRiskMode,
+  inspectPositionEvidence,
   navHistory,
   placePaperOrder,
   refreshLimitOrders,
+  repairPositionEntry,
   setActivePaperBroker,
   setPaperProviders,
   setPaperRiskMode,
@@ -96,12 +99,17 @@ import {
   analyzeDeepMtf,
   analyzeSymbol,
   applyLiveQuoteGuard,
+  applySignalAccuracyPolicy,
   attachPattern5yConfirmation,
+  getUnifiedSignals,
+  getUnifiedSymbolSignals,
   gradeRankCompare,
   groupByGrade,
+  loadLiveAccuracyContext,
   resolveScanTimeframes,
   scanWide,
 } from "./signals/engine.ts";
+import { computeMeasuredSlippageProfile } from "./signals/costs.ts";
 import {
   computeSignalStats,
   evaluateOpenSignals,
@@ -134,6 +142,12 @@ import {
   STRATEGY_INFO,
   type BacktestStrategy,
 } from "./backtest/engine.ts";
+import { runSignalEngineReplay } from "./backtest/signal-replay.ts";
+import type {
+  SignalReplayConfig,
+  SignalReplayJobState,
+  SignalReplayResult,
+} from "../shared/backtest-types.ts";
 import {
   computeJournalAnalytics,
   dedupeJournalEntries,
@@ -194,6 +208,7 @@ const USER_TABLES = [
   "chat_sessions",
   "agent_memory",
   "trade_journal",
+  "signal_replay_runs",
 ];
 
 async function assignUnownedDataToOwner(
@@ -1193,18 +1208,100 @@ export function createServerApp(env: ServerEnv) {
       ).catch(() => {});
     }
 
-    const [signals, resolved, openCount, shadowLogs, shadowBreakdown] = await Promise.all([
+    const [signals, resolved, openCount, shadowLogs, shadowBreakdown, slippageSamples] = await Promise.all([
       repo.listSignals({ limit, status, symbol }),
       repo.resolvedSignals(1000),
       repo.countOpenSignals(),
       repo.listShadow5yLogs(60).catch(() => []),
       repo.countShadow5yLogBreakdown().catch(() => ({ total: 0, postFix: 0, preFix: 0 })),
+      repo.listPaperSlippageRecords(300).catch(() => []),
     ]);
+    const slippageProfile = computeMeasuredSlippageProfile(slippageSamples);
     const stats = computeSignalStats(resolved, openCount, Date.now(), {
       preFixShadowSnapshots: shadowBreakdown.preFix,
       postFixShadowSnapshots: shadowBreakdown.postFix,
+      slippageProfile,
     });
-    res.json({ signals, stats, shadowLogs, shadowBreakdown });
+    const { calibrationPolicy } = await loadLiveAccuracyContext(repo);
+    res.json({ signals, stats, shadowLogs, shadowBreakdown, calibrationPolicy, slippageProfile });
+  });
+
+  app.get("/api/signals/export", async (req, res) => {
+    const { repo } = authOf(res);
+    const format = String(req.query.format ?? "json").toLowerCase();
+    const status = typeof req.query.status === "string" ? req.query.status : "all";
+    const signals = await repo.listSignals({ limit: 500, status });
+    if (format === "csv") {
+      const headers = [
+        "id",
+        "created_at",
+        "symbol",
+        "market",
+        "timeframe",
+        "direction",
+        "grade",
+        "quality_score",
+        "entry",
+        "stop_loss",
+        "take_profit",
+        "gross_edge_r",
+        "cost_r",
+        "measured_slippage_r",
+        "net_edge_r",
+        "spread_at_signal_pct",
+        "pattern_5y_state",
+        "taken",
+        "status",
+        "exit_reason",
+        "exit_price",
+        "r_multiple",
+        "net_r",
+        "source",
+      ];
+      const esc = (v: unknown) => {
+        const s = v == null ? "" : String(v);
+        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [
+        headers.join(","),
+        ...signals.map((s) =>
+          [
+            s.id,
+            new Date(s.createdAt).toISOString(),
+            s.symbol,
+            s.market,
+            s.timeframe,
+            s.direction,
+            s.grade,
+            s.qualityScore,
+            s.entry,
+            s.stopLoss,
+            s.takeProfit,
+            s.grossEdgeR ?? "",
+            s.costR ?? "",
+            s.measuredSlippageR ?? "",
+            s.edgeR ?? "",
+            s.spreadAtSignalPct ?? "",
+            (s.pattern5y as { state?: string } | null)?.state ?? "",
+            s.taken ? "yes" : "no",
+            s.status,
+            s.exitReason ?? "",
+            s.exitPrice ?? "",
+            s.rMultiple ?? "",
+            s.netR ?? "",
+            s.source,
+          ]
+            .map(esc)
+            .join(","),
+        ),
+      ];
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="signal-ledger-${Date.now()}.csv"`);
+      return res.send(lines.join("\n"));
+    }
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="signal-ledger-${Date.now()}.json"`);
+    return res.json({ exportedAt: new Date().toISOString(), count: signals.length, signals });
   });
 
   app.get("/api/signals/research-metrics", async (_req, res) => {
@@ -1302,6 +1399,7 @@ export function createServerApp(env: ServerEnv) {
       }
     }
 
+    const { calibrationPolicy, slippageProfile } = await loadLiveAccuracyContext(repo);
     const pendingPatternSet = new Set<string>();
     const guarded = (snap.candidates as any[]).map((cand) => {
       const canonical = detectMarket(String(cand.symbol ?? "")).canonical;
@@ -1321,6 +1419,7 @@ export function createServerApp(env: ServerEnv) {
           },
         };
       }
+      next = applySignalAccuracyPolicy(next, { calibrationPolicy, slippageProfile });
       const cachedVerdict = getCachedPatternVerdict(canonical, { quote: liveQ });
       if (cachedVerdict) {
         next = {
@@ -1357,6 +1456,7 @@ export function createServerApp(env: ServerEnv) {
       snapshot: {
         ...snap,
         checkedAt: new Date().toISOString(),
+        calibrationPolicy,
         candidates: guarded,
         byGrade: groupByGrade(guarded),
         pendingPatternSymbols: [...pendingPatternSet],
@@ -1474,23 +1574,17 @@ export function createServerApp(env: ServerEnv) {
 
     const symbols = explicit?.length ? explicit : resolveUniverseSymbols(universe);
     const tfs = resolveScanTimeframes(timeframe, timeframes);
-    const quotesBySymbol = new Map<string, MarketQuote | null>();
-    const cands = await scanWide(symbols, {
+    const unified = await getUnifiedSignals(repo, symbols, {
       timeframe,
       timeframes: tfs,
       includeSentiment,
-      quotesOut: quotesBySymbol,
+      source: "scan",
+      logToLedger: false, // logged explicitly below so we capture saved IDs + notifications
+      maxPatternWaitMs: enable5y ? 1200 : 0,
     });
-    const rankedBase = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
-    const onPatternResolved = makePatternBackfillHandler(repo, user.id);
-    const { candidates: rankedAll, pendingSymbols: pendingPatternSymbols } =
-      await attachPattern5yConfirmation(rankedBase, {
-        enable: enable5y,
-        maxWaitMs: 1200,
-        concurrency: 6,
-        quotesBySymbol,
-        onResolved: onPatternResolved,
-      });
+    const cands = unified.candidates;
+    const rankedAll = cands.filter((c) => c.direction !== "neutral").sort(gradeRankCompare);
+    const pendingPatternSymbols = unified.pendingPatternSymbols;
     const scannedAt = new Date().toISOString();
     const scannedAtDubai = `${fmtZoned(Date.parse(scannedAt), "Asia/Dubai")} Asia/Dubai`;
 
@@ -1504,6 +1598,7 @@ export function createServerApp(env: ServerEnv) {
           scannedSymbols: symbols.length,
           timeframes: tfs,
           totalAnalyzed: cands.length,
+          calibrationPolicy: unified.calibrationPolicy,
           byGrade: groupByGrade(rankedAll),
           candidates: rankedAll,
           pendingPatternSymbols,
@@ -1521,7 +1616,8 @@ export function createServerApp(env: ServerEnv) {
     const saved = [];
     const savedIdByKey = new Map<string, string>();
     if (save) {
-      for (const cand of rankedAll.slice(0, 24)) {
+      // Log EVERY generated A/B/C/D directional signal to the Signal Ledger (taken or not — no truncation!)
+      for (const cand of rankedAll) {
         const ins = await repo.insertSignal({ cand, source: "scan" }).catch(() => null);
         if (ins) {
           saved.push(ins);
@@ -1541,7 +1637,7 @@ export function createServerApp(env: ServerEnv) {
       if (enable5y) {
         // Shadow-log every directional scanned signal with Asia/Dubai timestamp & 5Y agreement state (parallel, non-blocking)
         await Promise.all(
-          rankedAll.slice(0, 60).map((cand) => {
+          rankedAll.map((cand) => {
             const p5 = cand.pattern5y;
             const v = p5?.verdict ?? null;
             return repo
@@ -1586,6 +1682,7 @@ export function createServerApp(env: ServerEnv) {
       scannedSymbols: symbols.length,
       timeframes: tfs,
       totalAnalyzed: cands.length,
+      calibrationPolicy: unified.calibrationPolicy,
       byGrade: groupByGrade(filtered),
       candidates: filtered,
       unfilteredCount: rankedAll.length,
@@ -1600,16 +1697,19 @@ export function createServerApp(env: ServerEnv) {
     const timeframe = typeof req.body?.timeframe === "string" ? req.body.timeframe : "1h";
     if (!symbol) return res.status(400).json({ error: "symbol is required" });
     try {
-      const cand = await analyzeSymbol(symbol, {
-        timeframe,
+      const unified = await getUnifiedSignals(repo, [symbol], {
+        timeframes: [timeframe],
         includeSentiment: req.body?.includeSentiment !== false,
+        source: "manual",
+        logToLedger: true,
       });
+      const cand = unified.candidates[0] ?? null;
       if (!cand) return res.status(404).json({ error: `No market data for ${symbol}` });
       let saved = null;
-      if (req.body?.save && cand.direction !== "neutral") {
-        saved = await repo.insertSignal({ cand, source: "manual" });
+      if (cand.direction !== "neutral") {
+        saved = await repo.insertSignal({ cand, source: "manual" }).catch(() => null);
       }
-      res.json({ candidate: cand, saved });
+      res.json({ candidate: cand, saved, calibrationPolicy: unified.calibrationPolicy });
     } catch (e) {
       res.status(400).json({ error: e instanceof Error ? e.message : "Analysis failed" });
     }
@@ -1623,53 +1723,25 @@ export function createServerApp(env: ServerEnv) {
       ? req.body.timeframes.map(String).filter(Boolean)
       : ["15m", "1h", "4h", "1d"];
     try {
-      const deep = await analyzeDeepMtf(symbol, {
+      const deep = await getUnifiedSymbolSignals(repo, symbol, {
         timeframes,
         includeSentiment: req.body?.includeSentiment !== false,
+        source: "deep",
+        logToLedger: true,
       });
       if (!deep.candidates.length) {
         return res.status(404).json({ error: `No market data for ${symbol}` });
       }
-      // Share the EXACT same live quote AND exact same `patternReport` verdict across Deep MTF
-      // candidate badges and the Deep 5Y panel so Deep MTF header, cards, and 5Y panel NEVER disagree.
-      const canonical = detectMarket(deep.symbol).canonical;
-      const deepQuotes = new Map<string, MarketQuote | null>([[canonical, deep.quote]]);
       const patternReport = await analyzeHistoricalPattern(deep.symbol, {
         quote: deep.quote,
       }).catch(() => null);
-      let enrichedCandidates = deep.candidates;
-      if (patternReport) {
-        const directVerdict = extractPatternVerdict(patternReport);
-        enrichedCandidates = deep.candidates.map((cand) => ({
-          ...cand,
-          pattern5y: evaluatePatternAgreement({
-            direction: cand.direction,
-            timeframe: cand.timeframe,
-            verdict: directVerdict,
-            signalStale: Boolean(cand.dataQuality?.stale),
-            signalMarketOpen: cand.dataQuality?.marketOpen !== false,
-          }),
-        }));
-      } else {
-        const attached = await attachPattern5yConfirmation(deep.candidates, {
-          maxWaitMs: 2500,
-          concurrency: 2,
-          quotesBySymbol: deepQuotes,
-        });
-        enrichedCandidates = attached.candidates;
-      }
-      if (req.body?.save) {
-        for (const cand of enrichedCandidates) {
-          if (cand.direction !== "neutral") {
-            await repo.insertSignal({ cand, source: "deep" }).catch(() => {});
-          }
-        }
-      }
+      const enrichedCandidates = deep.candidates;
       res.json({
         symbol: deep.symbol,
         quote: deep.quote,
         verify: deep.verify,
         sentiment: deep.sentiment,
+        calibrationPolicy: deep.calibrationPolicy,
         candidates: enrichedCandidates,
         byGrade: groupByGrade(enrichedCandidates.filter((c) => c.direction !== "neutral")),
         patternReport,
@@ -2183,13 +2255,40 @@ export function createServerApp(env: ServerEnv) {
     );
     const existingTp = activeForSym.find((o) => o.kind === "tp");
 
+    const { user } = authOf(res);
     if (slProvided) {
       if (nextSl === null) {
-        if (existingSl) await repo.updateProtectiveOrder(existingSl.id, { status: "canceled" });
+        if (existingSl) {
+          await repo.updateProtectiveOrder(existingSl.id, { status: "canceled" });
+          await repo.appendPaperAudit({
+            accountId,
+            symbol,
+            entityType: "protection",
+            entityId: existingSl.id,
+            action: "protection_canceled",
+            actorType: "user",
+            actorId: user.id,
+            before: { kind: existingSl.kind, triggerPrice: existingSl.triggerPrice },
+            after: { status: "canceled" },
+            reason: "Removed SL from position card",
+          }).catch(() => null);
+        }
       } else if (existingSl) {
         await repo.updateProtectiveOrder(existingSl.id, { triggerPrice: nextSl });
+        await repo.appendPaperAudit({
+          accountId,
+          symbol,
+          entityType: "protection",
+          entityId: existingSl.id,
+          action: "protection_updated",
+          actorType: "user",
+          actorId: user.id,
+          before: { kind: existingSl.kind, triggerPrice: existingSl.triggerPrice },
+          after: { kind: existingSl.kind, triggerPrice: nextSl },
+          reason: "Updated SL from position card",
+        }).catch(() => null);
       } else {
-        await repo.createProtectiveOrder({
+        const createdSl = await repo.createProtectiveOrder({
           accountId,
           symbol,
           side: exitSide,
@@ -2198,16 +2297,54 @@ export function createServerApp(env: ServerEnv) {
           triggerPrice: nextSl,
           note: "Set from position card",
         });
+        await repo.appendPaperAudit({
+          accountId,
+          symbol,
+          entityType: "protection",
+          entityId: createdSl.id,
+          action: "protection_created",
+          actorType: "user",
+          actorId: user.id,
+          before: null,
+          after: { kind: "sl", triggerPrice: nextSl, qty: Math.abs(pos.qty) },
+          reason: "Created SL from position card",
+        }).catch(() => null);
       }
     }
 
     if (tpProvided) {
       if (nextTp === null) {
-        if (existingTp) await repo.updateProtectiveOrder(existingTp.id, { status: "canceled" });
+        if (existingTp) {
+          await repo.updateProtectiveOrder(existingTp.id, { status: "canceled" });
+          await repo.appendPaperAudit({
+            accountId,
+            symbol,
+            entityType: "protection",
+            entityId: existingTp.id,
+            action: "protection_canceled",
+            actorType: "user",
+            actorId: user.id,
+            before: { kind: existingTp.kind, triggerPrice: existingTp.triggerPrice },
+            after: { status: "canceled" },
+            reason: "Removed TP from position card",
+          }).catch(() => null);
+        }
       } else if (existingTp) {
         await repo.updateProtectiveOrder(existingTp.id, { triggerPrice: nextTp });
+        await repo.appendPaperAudit({
+          accountId,
+          symbol,
+          entityType: "protection",
+          entityId: existingTp.id,
+          action: "protection_updated",
+          actorType: "user",
+          actorId: user.id,
+          before: { kind: existingTp.kind, triggerPrice: existingTp.triggerPrice },
+          after: { kind: existingTp.kind, triggerPrice: nextTp },
+          reason: "Updated TP from position card",
+        }).catch(() => null);
       } else {
-        await repo.createProtectiveOrder({
+        const createdTp = await repo.createProtectiveOrder({
           accountId,
           symbol,
           side: exitSide,
@@ -2216,6 +2353,18 @@ export function createServerApp(env: ServerEnv) {
           triggerPrice: nextTp,
           note: "Set from position card",
         });
+        await repo.appendPaperAudit({
+          accountId,
+          symbol,
+          entityType: "protection",
+          entityId: createdTp.id,
+          action: "protection_created",
+          actorType: "user",
+          actorId: user.id,
+          before: null,
+          after: { kind: "tp", triggerPrice: nextTp, qty: Math.abs(pos.qty) },
+          reason: "Created TP from position card",
+        }).catch(() => null);
       }
     }
 
@@ -2223,8 +2372,162 @@ export function createServerApp(env: ServerEnv) {
     res.json({ ok: true, account: updatedSnap });
   });
 
-  app.post("/api/paper/order", async (req, res) => {
+  app.get("/api/paper/accounts/:id/audit", async (req, res) => {
     const { repo } = authOf(res);
+    const accountId = String(req.params.id ?? "");
+    const symbol = typeof req.query.symbol === "string" && req.query.symbol.trim()
+      ? detectMarket(req.query.symbol.trim()).canonical
+      : null;
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 100) || 100));
+    const entries = await repo.listPaperAudit(accountId, { symbol, limit });
+    res.json({ entries });
+  });
+
+  app.get("/api/paper/accounts/:id/positions/:symbol/evidence", async (req, res) => {
+    const { repo } = authOf(res);
+    try {
+      const evidence = await inspectPositionEvidence(
+        repo,
+        String(req.params.id ?? ""),
+        decodeURIComponent(String(req.params.symbol ?? "")),
+      );
+      res.json(evidence);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : "Failed to load position evidence.",
+      });
+    }
+  });
+
+  app.post("/api/paper/accounts/:id/positions/:symbol/repair-entry", async (req, res) => {
+    const { user, repo } = authOf(res);
+    const newEntryPrice = Number(req.body?.newEntryPrice);
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    const orderId = typeof req.body?.orderId === "string" && req.body.orderId.trim() ? req.body.orderId.trim() : null;
+    if (!Number.isFinite(newEntryPrice) || newEntryPrice <= 0) {
+      return res.status(400).json({ error: "newEntryPrice must be a positive number." });
+    }
+    if (!reason) {
+      return res.status(400).json({ error: "A non-empty reason is required to audit-log an entry-price repair." });
+    }
+    try {
+      const result = await repairPositionEntry(repo, {
+        accountId: String(req.params.id ?? ""),
+        symbol: decodeURIComponent(String(req.params.symbol ?? "")),
+        newEntryPrice,
+        reason,
+        actorType: "user",
+        actorId: `${user.username} (${user.id})`,
+        orderId,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : "Failed to repair position entry price.",
+      });
+    }
+  });
+
+  app.post("/api/paper/pretrade-check", async (req, res) => {
+    try {
+      const { repo } = authOf(res);
+      const accountId = String(req.body?.accountId ?? "");
+      const rawSymbol = String(req.body?.symbol ?? "");
+      const side: "buy" | "sell" = req.body?.side === "sell" ? "sell" : "buy";
+      const qty = Math.max(0, Number(req.body?.qty ?? 0) || 0);
+      const entryPrice = Math.max(0, Number(req.body?.entryPrice ?? 0) || 0);
+      const stopLoss =
+        req.body?.stopLoss != null && req.body.stopLoss !== "" && Number(req.body.stopLoss) > 0
+          ? Number(req.body.stopLoss)
+          : null;
+      const riskPctOverride =
+        req.body?.riskPct != null && Number.isFinite(Number(req.body.riskPct))
+          ? Number(req.body.riskPct)
+          : null;
+
+      if (!accountId || !rawSymbol) {
+        return res.status(400).json({ error: "accountId and symbol are required." });
+      }
+      const canonical = detectMarket(rawSymbol).canonical;
+      const snap = await getAccountSnapshot(repo, accountId);
+      if (!snap) return res.status(404).json({ error: "Account not found." });
+
+      let refPx = entryPrice;
+      if (!(refPx > 0)) {
+        const q = await getQuote(canonical).catch(() => null);
+        refPx = q?.price ?? 0;
+      }
+      const conv =
+        refPx > 0
+          ? ((await quoteCurrencyToUsd(canonical, refPx, { allowStale: true }).catch(() => null)) ?? 1)
+          : 1;
+      const todayStart = new Date();
+      todayStart.setUTCHours(0, 0, 0, 0);
+      const recentSlExitsToday = await repo
+        .listRecentSlExits(accountId, todayStart.getTime())
+        .catch(() => []);
+      const slBySym = new Map<string, number>();
+      for (const pr of snap.protectiveOrders ?? []) {
+        if (
+          pr.status === "active" &&
+          (pr.kind === "sl" || pr.kind === "trailing_stop" || pr.kind === "breakeven") &&
+          pr.triggerPrice > 0
+        ) {
+          slBySym.set(detectMarket(pr.symbol).canonical, pr.triggerPrice);
+        }
+      }
+      const signalContext =
+        req.body?.signalContext && typeof req.body.signalContext === "object"
+          ? {
+              netEdgeR:
+                req.body.signalContext.netEdgeR != null
+                  ? Number(req.body.signalContext.netEdgeR)
+                  : null,
+              pattern5yState:
+                typeof req.body.signalContext.pattern5yState === "string"
+                  ? req.body.signalContext.pattern5yState
+                  : null,
+              timeframe:
+                typeof req.body.signalContext.timeframe === "string"
+                  ? req.body.signalContext.timeframe
+                  : null,
+            }
+          : null;
+
+      const check = evaluateSmallAccountPreTradeCheck({
+        equityUsd: snap.equity,
+        openPositions: snap.positions.map((p) => ({
+          symbol: p.symbol,
+          qty: p.qty,
+          avgCost: p.avgCost,
+          lastPrice: p.lastPrice,
+          marketValue: p.marketValue,
+          stopLoss: slBySym.get(detectMarket(p.symbol).canonical) ?? null,
+          convToUsd: p.conversionRate ?? 1,
+        })),
+        recentSlExitsToday,
+        proposed: {
+          symbol: canonical,
+          side,
+          qty,
+          entryPrice: refPx,
+          stopLoss,
+          convToUsd: conv,
+          riskPctOverride,
+        },
+        signalContext,
+      });
+
+      res.json({ ok: true, check });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Pre-trade check failed.",
+      });
+    }
+  });
+
+  app.post("/api/paper/order", async (req, res) => {
+    const { user, repo } = authOf(res);
     const blocked = await repo.isTradingBlocked();
     if (blocked.blocked) {
       return res.status(403).json({ error: blocked.reason });
@@ -2239,6 +2542,23 @@ export function createServerApp(env: ServerEnv) {
       typeof req.body?.relaxedRisk === "boolean"
         ? req.body.relaxedRisk
         : riskMode !== "strict";
+    const signalContext =
+      req.body?.signalContext && typeof req.body.signalContext === "object"
+        ? {
+            netEdgeR:
+              req.body.signalContext.netEdgeR != null
+                ? Number(req.body.signalContext.netEdgeR)
+                : null,
+            pattern5yState:
+              typeof req.body.signalContext.pattern5yState === "string"
+                ? req.body.signalContext.pattern5yState
+                : null,
+            timeframe:
+              typeof req.body.signalContext.timeframe === "string"
+                ? req.body.signalContext.timeframe
+                : null,
+          }
+        : null;
     const result = await placePaperOrder(repo, {
       accountId: String(req.body?.accountId ?? ""),
       symbol: String(req.body?.symbol ?? ""),
@@ -2271,6 +2591,9 @@ export function createServerApp(env: ServerEnv) {
       relaxedRisk,
       note: typeof req.body?.note === "string" ? req.body.note : undefined,
       source: typeof req.body?.source === "string" ? req.body.source : "manual",
+      actorType: "user",
+      actorId: user.id,
+      signalContext,
     });
     if (!result.ok) {
       return res.status(400).json(result);
@@ -2280,7 +2603,7 @@ export function createServerApp(env: ServerEnv) {
   });
 
   app.patch("/api/paper/orders/:id", async (req, res) => {
-    const { repo } = authOf(res);
+    const { user, repo } = authOf(res);
     const blocked = await repo.isTradingBlocked();
     if (blocked.blocked) {
       return res.status(403).json({ error: blocked.reason });
@@ -2364,6 +2687,28 @@ export function createServerApp(env: ServerEnv) {
     if (!updated) {
       return res.status(404).json({ error: "Pending order could not be updated" });
     }
+    await repo.appendPaperAudit({
+      accountId: existing.accountId,
+      symbol: existing.symbol,
+      entityType: "order",
+      entityId: existing.id,
+      action: "order_edited",
+      actorType: "user",
+      actorId: user.id,
+      before: {
+        limitPrice: existing.limitPrice,
+        stopPrice: existing.stopPrice,
+        attachedStopLoss: existing.attachedStopLoss,
+        attachedTakeProfit: existing.attachedTakeProfit,
+      },
+      after: {
+        limitPrice: updated.limitPrice,
+        stopPrice: updated.stopPrice,
+        attachedStopLoss: updated.attachedStopLoss,
+        attachedTakeProfit: updated.attachedTakeProfit,
+      },
+      reason: "Pending order edited by user",
+    }).catch(() => null);
     res.json({ ok: true, order: updated });
   });
 
@@ -2373,6 +2718,18 @@ export function createServerApp(env: ServerEnv) {
     const ok = await repo.cancelOrder(req.params.id);
     if (!ok) return res.status(404).json({ error: "Pending order not found" });
     if (existing) {
+      await repo.appendPaperAudit({
+        accountId: existing.accountId,
+        symbol: existing.symbol,
+        entityType: "order",
+        entityId: existing.id,
+        action: "order_canceled",
+        actorType: "user",
+        actorId: user.id,
+        before: { status: existing.status, limitPrice: existing.limitPrice, stopPrice: existing.stopPrice, qty: existing.qty },
+        after: { status: "canceled" },
+        reason: "Pending order canceled by user",
+      }).catch(() => null);
       await dispatchNotification(repo, {
         userId: user.id,
         category: "paper_fill",
@@ -2573,23 +2930,295 @@ export function createServerApp(env: ServerEnv) {
     }
   });
 
+  // --- AI Agent / Signal Engine Historical Backtesting (Async Jobs + Saved Runs + Comparison) ---
+  interface InternalSignalReplayJob {
+    userId: string;
+    state: SignalReplayJobState;
+    controller: AbortController;
+  }
+  const signalReplayJobs = new Map<string, InternalSignalReplayJob>();
+
+  function pruneOldSignalReplayJobs() {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [id, entry] of signalReplayJobs.entries()) {
+      if (
+        entry.state.status !== "running" &&
+        entry.state.status !== "queued" &&
+        entry.state.updatedAt < cutoff
+      ) {
+        signalReplayJobs.delete(id);
+      }
+    }
+    if (signalReplayJobs.size > 50) {
+      const oldest = [...signalReplayJobs.entries()]
+        .filter(([, e]) => e.state.status !== "running")
+        .sort((a, b) => a[1].state.updatedAt - b[1].state.updatedAt);
+      for (const [id] of oldest.slice(0, signalReplayJobs.size - 40)) {
+        signalReplayJobs.delete(id);
+      }
+    }
+  }
+
+  app.post("/api/backtest/signal-engine/start", async (req, res) => {
+    const { user, repo } = authOf(res);
+    const body = (req.body ?? {}) as Partial<SignalReplayConfig> & {
+      autoSave?: boolean;
+      name?: string;
+    };
+    const symbol = String(body.symbol ?? "").trim();
+    if (!symbol || symbol.length > 24) {
+      return res.status(400).json({ error: "Valid instrument symbol is required." });
+    }
+
+    pruneOldSignalReplayJobs();
+    // Prevent a single user from running > 2 concurrent heavy backtest jobs
+    let activeForUser = 0;
+    for (const j of signalReplayJobs.values()) {
+      if (j.userId === user.id && (j.state.status === "running" || j.state.status === "queued")) {
+        activeForUser++;
+      }
+    }
+    if (activeForUser >= 2) {
+      return res
+        .status(429)
+        .json({ error: "Maximum 2 concurrent signal-engine backtests allowed. Wait or cancel an active run." });
+    }
+
+    const jobId = `srj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    const nowTs = Date.now();
+    const job: InternalSignalReplayJob = {
+      userId: user.id,
+      controller,
+      state: {
+        jobId,
+        status: "running",
+        progressPct: 1,
+        phase: "Initializing historical signal-engine replay",
+        processedBars: 0,
+        totalBars: 0,
+        startedAt: nowTs,
+        updatedAt: nowTs,
+        savedRunId: null,
+        result: null,
+      },
+    };
+    signalReplayJobs.set(jobId, job);
+
+    // Run asynchronously in background with progress reporting and cancellation support
+    void (async () => {
+      try {
+        const canonical = detectMarket(symbol).canonical;
+        const [storedAgentSignals, slippageSamples] = await Promise.all([
+          body.mode === "ai_agent_replay"
+            ? repo.listSignals({ limit: 500, symbol: canonical }).catch(() => [])
+            : Promise.resolve([]),
+          repo.listPaperSlippageRecords(300).catch(() => []),
+        ]);
+        const measuredSlippageProfile = computeMeasuredSlippageProfile(slippageSamples);
+
+        const result = await runSignalEngineReplay(body, {
+          storedAgentSignals,
+          measuredSlippageProfile,
+          abortSignal: controller.signal,
+          onProgress: ({ progressPct, phase, processedBars, totalBars }) => {
+            job.state.progressPct = progressPct;
+            job.state.phase = phase;
+            job.state.processedBars = processedBars;
+            job.state.totalBars = totalBars;
+            job.state.updatedAt = Date.now();
+          },
+        });
+
+        let savedRunId: string | null = null;
+        if (body.autoSave !== false) {
+          const runName =
+            typeof body.name === "string" && body.name.trim()
+              ? body.name.trim()
+              : `${result.config.symbol} · ${result.config.timeframe} · ${
+                  result.mode === "ai_agent_replay" ? "AI Agent Replay" : "Signal Engine Replay"
+                }`;
+          const saved = await repo.saveSignalReplayRun({ name: runName, result });
+          savedRunId = saved.summary.id;
+        }
+
+        job.state.status = "completed";
+        job.state.progressPct = 100;
+        job.state.phase = "Completed";
+        job.state.savedRunId = savedRunId;
+        job.state.result = result;
+        job.state.updatedAt = Date.now();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Signal-engine backtest failed";
+        if (controller.signal.aborted || /cancelled/i.test(msg)) {
+          job.state.status = "cancelled";
+          job.state.phase = "Cancelled";
+          job.state.error = "Backtest cancelled by user.";
+        } else {
+          job.state.status = "failed";
+          job.state.phase = "Failed";
+          job.state.error = msg;
+        }
+        job.state.updatedAt = Date.now();
+      }
+    })();
+
+    res.status(202).json({ jobId, status: job.state.status });
+  });
+
+  app.get("/api/backtest/signal-engine/jobs/:jobId", async (req, res) => {
+    const { user } = authOf(res);
+    const job = signalReplayJobs.get(String(req.params.jobId));
+    if (!job || job.userId !== user.id) {
+      return res.status(404).json({ error: "Backtest job not found." });
+    }
+    res.json(job.state);
+  });
+
+  app.post("/api/backtest/signal-engine/jobs/:jobId/cancel", async (req, res) => {
+    const { user } = authOf(res);
+    const job = signalReplayJobs.get(String(req.params.jobId));
+    if (!job || job.userId !== user.id) {
+      return res.status(404).json({ error: "Backtest job not found." });
+    }
+    if (job.state.status === "running" || job.state.status === "queued") {
+      job.controller.abort();
+      job.state.status = "cancelled";
+      job.state.phase = "Cancelled";
+      job.state.updatedAt = Date.now();
+    }
+    res.json({ ok: true, status: job.state.status });
+  });
+
+  app.get("/api/backtest/signal-engine/runs", async (req, res) => {
+    const { repo } = authOf(res);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 50) || 50));
+    const runs = await repo.listSignalReplayRuns(limit);
+    res.json({ runs });
+  });
+
+  app.get("/api/backtest/signal-engine/runs/:id", async (req, res) => {
+    const { repo } = authOf(res);
+    const item = await repo.getSignalReplayRun(String(req.params.id));
+    if (!item || !item.result) {
+      return res.status(404).json({ error: "Saved signal-engine backtest run not found." });
+    }
+    const tradePage = Math.max(1, Number(req.query.tradePage ?? 1) || 1);
+    const tradeLimit = Math.min(500, Math.max(10, Number(req.query.tradeLimit ?? 250) || 250));
+    const decisionPage = Math.max(1, Number(req.query.decisionPage ?? 1) || 1);
+    const decisionLimit = Math.min(
+      500,
+      Math.max(10, Number(req.query.decisionLimit ?? 250) || 250),
+    );
+    const paginate = req.query.paginate === "true";
+
+    if (paginate) {
+      const tStart = (tradePage - 1) * tradeLimit;
+      const dStart = (decisionPage - 1) * decisionLimit;
+      return res.json({
+        summary: item.summary,
+        result: {
+          ...item.result,
+          trades: item.result.trades.slice(tStart, tStart + tradeLimit),
+          decisions: item.result.decisions.slice(dStart, dStart + decisionLimit),
+        },
+        pagination: {
+          totalTrades: item.result.trades.length,
+          tradePage,
+          tradeLimit,
+          totalDecisions: item.result.decisions.length,
+          decisionPage,
+          decisionLimit,
+        },
+      });
+    }
+    res.json(item);
+  });
+
+  app.post("/api/backtest/signal-engine/runs", async (req, res) => {
+    const { repo } = authOf(res);
+    const name = String(req.body?.name ?? "").trim();
+    const result = req.body?.result as SignalReplayResult | undefined;
+    if (!result || !result.config || !result.overall || !result.dataQuality) {
+      return res.status(400).json({ error: "Valid signal-engine backtest result is required." });
+    }
+    const saved = await repo.saveSignalReplayRun({
+      name: name || `${result.config.symbol} ${result.config.timeframe} Replay`,
+      result,
+    });
+    res.status(201).json(saved);
+  });
+
+  app.delete("/api/backtest/signal-engine/runs/:id", async (req, res) => {
+    const { repo } = authOf(res);
+    const deleted = await repo.deleteSignalReplayRun(String(req.params.id));
+    if (!deleted) {
+      return res.status(404).json({ error: "Saved run not found." });
+    }
+    res.json({ ok: true });
+  });
+
+  app.post("/api/backtest/signal-engine/compare", async (req, res) => {
+    const { repo } = authOf(res);
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+    if (ids.length < 2) {
+      return res.status(400).json({ error: "Select at least 2 saved runs to compare." });
+    }
+    const items = await repo.getSignalReplayRunsByIds(ids);
+    if (items.length < 2) {
+      return res.status(404).json({ error: "Could not load at least 2 saved runs for comparison." });
+    }
+    res.json({
+      runs: items.map(({ summary, result }) => ({
+        summary,
+        overall: result.overall,
+        signalAccuracy: result.signalAccuracy,
+        dataQuality: result.dataQuality,
+        executionAssumptions: result.executionAssumptions,
+        walkForwardOos: result.walkForward.aggregatedOos,
+      })),
+    });
+  });
+
   // --- Trade Journal & AI Coach ---
   async function reconcileJournalEntries(repo: AppRepo, rawEntries: Awaited<ReturnType<AppRepo["listJournal"]>>) {
     const entries = dedupeJournalEntries(rawEntries);
     const accountIds = Array.from(
       new Set(
         entries
-          .filter((e) => e.accountId && e.orderId && (e.grossPnlUsd == null || e.feesUsd == null))
+          .filter((e) => e.accountId && e.orderId)
           .map((e) => e.accountId as string),
       ),
     );
     if (!accountIds.length) return entries;
-    const pnlMaps = new Map<string, Map<string, { grossPnlUsd: number; feesUsd: number; netPnlUsd: number }>>();
+    const pnlMaps = new Map<
+      string,
+      Map<
+        string,
+        {
+          grossPnlUsd: number;
+          feesUsd: number;
+          netPnlUsd: number;
+          entryPrice: number;
+          exitPrice: number;
+          slippageUsd: number;
+          spreadCostUsd: number;
+        }
+      >
+    >();
+    const orderById = new Map<string, { filledPrice: number | null; slippage: number; spreadCost: number }>();
     await Promise.all(
       accountIds.map(async (accId) => {
         const orders = await repo.listOrders(accId).catch(() => []);
         if (orders.length) {
           pnlMaps.set(accId, await computeClosedOrderPnlMap(orders));
+          for (const o of orders) {
+            orderById.set(o.id, {
+              filledPrice: o.filledPrice,
+              slippage: o.slippage ?? 0,
+              spreadCost: o.spreadCost ?? 0,
+            });
+          }
         }
       }),
     );
@@ -2597,12 +3226,23 @@ export function createServerApp(env: ServerEnv) {
       entries.map((e) => {
         if (!e.accountId || !e.orderId) return e;
         const calc = pnlMaps.get(e.accountId)?.get(e.orderId);
-        if (!calc) return e;
+        const ord = orderById.get(e.orderId);
+        if (!calc && !ord) return e;
+        const exactExitPrice = ord?.filledPrice ?? calc?.exitPrice ?? e.exitPrice;
+        const exactEntryPrice = calc?.entryPrice ?? e.entryPrice;
+        const grossPnlUsd = calc ? calc.grossPnlUsd : (e.grossPnlUsd ?? null);
+        const feesUsd = calc ? calc.feesUsd : (e.feesUsd ?? 0);
+        const netPnlUsd =
+          grossPnlUsd != null ? Math.round((grossPnlUsd - feesUsd) * 100) / 100 : e.pnlUsd;
         return {
           ...e,
-          grossPnlUsd: e.grossPnlUsd ?? calc.grossPnlUsd,
-          feesUsd: e.feesUsd ?? calc.feesUsd,
-          pnlUsd: e.grossPnlUsd == null ? calc.netPnlUsd : e.pnlUsd,
+          entryPrice: exactEntryPrice,
+          exitPrice: exactExitPrice,
+          grossPnlUsd,
+          feesUsd,
+          slippageUsd: calc?.slippageUsd ?? (ord ? Math.round(ord.slippage * 100) / 100 : null),
+          spreadCostUsd: calc?.spreadCostUsd ?? (ord ? Math.round(ord.spreadCost * 100) / 100 : null),
+          pnlUsd: netPnlUsd,
         };
       }),
     );
@@ -2675,9 +3315,43 @@ export function createServerApp(env: ServerEnv) {
   });
 
   app.delete("/api/journal/:id", async (req, res) => {
-    const { repo } = authOf(res);
+    const { user, repo } = authOf(res);
+    const existing = await repo.getJournalEntry(req.params.id);
+    if (existing && existing.accountId) {
+      await repo
+        .appendPaperAudit({
+          accountId: existing.accountId,
+          symbol: existing.symbol,
+          entityType: "journal",
+          entityId: existing.id,
+          action: "journal_deleted",
+          actorType: "user",
+          actorId: user.id,
+          before: {
+            journalId: existing.id,
+            orderId: existing.orderId,
+            symbol: existing.symbol,
+            side: existing.side,
+            qty: existing.qty,
+            entryPrice: existing.entryPrice,
+            exitPrice: existing.exitPrice,
+            grossPnlUsd: existing.grossPnlUsd ?? null,
+            feesUsd: existing.feesUsd ?? null,
+            pnlUsd: existing.pnlUsd,
+            openedAt: existing.openedAt,
+            closedAt: existing.closedAt,
+            notes: existing.notes,
+          },
+          after: { deletedFromJournalView: true, auditEvidencePreserved: true },
+          reason:
+            typeof req.body?.reason === "string" && req.body.reason.trim()
+              ? req.body.reason.trim()
+              : "Closed trade removed from journal list by user (tombstone preserved in audit log)",
+        })
+        .catch(() => null);
+    }
     await repo.deleteJournalEntry(req.params.id);
-    res.json({ ok: true });
+    res.json({ ok: true, tombstoneLogged: Boolean(existing?.accountId) });
   });
 
   app.get("/api/journal/analytics", async (_req, res) => {

@@ -134,6 +134,49 @@ export interface ProtectiveOrder {
   triggeredAt: number | null;
 }
 
+export type PaperActorType = "user" | "agent" | "automation" | "system";
+
+export interface PaperAuditLogEntry {
+  id: string;
+  userId: string | null;
+  accountId: string;
+  symbol: string | null;
+  entityType: "order" | "position" | "protection" | "journal";
+  entityId: string;
+  action:
+    | "order_created"
+    | "order_filled"
+    | "order_canceled"
+    | "order_expired"
+    | "order_edited"
+    | "entry_repaired"
+    | "position_closed"
+    | "protection_created"
+    | "protection_updated"
+    | "protection_canceled"
+    | "protection_triggered"
+    | "journal_deleted";
+  actorType: PaperActorType;
+  actorId: string | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  reason: string | null;
+  createdAt: number;
+}
+
+export interface PositionReconciliationCheck {
+  ok: boolean;
+  expectedUnrealizedPnl: number;
+  reportedUnrealizedPnl: number;
+  diffUsd: number;
+  formula: string;
+  fillOrderIds: string[];
+  originalAvgCost: number | null;
+  entryPriceModified: boolean;
+  lastEntryEditAt: number | null;
+  lastEntryEditReason: string | null;
+}
+
 export interface JournalEntry {
   id: string;
   userId: string;
@@ -147,6 +190,8 @@ export interface JournalEntry {
   exitPrice: number | null;
   grossPnlUsd?: number | null;
   feesUsd?: number | null;
+  slippageUsd?: number | null;
+  spreadCostUsd?: number | null;
   pnlUsd: number | null;
   rMultiple: number | null;
   strategyTag: string | null;

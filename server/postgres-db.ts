@@ -219,6 +219,51 @@ export class PostgresD1Shim implements D1LikeDatabase {
         await client.query(addColStmts.join(";\n"));
       }
 
+      // Backfill original_filled_price for legacy filled rows before installing immutability trigger
+      await client.query(`
+        UPDATE paper_orders
+           SET original_filled_price = filled_price
+         WHERE status = 'filled'
+           AND filled_price IS NOT NULL
+           AND original_filled_price IS NULL
+      `);
+
+      // Enforce DB-level write-once immutability on filled paper_orders rows
+      await client.query(`
+        CREATE OR REPLACE FUNCTION enforce_paper_order_fill_immutability()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          IF OLD.status = 'filled' THEN
+            IF NEW.account_id IS DISTINCT FROM OLD.account_id
+              OR NEW.symbol IS DISTINCT FROM OLD.symbol
+              OR NEW.side IS DISTINCT FROM OLD.side
+              OR NEW.filled_qty IS DISTINCT FROM OLD.filled_qty
+              OR NEW.filled_at IS DISTINCT FROM OLD.filled_at
+              OR (OLD.original_filled_price IS NOT NULL AND NEW.original_filled_price IS DISTINCT FROM OLD.original_filled_price)
+            THEN
+              RAISE EXCEPTION 'IMMUTABLE_FILL_VIOLATION: filled paper order core attributes cannot be modified';
+            END IF;
+            IF NEW.filled_price IS DISTINCT FROM OLD.filled_price THEN
+              IF NEW.entry_edited_at IS NULL
+                OR (OLD.entry_edited_at IS NOT NULL AND NEW.entry_edited_at <= OLD.entry_edited_at)
+                OR NEW.entry_edit_reason IS NULL
+                OR length(trim(NEW.entry_edit_reason)) = 0
+              THEN
+                RAISE EXCEPTION 'IMMUTABLE_ENTRY_PRICE_VIOLATION: filled_price cannot be changed without an explicit audited edit';
+              END IF;
+            END IF;
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+
+        DROP TRIGGER IF EXISTS trg_paper_orders_immutable_fill ON paper_orders;
+        CREATE TRIGGER trg_paper_orders_immutable_fill
+        BEFORE UPDATE ON paper_orders
+        FOR EACH ROW
+        EXECUTE FUNCTION enforce_paper_order_fill_immutability();
+      `);
+
       try {
         await client.query(
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(is_owner) WHERE is_owner = 1",

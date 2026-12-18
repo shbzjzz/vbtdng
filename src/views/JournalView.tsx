@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { BookOpen, Download, Edit3, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { BookOpen, Download, Edit3, History, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { api, exportCsv, fmtMoney, fmtPrice, fmtQty, fmtRelativeTime, fmtTimestamp } from '../lib/api';
 import { subscribePortfolioChanged } from '../lib/events';
 import { formatDisplaySymbol } from '../lib/ticket';
+import { PositionAuditRepairModal } from '../components/PositionAuditRepairModal';
 import type { JournalAnalytics, JournalBucket, JournalEntry } from '../lib/types';
 
 function BucketTable({ title, data }: { title: string; data: Record<string, JournalBucket> }) {
@@ -56,6 +57,7 @@ export function JournalView() {
   const [editMistakes, setEditMistakes] = useState('');
   const [editNotes, setEditNotes] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [auditTarget, setAuditTarget] = useState<{ accountId: string; symbol: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const flashToast = (msg: string) => {
@@ -607,10 +609,18 @@ export function JournalView() {
                     <td className="py-2.5 px-3 font-mono-num text-right text-slate-400">
                       {entry.grossPnlUsd != null ? (
                         <>
-                          <div className="text-slate-300">{fmtMoney(entry.grossPnlUsd)}</div>
+                          <div className="text-slate-300">Gross {fmtMoney(entry.grossPnlUsd)}</div>
                           <div className="text-[11px] text-slate-500">
-                            Fee {fmtMoney(entry.feeUsd ?? entry.feesUsd ?? 0)}
+                            Fees -{fmtMoney(Math.abs(entry.feeUsd ?? entry.feesUsd ?? 0)).replace(/^[+-]/, '')}
                           </div>
+                          {((entry.slippageUsd ?? 0) + (entry.spreadCostUsd ?? 0)) > 0 && (
+                            <div
+                              className="text-[10px] text-slate-500"
+                              title="Included inside execution fill price (not subtracted a second time)"
+                            >
+                              Slip/Spread {fmtMoney((entry.slippageUsd ?? 0) + (entry.spreadCostUsd ?? 0))} (in fill)
+                            </div>
+                          )}
                         </>
                       ) : (
                         <span>—</span>
@@ -639,7 +649,24 @@ export function JournalView() {
                         {[entry.emotion, ...(entry.mistakes || [])].filter(Boolean).join(' · ') || entry.notes || '—'}
                       </div>
                     </td>
-                    <td className="py-2.5 px-4 text-right space-x-1">
+                    <td className="py-2.5 px-4 text-right space-x-1 whitespace-nowrap">
+                      {entry.accountId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAuditTarget({
+                              accountId: entry.accountId!,
+                              symbol: entry.symbol,
+                            })
+                          }
+                          aria-label={`Audit ${formatDisplaySymbol(entry.symbol)}`}
+                          title="Inspect underlying fills, SL/TP triggers, and immutable audit log"
+                          className="px-2 py-1.5 rounded-lg bg-[#171E27] text-slate-300 hover:text-amber-300 inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer align-middle"
+                        >
+                          <History className="h-3 w-3" />
+                          <span>Audit</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -650,15 +677,23 @@ export function JournalView() {
                           setEditNotes(entry.notes || '');
                         }}
                         aria-label="Edit trade note"
-                        className="p-1.5 rounded-lg bg-[#171E27] text-slate-300 hover:text-emerald-400 cursor-pointer"
+                        className="p-1.5 rounded-lg bg-[#171E27] text-slate-300 hover:text-emerald-400 cursor-pointer align-middle"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => void api.deleteJournalEntry(entry.id).then(load)}
+                        onClick={() =>
+                          void api.deleteJournalEntry(entry.id).then(() => {
+                            flashToast(
+                              'Journal entry removed — permanent audit tombstone preserved in paper audit log.',
+                            );
+                            return load();
+                          })
+                        }
                         aria-label="Delete trade"
-                        className="p-1.5 rounded-lg bg-[#171E27] text-slate-400 hover:text-rose-400 cursor-pointer"
+                        title="Remove from journal list (preserves permanent audit tombstone)"
+                        className="p-1.5 rounded-lg bg-[#171E27] text-slate-400 hover:text-rose-400 cursor-pointer align-middle"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -670,6 +705,15 @@ export function JournalView() {
           </div>
         )}
       </div>
+
+      {auditTarget && (
+        <PositionAuditRepairModal
+          accountId={auditTarget.accountId}
+          symbol={auditTarget.symbol}
+          onClose={() => setAuditTarget(null)}
+          onRepaired={() => void load()}
+        />
+      )}
     </div>
   );
 }

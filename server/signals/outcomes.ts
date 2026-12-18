@@ -5,7 +5,12 @@ import { calculatePositionSize } from "../risk/manager.ts";
 import { getAccountSnapshot, placePaperOrder } from "../trading/paper.ts";
 import type { CandleBar, Grade } from "../types.ts";
 import { buildCalibrationReport } from "./calibration.ts";
-import { roundTripCost } from "./costs.ts";
+import {
+  computeMeasuredSlippageProfile,
+  resolveSlippageBucketForSymbol,
+  roundTripCost,
+  type MeasuredSlippageProfile,
+} from "./costs.ts";
 import { analyzeSymbol, type SignalCandidate } from "./engine.ts";
 import { describeTradePlan } from "./plan.ts";
 import { TF_PARAMS } from "./setups.ts";
@@ -37,10 +42,16 @@ export function evaluatePath(
     takeProfit: number;
     market: string;
     timeframe: string;
+    spreadAtSignalPct?: number | null;
+    measuredSlippageR?: number | null;
   },
   bars: CandleBar[],
   evalInterval: string,
   now = Date.now(),
+  opts?: {
+    measuredSlippageR?: number | null;
+    measuredSlippageBps?: number | null;
+  },
 ) {
   const start = sig.signalTs ?? sig.createdAt;
   const step = intervalMs(evalInterval);
@@ -61,7 +72,21 @@ export function evaluatePath(
     i: number,
   ) => {
     const rMult = rOf(price);
-    const costR = (roundTripCost(sig.market) * entry) / risk;
+    const spreadCostR = (roundTripCost(sig.market, sig.spreadAtSignalPct) * entry) / risk;
+    // Apply measured rolling paper slippage on stop exits (and mild execution slippage on TP/timeout)
+    const bpsSlipR =
+      opts?.measuredSlippageBps != null && opts.measuredSlippageBps > 0 && risk > 0
+        ? ((opts.measuredSlippageBps / 10_000) * entry) / risk
+        : 0;
+    const rawSlipR = Math.max(
+      opts?.measuredSlippageR ?? sig.measuredSlippageR ?? 0,
+      bpsSlipR,
+    );
+    const appliedSlippageR =
+      exitReason === "stop_loss" || exitReason === "both_in_bar"
+        ? rawSlipR
+        : rawSlipR * 0.25;
+    const totalCostR = spreadCostR + appliedSlippageR;
     return {
       status,
       exitReason,
@@ -69,7 +94,8 @@ export function evaluatePath(
       exitTs: (b.ts ?? start) + step,
       pnlPct: pnl(price),
       rMultiple: rMult,
-      netR: rMult - costR,
+      netR: Math.round((rMult - totalCostR) * 1000) / 1000,
+      measuredSlippageR: Math.round(appliedSlippageR * 1000) / 1000,
       barsHeld: i + 1,
       entryPrice: entry,
     };
@@ -149,12 +175,19 @@ const round2 = (v: number, d: number) => Math.round(v * 10 ** d) / 10 ** d;
 export async function evaluateOpenSignals(
   repo: AppRepo,
   history: HistoryLoader,
-  options: { now?: number; maxSignals?: number } = {},
+  options: { now?: number; maxSignals?: number; slippageProfile?: MeasuredSlippageProfile | null } = {},
 ) {
   const now = options.now ?? Date.now();
-  const open = await repo.listOpen(options.maxSignals ?? 60);
+  const open = await repo.listOpen(options.maxSignals ?? 120);
   const result = { checked: 0, resolved: 0, wins: 0, losses: 0, expired: 0, errors: 0 };
   const groups = new Map<string, typeof open>();
+
+  // Load rolling measured paper fill slippage so signal resolution reflects real execution cost
+  const slippageSamples = options.slippageProfile
+    ? []
+    : await repo.listPaperSlippageRecords(300).catch(() => []);
+  const slippageProfile =
+    options.slippageProfile ?? computeMeasuredSlippageProfile(slippageSamples, now);
 
   for (const s of open) {
     const key = `${s.symbol}|${EVAL_INTERVAL[s.timeframe] ?? s.timeframe}`;
@@ -178,6 +211,7 @@ export async function evaluateOpenSignals(
     for (const s of signals) {
       result.checked++;
       const ex = excursions(s, bars, now);
+      const bucket = resolveSlippageBucketForSymbol(slippageProfile, s.symbol, s.market);
       const patchBase = {
         maxFavorable: round2(ex ? ex.mfe : (s.maxFavorable ?? 0), 2),
         maxAdverse: round2(ex ? ex.mae : (s.maxAdverse ?? 0), 2),
@@ -186,7 +220,10 @@ export async function evaluateOpenSignals(
         checkedAt: now,
         evalInterval,
       };
-      const decision = evaluatePath(s, bars, evalInterval, now);
+      const decision = evaluatePath(s, bars, evalInterval, now, {
+        measuredSlippageR: bucket.slSampleSize > 0 ? bucket.meanR : bucket.medianR,
+        measuredSlippageBps: bucket.meanBps,
+      });
       if (decision.status === "open") {
         await repo.patch(s.id, { status: "open", ...patchBase });
       } else {
@@ -210,14 +247,36 @@ function wilsonLower2(wins: number, n: number, z = 1.96): number | null {
   return Math.max(0, (centre - margin) / denom);
 }
 
-type ResolvedSignalRow = Omit<
-  Awaited<ReturnType<AppRepo["resolvedSignals"]>>[number],
-  "pattern5y" | "regime" | "qualityScore" | "prob" | "signalTs"
-> & {
+type ResolvedSignalRow = {
+  id: string;
+  symbol: string;
+  market: string;
+  direction: string;
+  timeframe: string;
+  setup: string | null;
+  grade: string;
+  strength: number;
+  status: string;
+  rMultiple: number | null;
+  netR: number | null;
+  pnlPct: number | null;
+  exitReason: string | null;
+  exitTs: number | null;
+  createdAt: number;
+  entry?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  edgeR?: number | null;
+  grossEdgeR?: number | null;
+  measuredSlippageR?: number | null;
+  spreadAtSignalPct?: number | null;
+  taken?: boolean;
   regime?: string | null;
   qualityScore?: number | null;
   prob?: number | null;
   signalTs?: number | null;
+  gateStates?: Record<string, boolean> | null;
+  factors?: Array<{ name?: string; passed?: boolean; weight?: number }> | null;
   pattern5y?: { state?: string; timeframeEligible?: boolean; gateVersion?: string | null } | null;
 };
 
@@ -269,6 +328,8 @@ function groupBy(rows: ResolvedSignalRow[], key: (r: ResolvedSignalRow) => strin
   return out;
 }
 
+export const GRADE_PROOF_MIN_N = 100;
+
 export function computeSignalStats(
   rows: ResolvedSignalRow[],
   openCount: number,
@@ -276,6 +337,7 @@ export function computeSignalStats(
   options?: {
     preFixShadowSnapshots?: number;
     postFixShadowSnapshots?: number;
+    slippageProfile?: MeasuredSlippageProfile | null;
   },
 ) {
   const deduped = [...new Map(rows.map((r) => [r.id, r])).values()];
@@ -387,6 +449,141 @@ export function computeSignalStats(
     })),
   );
 
+  // Last-30 vs All-Time per grade & per symbol/timeframe
+  const buildWindowedGroup = (keyFn: (r: ResolvedSignalRow) => string) => {
+    const map = new Map<string, ResolvedSignalRow[]>();
+    for (const r of sorted) {
+      const k = keyFn(r);
+      const arr = map.get(k) ?? [];
+      arr.push(r);
+      map.set(k, arr);
+    }
+    const out: Record<
+      string,
+      ReturnType<typeof bucketStats> & {
+        last30: ReturnType<typeof bucketStats>;
+        allTime: ReturnType<typeof bucketStats>;
+        proven: boolean;
+        proofTarget: number;
+        remainingForProof: number;
+        proofLabel: string;
+      }
+    > = {};
+    for (const [k, rs] of map) {
+      const allTime = bucketStats(rs);
+      const last30 = bucketStats(rs.slice(0, 30));
+      const proven = allTime.n >= GRADE_PROOF_MIN_N;
+      const remainingForProof = Math.max(0, GRADE_PROOF_MIN_N - allTime.n);
+      out[k] = {
+        ...allTime,
+        last30,
+        allTime,
+        proven,
+        proofTarget: GRADE_PROOF_MIN_N,
+        remainingForProof,
+        proofLabel: proven
+          ? `n=${allTime.n}/${GRADE_PROOF_MIN_N} — proven`
+          : `n=${allTime.n}/${GRADE_PROOF_MIN_N} — unproven`,
+      };
+    }
+    return out;
+  };
+
+  const byGradeWindowed = buildWindowedGroup((r) => r.grade ?? "-");
+  // Ensure A/B/C/D keys exist for ledger reporting even when n=0
+  for (const g of ["A", "B", "C", "D"] as const) {
+    if (!byGradeWindowed[g]) {
+      const empty = bucketStats([]);
+      byGradeWindowed[g] = {
+        ...empty,
+        last30: empty,
+        allTime: empty,
+        proven: false,
+        proofTarget: GRADE_PROOF_MIN_N,
+        remainingForProof: GRADE_PROOF_MIN_N,
+        proofLabel: `n=0/${GRADE_PROOF_MIN_N} — unproven`,
+      };
+    }
+  }
+  const bySymbolTimeframe = buildWindowedGroup((r) => `${r.symbol} · ${r.timeframe}`);
+
+  // Measured effect of every logged gate: expectancy of passed vs blocked signals
+  const gateMap = new Map<string, { passed: ResolvedSignalRow[]; blocked: ResolvedSignalRow[] }>();
+  for (const r of deduped) {
+    const gs = r.gateStates;
+    if (!gs || typeof gs !== "object") continue;
+    for (const [gateName, passed] of Object.entries(gs)) {
+      const entry = gateMap.get(gateName) ?? { passed: [], blocked: [] };
+      if (passed) entry.passed.push(r);
+      else entry.blocked.push(r);
+      gateMap.set(gateName, entry);
+    }
+  }
+  const gateEffects = [...gateMap.entries()].map(([gate, { passed, blocked }]) => {
+    const pStats = bucketStats(passed);
+    const bStats = bucketStats(blocked);
+    const total = pStats.n + bStats.n;
+    const blockRatePct = total > 0 ? round2((bStats.n / total) * 100, 1) : 0;
+    const benefitR =
+      pStats.netR != null && bStats.netR != null ? round2(pStats.netR - bStats.netR, 3) : null;
+    const overBlocking = total >= 10 && blockRatePct > 90;
+    const noBenefit =
+      pStats.n >= 10 && bStats.n >= 10 && benefitR != null && benefitR <= 0;
+    const advisoryOnly = overBlocking || noBenefit;
+    return {
+      gate,
+      passedCount: pStats.n,
+      passedExpectancyR: pStats.netR != null ? round2(pStats.netR, 3) : null,
+      blockedCount: bStats.n,
+      blockedExpectancyR: bStats.netR != null ? round2(bStats.netR, 3) : null,
+      benefitR,
+      blockRatePct,
+      advisoryOnly,
+      statusLabel: overBlocking
+        ? "advisory-only (>90% block rate)"
+        : noBenefit
+          ? "advisory-only (no measured benefit)"
+          : benefitR != null && benefitR > 0
+            ? "measured positive"
+            : "unproven (collecting sample)",
+    };
+  });
+
+  // Factor predictive audit across resolved ledger signals
+  const factorMap = new Map<
+    string,
+    { passed: ResolvedSignalRow[]; failed: ResolvedSignalRow[]; zeroWeighted: boolean }
+  >();
+  for (const r of deduped) {
+    const facs = Array.isArray(r.factors) ? r.factors : [];
+    for (const f of facs) {
+      const name = String(f?.name ?? "").trim();
+      if (!name) continue;
+      const entry = factorMap.get(name) ?? { passed: [], failed: [], zeroWeighted: false };
+      if (f?.weight === 0) entry.zeroWeighted = true;
+      if (f?.passed) entry.passed.push(r);
+      else entry.failed.push(r);
+      factorMap.set(name, entry);
+    }
+  }
+  const factorAudit = [...factorMap.entries()]
+    .map(([name, { passed, failed, zeroWeighted }]) => {
+      const pStats = bucketStats(passed);
+      const fStats = bucketStats(failed);
+      const spreadR =
+        pStats.netR != null && fStats.netR != null ? round2(pStats.netR - fStats.netR, 3) : null;
+      return {
+        factor: name,
+        passedN: pStats.n,
+        passedAvgNetR: pStats.netR != null ? round2(pStats.netR, 3) : null,
+        failedN: fStats.n,
+        failedAvgNetR: fStats.netR != null ? round2(fStats.netR, 3) : null,
+        predictiveSpreadR: spreadR,
+        status: zeroWeighted ? ("zero_weighted" as const) : ("kept" as const),
+      };
+    })
+    .sort((a, b) => (b.predictiveSpreadR ?? -99) - (a.predictiveSpreadR ?? -99));
+
   return {
     ...stats,
     resolved: stats.n,
@@ -402,9 +599,20 @@ export function computeSignalStats(
     bySetup: groupBy(deduped, (r) => r.setup ?? "unclassified"),
     byDirection: groupBy(deduped, (r) => r.direction),
     byTimeframe: groupBy(deduped, (r) => r.timeframe),
-    byGrade: groupBy(deduped, (r) => r.grade ?? "-"),
+    byGrade: byGradeWindowed,
+    bySymbolTimeframe,
     byMarket: groupBy(deduped, (r) => r.market),
     bySymbol: groupBy(deduped, (r) => r.symbol),
+    gateEffects,
+    factorAudit,
+    measuredSlippage: options?.slippageProfile
+      ? {
+          totalSamples: options.slippageProfile.totalSamples,
+          slSamples: options.slippageProfile.slSamples,
+          overall: options.slippageProfile.overall,
+          bySymbol: options.slippageProfile.bySymbol,
+        }
+      : null,
     byPattern5y: {
       all: allPatternBreakdown,
       gradeAB: abPatternBreakdown,
@@ -419,8 +627,9 @@ export function computeSignalStats(
         "Shadow logging only — until post-fix 5Y-confirmed signals demonstrably outperform on 100+ resolved signals, A–D grades stay untouched.",
     },
     last30d: bucketStats(deduped.filter((r) => at(r) >= now - 30 * 86_400_000)),
+    last30Signals: bucketStats(sorted.slice(0, 30)),
     streak: { wins, losses },
-    recent: sorted.slice(0, 12).map(pick),
+    recent: sorted.slice(0, 20).map(pick),
   };
 }
 

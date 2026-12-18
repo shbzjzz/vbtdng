@@ -18,6 +18,10 @@ import {
 } from 'lucide-react';
 import { CandlestickChart, type OverlayLevels } from '../components/CandlestickChart';
 import {
+  checkPositionReconciliationUi,
+  PositionAuditRepairModal,
+} from '../components/PositionAuditRepairModal';
+import {
   api,
   exportCsv,
   fmtMoney,
@@ -58,6 +62,7 @@ import type {
   QuoteData,
   RiskLimits,
   SentimentData,
+  SmallAccountPreTradeCheckResult,
   VerifyResult,
 } from '../lib/types';
 import type { TradePrefill } from './AgentView';
@@ -141,6 +146,7 @@ export function PaperView({
   const [inlineSlVal, setInlineSlVal] = useState('');
   const [inlineTpVal, setInlineTpVal] = useState('');
   const [savingInlineProt, setSavingInlineProt] = useState(false);
+  const [auditRepairSym, setAuditRepairSym] = useState<string | null>(null);
 
   // Order ticket state (persisted per account with session & TTL draft safety)
   const [orderSide, setOrderSide] = useState<'buy' | 'sell'>(
@@ -163,6 +169,9 @@ export function PaperView({
   const [riskPctInput, setRiskPctInput] = useState(initialTicket?.riskPctInput || '1.0');
   const [sizingPreview, setSizingPreview] = useState<PositionSizingResult | null>(null);
   const [sizingBusy, setSizingBusy] = useState(false);
+  const [preTradeCheck, setPreTradeCheck] = useState<SmallAccountPreTradeCheckResult | null>(null);
+  const [activeSignalContext, setActiveSignalContext] = useState<TradePrefill['signalContext'] | null>(null);
+  const preTradeReqRef = useRef(0);
   const [note, setNote] = useState('');
   const [showNote, setShowNote] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
@@ -457,6 +466,7 @@ export function PaperView({
     setStopPrice('');
     setStopLoss(prefill.stopLoss != null ? fmtInputPrice(prefill.stopLoss, prefill.symbol) : '');
     setTakeProfit(prefill.takeProfit != null ? fmtInputPrice(prefill.takeProfit, prefill.symbol) : '');
+    setActiveSignalContext(prefill.signalContext ?? null);
     if (prefill.note) {
       setNote(prefill.note);
       setShowNote(true);
@@ -565,6 +575,57 @@ export function PaperView({
       ) ?? null,
     [activeAccount, symbol],
   );
+
+  // Reactive small-account pre-trade check: >2% risk warning, same-day post-SL re-entry block, & currency-direction correlation
+  useEffect(() => {
+    const accountId = activeAccount?.id;
+    if (!accountId || !symbol || !(computedQty > 0)) {
+      setPreTradeCheck(null);
+      return;
+    }
+    const reqId = ++preTradeReqRef.current;
+    const slNum = stopLoss.trim() ? Number(stopLoss) : null;
+    const entryEst =
+      orderType === 'limit' || orderType === 'stop_limit'
+        ? Number(limitPrice) || quote?.price || null
+        : orderType === 'stop_market'
+          ? Number(stopPrice) || quote?.price || null
+          : quote?.price ?? null;
+    const riskVal = validateRiskPct(riskPctInput).value;
+    const timer = window.setTimeout(() => {
+      void api
+        .pretradeCheckPaperOrder({
+          accountId,
+          symbol,
+          side: orderSide,
+          qty: computedQty,
+          entry: entryEst && entryEst > 0 ? entryEst : null,
+          stopLoss: slNum && Number.isFinite(slNum) && slNum > 0 ? slNum : null,
+          riskPct: riskVal ?? null,
+          signalContext: activeSignalContext ?? null,
+        })
+        .then((res) => {
+          if (reqId === preTradeReqRef.current) setPreTradeCheck(res);
+        })
+        .catch(() => {
+          if (reqId === preTradeReqRef.current) setPreTradeCheck(null);
+        });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeAccount?.id,
+    activeAccount?.positions?.length,
+    symbol,
+    orderSide,
+    orderType,
+    computedQty,
+    limitPrice,
+    stopPrice,
+    stopLoss,
+    riskPctInput,
+    quote?.price,
+    activeSignalContext,
+  ]);
 
   const effectiveBroker: PaperBrokerProfile | null =
     activeAccount?.brokerProfile ?? activeBroker ?? null;
@@ -770,6 +831,8 @@ export function PaperView({
     setNote('');
     setShowNote(false);
     setSizingPreview(null);
+    setPreTradeCheck(null);
+    setActiveSignalContext(null);
     setUnitsQtyManual(false);
     clearPersistedTicketDraft(activeAccount?.id || selectedAccountId, {
       symbol: nextSym,
@@ -981,6 +1044,7 @@ export function PaperView({
         timeInForce: req.type === 'market' ? 'GTC' : orderExpiry === 'GTC' ? 'GTC' : 'GTD',
         expiresAt,
         note: req.noteOverride ?? (note.trim() || undefined),
+        signalContext: activeSignalContext ?? null,
       });
       if (res.account) {
         setAccounts((prev) => prev.map((a) => (a.id === res.account!.id ? res.account! : a)));
@@ -996,6 +1060,7 @@ export function PaperView({
         setLimitPrice('');
         setStopPrice('');
         setTrailingStopPct('');
+        setActiveSignalContext(null);
         setTicketLevelsTouched(false);
         clearPersistedTicketDraft(req.accountId, {
           symbol: req.symbol,
@@ -1661,8 +1726,21 @@ export function PaperView({
                 submitting: submittingOrder,
                 requireProtection: !unprotectedConfirmed,
               });
-              const buyDisabled = !ticketValidation.buyReady || orderSide !== 'buy';
-              const sellDisabled = !ticketValidation.sellReady || orderSide !== 'sell';
+              const isReducingCurrentOrder =
+                currentSymbolPosition != null &&
+                ((currentSymbolPosition.qty > 0 && orderSide === 'sell') ||
+                  (currentSymbolPosition.qty < 0 && orderSide === 'buy')) &&
+                computedQty <= Math.abs(currentSymbolPosition.qty) + 1e-8;
+              const reentryBlockedNow =
+                !isReducingCurrentOrder && Boolean(preTradeCheck?.reentryGuard.blocked);
+              const buyDisabled =
+                !ticketValidation.buyReady ||
+                orderSide !== 'buy' ||
+                (reentryBlockedNow && orderSide === 'buy');
+              const sellDisabled =
+                !ticketValidation.sellReady ||
+                orderSide !== 'sell' ||
+                (reentryBlockedNow && orderSide === 'sell');
               return (
                 <div className="lg:col-span-4 rounded-xl bg-[#121821] border border-white/[0.07] p-4 space-y-3.5">
                   {/* Compact Account Header */}
@@ -2048,6 +2126,31 @@ export function PaperView({
                         {ticketValidation.reason}
                       </div>
                     )}
+                    {reentryBlockedNow && preTradeCheck?.reentryGuard.reason && (
+                      <div
+                        role="alert"
+                        className="rounded-lg bg-rose-500/12 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 leading-snug"
+                      >
+                        <strong>Re-entry Blocked:</strong> {preTradeCheck.reentryGuard.reason}
+                      </div>
+                    )}
+                    {!isReducingCurrentOrder && preTradeCheck?.correlation.hasOverlap && preTradeCheck.correlation.warning && (
+                      <div className="rounded-lg bg-amber-500/12 border border-amber-500/35 px-2.5 py-2 text-[11px] text-amber-200 leading-snug space-y-1">
+                        <div>
+                          <strong>Correlation Warning:</strong> {preTradeCheck.correlation.warning}
+                        </div>
+                        {preTradeCheck.correlation.groups.map((g) => (
+                          <div key={`${g.currency}-${g.direction}`} className="font-mono-num text-[10px] text-amber-300">
+                            {g.label}: combined risk {fmtMoney(g.combinedRiskUsd)} ({g.combinedRiskPct.toFixed(2)}% of equity)
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {!isReducingCurrentOrder && preTradeCheck?.highRiskWarning && (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-[11px] text-amber-200 leading-snug">
+                        {preTradeCheck.highRiskWarning}
+                      </div>
+                    )}
                   </div>
 
               {/* Collapsible: Position Sizer, Trailing Stop & Note */}
@@ -2098,6 +2201,11 @@ export function PaperView({
                           </div>
                           {!riskValidation.valid && riskValidation.error && (
                             <div className="text-[11px] text-rose-400">{riskValidation.error}</div>
+                          )}
+                          {riskValidation.valid && riskValidation.value != null && riskValidation.value > 2 && (
+                            <div className="text-[11px] text-amber-300">
+                              Small-account caution: {riskValidation.value.toFixed(2)}% risk exceeds the 2.0% threshold (default 1.0%).
+                            </div>
                           )}
                           {sizingPreview && (
                             <div className="text-[11px] text-slate-400 font-mono-num space-y-0.5 pt-1 border-t border-white/[0.06]">
@@ -2674,6 +2782,7 @@ export function PaperView({
                       const isBuy = p.qty > 0;
                       const prot = getPositionProtection(p.symbol);
                       const isEditingHere = inlineEditSym === p.symbol;
+                      const recon = checkPositionReconciliationUi(p);
                       return (
                         <div key={p.symbol} className="p-3.5 space-y-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
@@ -2703,7 +2812,24 @@ export function PaperView({
                             <span>
                               {fmtPrice(p.avgCost, p.symbol)} →{' '}
                               <strong className="text-slate-100">{fmtPrice(p.lastPrice, p.symbol)}</strong>
+                              {recon.entryPriceModified && (
+                                <span className="ml-1.5 text-amber-300 font-sans">
+                                  (Edited from {fmtPrice(recon.originalAvgPrice, p.symbol)})
+                                </span>
+                              )}
                             </span>
+                            {recon.ok ? (
+                              <span
+                                className="text-emerald-400/90 font-sans font-medium"
+                                title={`Verified: formula ${fmtMoney(recon.expectedUnrealizedPnl)} matches shown ${fmtMoney(recon.reportedUnrealizedPnl)}`}
+                              >
+                                Reconciled ✓
+                              </span>
+                            ) : (
+                              <span className="text-rose-400 font-sans font-semibold" title={recon.message ?? ''}>
+                                P/L Mismatch (exp {fmtMoney(recon.expectedUnrealizedPnl)} vs shown {fmtMoney(recon.reportedUnrealizedPnl)})
+                              </span>
+                            )}
                           </div>
 
                           {/* Inline SL & TP directly on position card */}
@@ -2783,6 +2909,13 @@ export function PaperView({
                           <div className="flex items-center justify-end gap-1.5">
                             <button
                               type="button"
+                              onClick={() => setAuditRepairSym(p.symbol)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#171E27] hover:bg-white/10 text-slate-300 hover:text-amber-300 font-medium cursor-pointer"
+                            >
+                              Audit
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => {
                                 prefillSymbolRef.current = p.symbol;
                                 setSymbol(p.symbol);
@@ -2837,6 +2970,7 @@ export function PaperView({
                           const isBuy = p.qty > 0;
                           const prot = getPositionProtection(p.symbol);
                           const isEditingHere = inlineEditSym === p.symbol;
+                          const recon = checkPositionReconciliationUi(p);
                           return (
                             <tr key={p.symbol} className="hover:bg-white/[0.02]">
                               <td className="py-3 px-4 font-semibold text-slate-100" title={p.symbol}>
@@ -2853,7 +2987,15 @@ export function PaperView({
                                 </span>
                               </td>
                               <td className="py-3 px-3 font-mono-num text-right text-slate-300">
-                                {fmtPrice(p.avgCost, p.symbol)}
+                                <div>{fmtPrice(p.avgCost, p.symbol)}</div>
+                                {recon.entryPriceModified && (
+                                  <div
+                                    className="text-[10px] font-sans text-amber-300"
+                                    title={recon.lastEntryEditReason ?? 'Audited entry edit'}
+                                  >
+                                    Edited (orig {fmtPrice(recon.originalAvgPrice, p.symbol)})
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3 px-3 font-mono-num text-right text-slate-100">
                                 {fmtPrice(p.lastPrice, p.symbol)}
@@ -2900,7 +3042,24 @@ export function PaperView({
                                   p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
                                 }`}
                               >
-                                {fmtMoney(p.unrealizedPnl)} ({fmtPct(p.unrealizedPct)})
+                                <div>
+                                  {fmtMoney(p.unrealizedPnl)} ({fmtPct(p.unrealizedPct)})
+                                </div>
+                                {recon.ok ? (
+                                  <div
+                                    className="text-[10px] font-sans font-normal text-emerald-400/80"
+                                    title={`Verified: formula ${fmtMoney(recon.expectedUnrealizedPnl)} matches shown ${fmtMoney(recon.reportedUnrealizedPnl)}`}
+                                  >
+                                    Reconciled ✓
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="text-[10px] font-sans text-rose-300"
+                                    title={recon.message ?? 'Floating P/L mismatch'}
+                                  >
+                                    P/L Mismatch (exp {fmtMoney(recon.expectedUnrealizedPnl)} vs {fmtMoney(recon.reportedUnrealizedPnl)})
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
                                 {isEditingHere ? (
@@ -2933,6 +3092,14 @@ export function PaperView({
                                       className="px-2 py-1.5 rounded-lg bg-[#171E27] text-slate-300 hover:text-emerald-300 cursor-pointer"
                                     >
                                       SL/TP
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setAuditRepairSym(p.symbol)}
+                                      className="px-2 py-1.5 rounded-lg bg-[#171E27] text-slate-300 hover:text-amber-300 cursor-pointer"
+                                      title="Inspect fill evidence, audit log, or apply audited entry-price repair"
+                                    >
+                                      Audit
                                     </button>
                                     <button
                                       type="button"
@@ -3061,6 +3228,14 @@ export function PaperView({
                                 </>
                               ) : (
                                 <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setAuditRepairSym(po.symbol)}
+                                    className="px-2.5 py-1 rounded-lg bg-[#171E27] text-slate-300 hover:text-amber-300 cursor-pointer"
+                                    title="Inspect fill evidence, triggers, and audit log"
+                                  >
+                                    Audit
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -3331,7 +3506,8 @@ export function PaperView({
                         <th className="py-3 px-3 font-medium text-right">Fill Price</th>
                         <th className="py-3 px-3 font-medium text-right">Qty</th>
                         <th className="py-3 px-3 font-medium text-right">Fee</th>
-                        <th className="py-3 px-4 font-medium text-right">Status</th>
+                        <th className="py-3 px-3 font-medium text-right">Status</th>
+                        <th className="py-3 px-4 font-medium text-right">Audit</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/6">
@@ -3355,7 +3531,17 @@ export function PaperView({
                           <td className="py-2.5 px-3 text-right font-mono-num text-slate-400">
                             {o.fee != null ? fmtMoney(o.fee) : '—'}
                           </td>
-                          <td className="py-2.5 px-4 text-right text-slate-400 capitalize">{o.status}</td>
+                          <td className="py-2.5 px-3 text-right text-slate-400 capitalize">{o.status}</td>
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => setAuditRepairSym(o.symbol)}
+                              className="px-2 py-1 rounded-lg bg-[#171E27] text-slate-300 hover:text-amber-300 cursor-pointer"
+                              title="Inspect underlying fills, SL/TP triggers, and audit log"
+                            >
+                              Audit
+                            </button>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -3629,6 +3815,34 @@ export function PaperView({
               </div>
             )}
 
+            {!isReducingOrder && preTradeCheck?.reentryGuard.blocked && (
+              <div className="rounded-xl px-3 py-2 text-xs font-sans bg-rose-500/12 border border-rose-500/40 text-rose-200">
+                <strong>Same-Day Post-SL Re-entry Blocked:</strong> {preTradeCheck.reentryGuard.reason}
+              </div>
+            )}
+
+            {!isReducingOrder && preTradeCheck?.correlation.hasOverlap && preTradeCheck.correlation.warning && (
+              <div className="rounded-xl px-3 py-2 text-xs font-sans bg-amber-500/12 border border-amber-500/35 text-amber-200 space-y-1">
+                <div>
+                  <strong>Currency Correlation Warning:</strong> {preTradeCheck.correlation.warning}
+                </div>
+                {preTradeCheck.correlation.groups.map((g) => (
+                  <div key={`${g.currency}-${g.direction}`} className="font-mono-num text-[11px] text-amber-300">
+                    {g.label}: combined risk {fmtMoney(g.combinedRiskUsd)} ({g.combinedRiskPct.toFixed(2)}% of equity)
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {!isReducingOrder &&
+              (preTradeCheck?.highRiskWarning ||
+                (breakdown.riskPctOfEquity != null && breakdown.riskPctOfEquity > 2.0)) && (
+                <div className="rounded-xl px-3 py-2 text-xs font-sans bg-amber-500/10 border border-amber-500/30 text-amber-200">
+                  {preTradeCheck?.highRiskWarning ||
+                    `Small-account risk warning: planned risk is ${breakdown.riskPctOfEquity?.toFixed(2)}% of equity (>2.0% threshold; default is 1.0%).`}
+                </div>
+              )}
+
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -3639,7 +3853,12 @@ export function PaperView({
               </button>
               <button
                 type="button"
-                disabled={submittingOrder || strictExposureBlocked || missingFxRateBlocked}
+                disabled={
+                  submittingOrder ||
+                  strictExposureBlocked ||
+                  missingFxRateBlocked ||
+                  (!isReducingOrder && Boolean(preTradeCheck?.reentryGuard.blocked))
+                }
                 onClick={() => void executeConfirmedOrder()}
                 className={`h-9 px-4 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   pendingConfirm.side === 'buy'
@@ -3654,6 +3873,18 @@ export function PaperView({
         </div>
         );
       })()}
+
+      {auditRepairSym && activeAccount && (
+        <PositionAuditRepairModal
+          accountId={activeAccount.id}
+          symbol={auditRepairSym}
+          onClose={() => setAuditRepairSym(null)}
+          onRepaired={async () => {
+            await loadAccounts(activeAccount.id);
+            emitPortfolioChanged();
+          }}
+        />
+      )}
     </div>
   );
 }

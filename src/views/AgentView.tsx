@@ -42,6 +42,11 @@ export interface TradePrefill {
   takeProfit?: number;
   tranches?: TradePrefillTranche[];
   note?: string;
+  signalContext?: {
+    netEdgeR?: number | null;
+    pattern5yState?: string | null;
+    timeframe?: string | null;
+  };
 }
 
 interface AgentViewProps {
@@ -1171,11 +1176,22 @@ export function AgentView({
                                     Boolean(card.stale) ||
                                     card.pattern5y?.state === 'stale' ||
                                     Boolean(card.pattern5y?.freshnessGate?.stale);
+                                  const effectiveNetEdge = card.netEdgeR ?? card.edgeR ?? null;
                                   const tradeBlocked =
                                     card.grade === 'C' ||
                                     card.grade === 'D' ||
                                     Boolean(card.watchOnly || card.blockedBy || cardStale || cardClosed) ||
-                                    (card.edgeR != null && card.edgeR <= 0);
+                                    (effectiveNetEdge != null && effectiveNetEdge <= 0);
+                                  const calibrationBanner =
+                                    card.gradeCalibrationLabel ||
+                                    (card.uncalibrated ? 'uncalibrated' : null);
+                                  const proofLabel =
+                                    card.gradeProofLabel ||
+                                    (card.gradeResolvedN != null
+                                      ? card.gradeProven
+                                        ? `n=${card.gradeResolvedN}/100 — proven`
+                                        : `n=${card.gradeResolvedN}/100 — unproven`
+                                      : 'n=0/100 — unproven');
                                   return (
                                     <div
                                       key={`${card.symbol}-${card.timeframe}-${cIdx}`}
@@ -1191,6 +1207,7 @@ export function AgentView({
                                           <span className="text-slate-600">·</span>
                                           <span className={gradeTextClass(card.grade)}>
                                             Grade {card.grade}
+                                            {card.rawGrade && card.rawGrade !== card.grade ? ` (capped from ${card.rawGrade})` : ''}
                                           </span>
                                           <span className="text-slate-600">·</span>
                                           <span className={isBuy ? 'text-emerald-400' : 'text-rose-400'}>
@@ -1201,6 +1218,21 @@ export function AgentView({
                                           {card.timeframe}
                                         </span>
                                       </div>
+
+                                      {calibrationBanner && (
+                                        <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-1.5">
+                                          <span className="font-medium">{calibrationBanner}</span>
+                                          <span className="font-mono-num text-[10px] text-amber-300/90">
+                                            {proofLabel}
+                                          </span>
+                                        </div>
+                                      )}
+
+                                      {!calibrationBanner && (
+                                        <div className="text-[10px] font-mono-num text-slate-400">
+                                          Grade {card.grade} proof: {proofLabel}
+                                        </div>
+                                      )}
 
                                       {cardClosed ? (
                                         <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-[11px] text-amber-200 font-medium">
@@ -1236,6 +1268,49 @@ export function AgentView({
                                         </div>
                                       )}
 
+                                      {/* Gross Edge / Execution Cost (Spread + Slippage) / Net Edge */}
+                                      {(card.grossEdgeR != null || effectiveNetEdge != null) && (
+                                        <div className="rounded-lg bg-[#0A0D12] border border-white/[0.06] px-2.5 py-1.5 font-mono-num text-[11px] flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                                          <span className="text-slate-400">
+                                            Gross{' '}
+                                            <strong className="text-slate-200">
+                                              {card.grossEdgeR != null
+                                                ? `${card.grossEdgeR >= 0 ? '+' : ''}${card.grossEdgeR.toFixed(2)}R`
+                                                : '—'}
+                                            </strong>
+                                          </span>
+                                          <span className="text-slate-500">
+                                            Cost{' '}
+                                            <span className="text-amber-300">
+                                              -{(card.totalCostR ?? ((card.spreadCostR ?? 0) + (card.measuredSlippageR ?? 0))).toFixed(2)}R
+                                            </span>
+                                            {card.measuredSlippageR != null
+                                              ? ` (slip ${card.measuredSlippageR.toFixed(2)}R)`
+                                              : ''}
+                                          </span>
+                                          <span
+                                            className={`font-semibold ${
+                                              effectiveNetEdge != null && effectiveNetEdge >= 0.4
+                                                ? 'text-emerald-400'
+                                                : effectiveNetEdge != null && effectiveNetEdge > 0
+                                                  ? 'text-amber-300'
+                                                  : 'text-rose-400'
+                                            }`}
+                                          >
+                                            Net{' '}
+                                            {effectiveNetEdge != null
+                                              ? `${effectiveNetEdge >= 0 ? '+' : ''}${effectiveNetEdge.toFixed(2)}R`
+                                              : '—'}
+                                          </span>
+                                        </div>
+                                      )}
+
+                                      {card.gradeCappedReason && (
+                                        <div className="text-[11px] text-amber-300/90 leading-snug">
+                                          {card.gradeCappedReason}
+                                        </div>
+                                      )}
+
                                       <Pattern5yBadge
                                         compact
                                         confirmation={card.pattern5y}
@@ -1253,8 +1328,8 @@ export function AgentView({
                                       <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
                                         <span>
                                           {card.qualityScore != null ? `Score ${card.qualityScore}` : card.setup}
-                                          {card.edgeR != null
-                                            ? ` · ${card.edgeR >= 0 ? '+' : ''}${card.edgeR.toFixed(2)}R`
+                                          {card.gradeProven && card.prob != null
+                                            ? ` · ${Math.round(card.prob * 100)}%`
                                             : ''}
                                         </span>
                                         <div className="flex items-center gap-1.5">
@@ -1280,6 +1355,11 @@ export function AgentView({
                                                   stopLoss: card.stopLoss,
                                                   takeProfit: card.takeProfit,
                                                   note: `Grade ${card.grade} ${card.setup} ${card.timeframe}`,
+                                                  signalContext: {
+                                                    netEdgeR: effectiveNetEdge,
+                                                    pattern5yState: card.pattern5y?.state ?? null,
+                                                    timeframe: card.timeframe,
+                                                  },
                                                 })
                                               }
                                               className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"

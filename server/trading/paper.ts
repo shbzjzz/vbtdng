@@ -5,6 +5,7 @@ import { fxSessions, marketClock } from "../market/time.ts";
 import type { AppRepo } from "../repo.ts";
 import {
   checkPreTradeRisk,
+  evaluateSmallAccountPreTradeCheck,
   FOREX_LEVERAGE,
   fxPair,
   getRiskQuoteProvider,
@@ -12,9 +13,15 @@ import {
   resolveFxPairConversion,
   resolveInstrumentConversionToUsd,
   setRiskQuoteProvider,
+  type SmallAccountPreTradeCheckResult,
 } from "../risk/manager.ts";
 import { computePnlUsdShared } from "../../shared/fx-math.ts";
-import type { MarketKind, ProtectiveOrder } from "../types.ts";
+import type {
+  MarketKind,
+  PaperActorType,
+  PositionReconciliationCheck,
+  ProtectiveOrder,
+} from "../types.ts";
 import { dispatchNotification } from "../alerts/service.ts";
 import {
   computeBrokerCreditBonus,
@@ -92,6 +99,11 @@ interface PositionAccumulator {
   staleConversionReason: string | null;
   lastConversionSource: string | null;
   lastConversionRate: number | null;
+  openFillOrderIds: string[];
+  originalAvgPrice: number;
+  entryPriceModified: boolean;
+  lastEntryEditAt: number | null;
+  lastEntryEditReason: string | null;
 }
 
 const emptyPosition = (): PositionAccumulator => ({
@@ -109,6 +121,11 @@ const emptyPosition = (): PositionAccumulator => ({
   staleConversionReason: null,
   lastConversionSource: null,
   lastConversionRate: null,
+  openFillOrderIds: [],
+  originalAvgPrice: 0,
+  entryPriceModified: false,
+  lastEntryEditAt: null,
+  lastEntryEditReason: null,
 });
 
 function applyNativeQuantityOnly(
@@ -255,6 +272,54 @@ type OrderRow = Awaited<ReturnType<AppRepo["listOrders"]>>[number];
 const byFillTime = (a: OrderRow, b: OrderRow) =>
   (a.filledAt ?? a.createdAt) - (b.filledAt ?? b.createdAt);
 
+function trackOpenLotMetadata(
+  pos: PositionAccumulator,
+  prevQty: number,
+  order: OrderRow,
+): void {
+  const newQty = pos.qty;
+  const fillQty = order.filledQty ?? order.qty;
+  const origPrice = order.originalFilledPrice ?? order.filledPrice ?? 0;
+  const isEdited =
+    order.entryEditedAt != null ||
+    (order.originalFilledPrice != null &&
+      order.filledPrice != null &&
+      Math.abs(order.originalFilledPrice - order.filledPrice) > 1e-12);
+
+  if (Math.abs(newQty) < 1e-9) {
+    pos.openFillOrderIds = [];
+    pos.originalAvgPrice = 0;
+    pos.entryPriceModified = false;
+    pos.lastEntryEditAt = null;
+    pos.lastEntryEditReason = null;
+    return;
+  }
+
+  const prevSign = Math.abs(prevQty) < 1e-9 ? 0 : Math.sign(prevQty);
+  const newSign = Math.sign(newQty);
+  if (prevSign === 0 || prevSign !== newSign) {
+    // Fresh position or reversed into a new open lot
+    pos.openFillOrderIds = [order.id];
+    pos.originalAvgPrice = origPrice;
+    pos.entryPriceModified = isEdited;
+    pos.lastEntryEditAt = order.entryEditedAt ?? null;
+    pos.lastEntryEditReason = order.entryEditReason ?? null;
+  } else if (Math.abs(newQty) > Math.abs(prevQty) + 1e-9) {
+    // Added to existing open lot
+    pos.openFillOrderIds.push(order.id);
+    const totalAbs = Math.abs(prevQty) + fillQty;
+    pos.originalAvgPrice =
+      totalAbs > 0
+        ? (Math.abs(prevQty) * pos.originalAvgPrice + fillQty * origPrice) / totalAbs
+        : origPrice;
+    if (isEdited) pos.entryPriceModified = true;
+    if (order.entryEditedAt != null && (pos.lastEntryEditAt == null || order.entryEditedAt > pos.lastEntryEditAt)) {
+      pos.lastEntryEditAt = order.entryEditedAt;
+      pos.lastEntryEditReason = order.entryEditReason ?? null;
+    }
+  }
+}
+
 export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
   positions: Map<string, PositionAccumulator>;
   missingConversions: MissingConversionIssue[];
@@ -266,16 +331,18 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
 
   for (const o of [...orders].sort(byFillTime)) {
     if (o.status !== "filled" || o.filledPrice == null) continue;
-    const pos = positions.get(o.symbol) ?? emptyPosition();
-    positions.set(o.symbol, pos);
+    const sym = detectMarket(o.symbol).canonical;
+    const pos = positions.get(sym) ?? emptyPosition();
+    positions.set(sym, pos);
+    const prevQty = pos.qty;
 
     // If an earlier fill for this symbol lacked USD conversion, keep the symbol in pure
     // native-quantity mode for the rest of this replay so later partial closes / reversals
     // NEVER compute contaminated realized P&L, cashflow, or basis from a broken starting basis.
     if (pos.valuationIncomplete) {
       missingConversions.push({
-        symbol: o.symbol,
-        conversionPair: pos.missingConversionPair ?? `${o.symbol}/USD`,
+        symbol: sym,
+        conversionPair: pos.missingConversionPair ?? `${sym}/USD`,
         reason:
           pos.missingConversionReason ??
           "Prior fill for this symbol lacked USD conversion; USD basis/P&L deferred until full conversion recovers.",
@@ -289,22 +356,23 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
         o.filledPrice,
         o.filledAt ?? o.createdAt,
       );
+      trackOpenLotMetadata(pos, prevQty, o);
       continue;
     }
 
-    const convRes = await resolveInstrumentConversionToUsd(o.symbol, o.filledPrice, {
+    const convRes = await resolveInstrumentConversionToUsd(sym, o.filledPrice, {
       allowStale: true,
     });
     const usableConv = convRes.exact || (convRes.stale && convRes.conv > 0) ? convRes.conv : null;
     if (usableConv == null) {
       // NEVER silently substitute conv = 1. Preserve native qty/avgPrice & flag incomplete valuation.
       pos.valuationIncomplete = true;
-      const missingPair = !convRes.exact ? convRes.missingPair : `${o.symbol}/USD`;
+      const missingPair = !convRes.exact ? convRes.missingPair : `${sym}/USD`;
       const reason = !convRes.exact ? convRes.reason : "USD conversion unavailable.";
       pos.missingConversionPair = missingPair;
       pos.missingConversionReason = reason;
       missingConversions.push({
-        symbol: o.symbol,
+        symbol: sym,
         conversionPair: missingPair,
         reason,
         stage: "order_replay",
@@ -317,6 +385,7 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
         o.filledPrice,
         o.filledAt ?? o.createdAt,
       );
+      trackOpenLotMetadata(pos, prevQty, o);
       continue;
     }
 
@@ -326,7 +395,7 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
       pos.valuationStale = true;
       pos.staleConversionReason = convRes.reason;
       staleConversions.push({
-        symbol: o.symbol,
+        symbol: sym,
         conversionPair: convRes.conversionPair ?? convRes.missingPair,
         rate: usableConv,
         source: convRes.source ?? null,
@@ -343,10 +412,11 @@ export async function computePositionsDetailed(orders: OrderRow[]): Promise<{
       o.filledPrice,
       o.fee,
       usableConv,
-      fxPair(o.symbol) !== null,
+      fxPair(sym) !== null,
       o.filledAt ?? o.createdAt,
       o.feeCurrency === "USD",
     );
+    trackOpenLotMetadata(pos, prevQty, o);
   }
   return { positions, missingConversions, staleConversions };
 }
@@ -370,6 +440,10 @@ export async function computeClosedOrderPnlMap(
       grossPnlUsd: number;
       feesUsd: number;
       netPnlUsd: number;
+      entryPrice: number;
+      exitPrice: number;
+      slippageUsd: number;
+      spreadCostUsd: number;
       valuationStatus: "exact" | "stale";
       conversionRate: number;
     }
@@ -382,6 +456,10 @@ export async function computeClosedOrderPnlMap(
       grossPnlUsd: number;
       feesUsd: number;
       netPnlUsd: number;
+      entryPrice: number;
+      exitPrice: number;
+      slippageUsd: number;
+      spreadCostUsd: number;
       valuationStatus: "exact" | "stale";
       conversionRate: number;
     }
@@ -430,9 +508,13 @@ export async function computeClosedOrderPnlMap(
     );
     if (info.closedQty > 0 && !pos.valuationIncomplete) {
       map.set(o.id, {
-        grossPnlUsd: Math.round(info.grossPnlUsd * 10000) / 10000,
-        feesUsd: Math.round(info.feesUsd * 10000) / 10000,
-        netPnlUsd: Math.round(info.closedRealizedUsd * 10000) / 10000,
+        grossPnlUsd: Math.round(info.grossPnlUsd * 100) / 100,
+        feesUsd: Math.round(info.feesUsd * 100) / 100,
+        netPnlUsd: Math.round((info.grossPnlUsd - info.feesUsd) * 100) / 100,
+        entryPrice: info.entryPriceBeforeClose,
+        exitPrice: o.filledPrice,
+        slippageUsd: Math.round((o.slippage ?? 0) * 100) / 100,
+        spreadCostUsd: Math.round((o.spreadCost ?? 0) * 100) / 100,
         valuationStatus: pos.valuationStale || isStale ? "stale" : "exact",
         conversionRate: usableConv,
       });
@@ -531,6 +613,12 @@ export async function snapshotFromAccount(
     conversionSource: string | null;
     missingConversionPair: string | null;
     valuationNote: string | null;
+    originalAvgCost: number | null;
+    entryPriceModified: boolean;
+    lastEntryEditAt: number | null;
+    lastEntryEditReason: string | null;
+    fillOrderIds: string[];
+    reconciliation?: PositionReconciliationCheck;
   }> = [];
 
   for (const [symbol, pos] of positions) {
@@ -579,6 +667,11 @@ export async function snapshotFromAccount(
         conversionSource: null,
         missingConversionPair: missingPair,
         valuationNote: reason,
+        originalAvgCost: pos.originalAvgPrice > 0 ? pos.originalAvgPrice : pos.avgPrice,
+        entryPriceModified: pos.entryPriceModified,
+        lastEntryEditAt: pos.lastEntryEditAt,
+        lastEntryEditReason: pos.lastEntryEditReason,
+        fillOrderIds: [...pos.openFillOrderIds],
       });
       continue;
     }
@@ -621,6 +714,22 @@ export async function snapshotFromAccount(
     else longNonFxNotional += notional;
 
     const posStale = pos.valuationStale || isStaleMtm;
+    // Independent floating P/L self-check: (current - entry) * signedUnits * conversion
+    const expectedFloating = (price - pos.avgPrice) * pos.qty * usableConv;
+    const floatingDiff = Math.round((unrealizedPnl - expectedFloating) * 10_000) / 10_000;
+    const reconciliationCheck: PositionReconciliationCheck = {
+      ok: Math.abs(floatingDiff) <= 0.05,
+      expectedUnrealizedPnl: Math.round(expectedFloating * 100) / 100,
+      reportedUnrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
+      diffUsd: floatingDiff,
+      formula: `(${price} - ${pos.avgPrice}) * ${pos.qty} * ${usableConv}`,
+      fillOrderIds: [...pos.openFillOrderIds],
+      originalAvgCost: pos.originalAvgPrice > 0 ? pos.originalAvgPrice : pos.avgPrice,
+      entryPriceModified: pos.entryPriceModified,
+      lastEntryEditAt: pos.lastEntryEditAt,
+      lastEntryEditReason: pos.lastEntryEditReason,
+    };
+
     outPositions.push({
       symbol,
       market: detectMarket(symbol).market,
@@ -639,6 +748,12 @@ export async function snapshotFromAccount(
       conversionSource: convRes.source ?? pos.lastConversionSource,
       missingConversionPair: null,
       valuationNote: posStale ? (!convRes.exact ? convRes.reason : pos.staleConversionReason) : null,
+      originalAvgCost: pos.originalAvgPrice > 0 ? pos.originalAvgPrice : pos.avgPrice,
+      entryPriceModified: pos.entryPriceModified,
+      lastEntryEditAt: pos.lastEntryEditAt,
+      lastEntryEditReason: pos.lastEntryEditReason,
+      fillOrderIds: [...pos.openFillOrderIds],
+      reconciliation: reconciliationCheck,
     });
   }
 
@@ -794,7 +909,19 @@ export function estimateSpreadAndSlippage(
   const slipFraction = (baseSlipBps + sizeImpactBps) / 10_000;
   const slippagePerUnit = refPrice * slipFraction;
   const dir = side === "buy" ? 1 : -1;
-  const executionPrice = refPrice + dir * (halfSpread + slippagePerUnit);
+  const rawExecPrice = refPrice + dir * (halfSpread + slippagePerUnit);
+  const pair = symbol ? fxPair(symbol) : null;
+  const decimals = pair
+    ? pair.quote === "JPY"
+      ? 3
+      : 5
+    : Math.abs(rawExecPrice) >= 1000
+      ? 2
+      : Math.abs(rawExecPrice) >= 1
+        ? 4
+        : 6;
+  const mult = 10 ** decimals;
+  const executionPrice = Math.round(rawExecPrice * mult) / mult;
   return {
     executionPrice,
     spreadCostPerUnit: halfSpread,
@@ -888,6 +1015,46 @@ async function bookFill(
   if (!ok) return { fee: 0, filled: false, rMultiple: null, closedQty: 0 };
 
   await store.updateCash(order.accountId, pos.cashflow - before);
+
+  const actorType: PaperActorType =
+    (order.actorType as PaperActorType | null) ??
+    (order.source === "agent"
+      ? "agent"
+      : order.source === "stop_out" || order.source.startsWith("protective_")
+        ? "system"
+        : order.source === "automation" || order.source === "signal_task"
+          ? "automation"
+          : "user");
+
+  await store
+    .appendPaperAudit({
+      accountId: order.accountId,
+      symbol: order.symbol,
+      entityType: fillInfo.closedQty > 0 && Math.abs(pos.qty) < 1e-9 ? "position" : "order",
+      entityId: order.id,
+      action: fillInfo.closedQty > 0 && Math.abs(pos.qty) < 1e-9 ? "position_closed" : "order_filled",
+      actorType,
+      actorId: order.actorId ?? store.userId ?? null,
+      before: {
+        status: order.status,
+        positionQtyBefore: pos.qty - (order.side === "buy" ? order.qty : -order.qty),
+        entryPriceBeforeClose: fillInfo.closedQty > 0 ? fillInfo.entryPriceBeforeClose : null,
+      },
+      after: {
+        status: "filled",
+        side: order.side,
+        qty: order.qty,
+        filledPrice: price,
+        originalFilledPrice: price,
+        feeUsd,
+        closedQty: fillInfo.closedQty,
+        remainingQty: pos.qty,
+        avgCostAfter: pos.avgPrice,
+        exitReason: meta.exitReason ?? null,
+      },
+      reason: order.note ?? (meta.exitReason ? `Filled (${meta.exitReason})` : `Filled via ${order.source}`),
+    })
+    .catch(() => null);
 
   // Atomically cancel any remaining SL/TP/trailing triggers when a manual close flattens the position (BUG-07)
   if (!meta.protectiveOrderId && fillInfo.closedQty > 0 && Math.abs(pos.qty) < 1e-9) {
@@ -1034,12 +1201,20 @@ export interface PlacePaperOrderInput {
   expiresAt?: number | null;
   note?: string;
   source?: string;
+  actorType?: PaperActorType;
+  actorId?: string | null;
   allowUnprotected?: boolean;
   bypassRiskCheck?: boolean;
   /** MT5-style relaxed paper execution: optional SL/TP, non-blocking risk advisories, broker leverage & bonus margin */
   relaxedRisk?: boolean;
   /** Internal-only flag allowing risk-reducing protective exits & emergency margin stop-out liquidation during a kill-switch halt */
   internalProtectiveExit?: boolean;
+  /** Optional signal metadata used to validate strict same-day post-SL re-entry override (+0.60R net edge + 5Y confirmed on 4H/1D). */
+  signalContext?: {
+    netEdgeR?: number | null;
+    pattern5yState?: string | null;
+    timeframe?: string | null;
+  } | null;
 }
 
 export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInput) {
@@ -1230,6 +1405,62 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     }
   }
 
+  // Small-account risk guardrails: same-day post-SL re-entry block + currency-direction correlation + >2% risk warning
+  let smallAccountCheck: SmallAccountPreTradeCheckResult | null = null;
+  if (!isClosingOnly && !input.bypassRiskCheck && !input.internalProtectiveExit) {
+    const todayStart = new Date();
+    todayStart.setUTCHours(0, 0, 0, 0);
+    const recentSlExitsToday = await store
+      .listRecentSlExits(input.accountId, todayStart.getTime())
+      .catch(() => []);
+    const slBySym = new Map<string, number>();
+    for (const pr of protective) {
+      if (
+        pr.status === "active" &&
+        (pr.kind === "sl" || pr.kind === "trailing_stop" || pr.kind === "breakeven") &&
+        pr.triggerPrice > 0
+      ) {
+        slBySym.set(detectMarket(pr.symbol).canonical, pr.triggerPrice);
+      }
+    }
+    smallAccountCheck = evaluateSmallAccountPreTradeCheck({
+      equityUsd: snapshot.equity,
+      openPositions: snapshot.positions.map((p) => ({
+        symbol: p.symbol,
+        qty: p.qty,
+        avgCost: p.avgCost,
+        lastPrice: p.lastPrice,
+        marketValue: p.marketValue,
+        stopLoss: slBySym.get(detectMarket(p.symbol).canonical) ?? null,
+        convToUsd: p.conversionRate ?? 1,
+      })),
+      recentSlExitsToday,
+      proposed: {
+        symbol,
+        side: input.side,
+        qty: input.qty,
+        entryPrice: refPrice,
+        stopLoss: hasSl ? (input.stopLoss as number) : null,
+        convToUsd: conv,
+      },
+      signalContext: input.signalContext ?? null,
+    });
+    if (smallAccountCheck.reentryGuard.blocked) {
+      return {
+        ok: false,
+        message:
+          smallAccountCheck.reentryGuard.reason ??
+          `Same-day re-entry blocked for ${input.side.toUpperCase()} ${symbol} after stop-loss.`,
+        reentryBlocked: true,
+        preTradeCheck: smallAccountCheck,
+        warnings: smallAccountCheck.warnings,
+      };
+    }
+    if (smallAccountCheck.warnings.length > 0) {
+      warnings.push(...smallAccountCheck.warnings);
+    }
+  }
+
   const effectiveFxLev = brokerProfile.fxLeverage > 0 ? brokerProfile.fxLeverage : FOREX_LEVERAGE;
   const equityForMargin = Math.max(snapshot.equity, 0);
 
@@ -1332,8 +1563,33 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
       attachedTrailingStopPct: hasTrail ? (input.trailingStopPct as number) : null,
       note: orderNote,
       source: input.source ?? "manual",
+      actorType: input.actorType,
+      actorId: input.actorId,
       internalProtectiveExit: allowDuringHalt,
     });
+    await store
+      .appendPaperAudit({
+        accountId: input.accountId,
+        symbol,
+        entityType: "order",
+        entityId: order.id,
+        action: "order_created",
+        actorType: (order.actorType as PaperActorType) ?? "user",
+        actorId: order.actorId ?? store.userId ?? null,
+        before: null,
+        after: {
+          side: order.side,
+          type: order.type,
+          qty: order.qty,
+          limitPrice: order.limitPrice,
+          stopPrice: order.stopPrice,
+          attachedStopLoss: order.attachedStopLoss,
+          attachedTakeProfit: order.attachedTakeProfit,
+          source: order.source,
+        },
+        reason: order.note ?? `Order created via ${order.source}`,
+      })
+      .catch(() => null);
   } catch (err) {
     return {
       ok: false,
@@ -1430,6 +1686,9 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
       return { ok: false, message: `The limit order for ${symbol} could not be filled` };
     }
     const attached = await attachProtective(fillPrice);
+    if (!isClosingOnly && booked.closedQty === 0) {
+      await store.markSignalTaken(symbol, input.side).catch(() => null);
+    }
     const limitRealized = booked.closedRealizedUsd ?? 0;
     const pnlText =
       booked.closedQty > 0
@@ -1447,6 +1706,7 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
       orderId: order.id,
       protectiveOrders: attached,
       warnings,
+      preTradeCheck: smallAccountCheck,
       fill: { price: fillPrice, qty: input.qty, fee: booked.fee },
     };
   }
@@ -1469,6 +1729,9 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     return { ok: false, message: `The order for ${symbol} could not be filled` };
   }
   const attached = await attachProtective(est.executionPrice);
+  if (!isClosingOnly && booked.closedQty === 0) {
+    await store.markSignalTaken(symbol, input.side).catch(() => null);
+  }
   const mktRealized = booked.closedRealizedUsd ?? 0;
   const pnlText =
     booked.closedQty > 0
@@ -1487,6 +1750,7 @@ export async function placePaperOrder(store: AppRepo, input: PlacePaperOrderInpu
     orderId: order.id,
     protectiveOrders: attached,
     warnings,
+    preTradeCheck: smallAccountCheck,
     fill: { price: est.executionPrice, qty: input.qty, fee: booked.fee },
   };
 }
@@ -1780,6 +2044,10 @@ export async function evaluateProtectiveOrders(
       po.side,
       price,
       closeQty,
+      undefined,
+      undefined,
+      undefined,
+      po.symbol,
     );
     const slSibling = currentList.find(
       (x) =>
@@ -2011,4 +2279,118 @@ function describe(
   if (!pair) return `${qty} ${symbol}`;
   const lots = qty / 100_000;
   return `${lots.toFixed(2).replace(/\.?0+$/, "")} ${lots === 1 ? "lot" : "lots"} ${symbol} (${qty.toLocaleString("en-US")} units)`;
+}
+
+/**
+ * Forensically inspects all database evidence for an open (or historical) position on a symbol:
+ * - Current position snapshot & floating P/L reconciliation self-check
+ * - Every underlying paper_orders row (including immutable original_filled_price vs current filled_price)
+ * - Active protective SL/TP triggers
+ * - Complete paper_audit_log timeline
+ */
+export async function inspectPositionEvidence(
+  store: AppRepo,
+  accountId: string,
+  rawSymbol: string,
+) {
+  const canonical = detectMarket(rawSymbol).canonical;
+  const account = await store.getAccount(accountId);
+  if (!account) throw new Error("Account not found.");
+  const [orders, protective, audit] = await Promise.all([
+    store.listOrders(accountId),
+    store.listProtectiveOrders(accountId, false),
+    store.listPaperAudit(accountId, { symbol: canonical, limit: 200 }),
+  ]);
+  const brokerProfile = await getActivePaperBroker(store, accountId);
+  const snapshot = await snapshotFromAccount(account, orders, protective, brokerProfile);
+  const position = snapshot.positions.find((p) => p.symbol === canonical) ?? null;
+  const symbolOrders = orders.filter(
+    (o) => detectMarket(o.symbol).canonical === canonical,
+  );
+  const symbolProtective = protective.filter(
+    (p) => detectMarket(p.symbol).canonical === canonical,
+  );
+  return {
+    accountId,
+    accountName: account.name,
+    symbol: canonical,
+    position,
+    orders: symbolOrders,
+    protectiveOrders: symbolProtective,
+    auditLog: audit,
+  };
+}
+
+/**
+ * Audited user repair path for restoring/correcting an open position's entry price.
+ * Preserves original_filled_price permanently, advances entry_edited_at with mandatory reason,
+ * updates only the active open lot's filled order(s), and appends paper_audit_log entries.
+ */
+export async function repairPositionEntry(
+  store: AppRepo,
+  input: {
+    accountId: string;
+    symbol: string;
+    newEntryPrice: number;
+    reason: string;
+    actorType?: PaperActorType;
+    actorId?: string | null;
+    orderId?: string | null;
+  },
+) {
+  const canonical = detectMarket(input.symbol).canonical;
+  const cleanReason = String(input.reason ?? "").trim();
+  if (!cleanReason) {
+    throw new Error("A non-empty audit reason is required to repair an entry price.");
+  }
+  if (!Number.isFinite(input.newEntryPrice) || input.newEntryPrice <= 0) {
+    throw new Error("New entry price must be a positive finite number.");
+  }
+  const account = await store.getAccount(input.accountId);
+  if (!account) throw new Error("Account not found.");
+  const orders = await store.listOrders(input.accountId);
+  const { positions } = await computePositionsDetailed(orders);
+  const pos = positions.get(canonical);
+  if (!pos || Math.abs(pos.qty) < 1e-9) {
+    throw new Error(`No open position found for ${canonical} on this account.`);
+  }
+
+  const targetOrderIds = input.orderId
+    ? [input.orderId]
+    : pos.openFillOrderIds.length > 0
+      ? pos.openFillOrderIds
+      : orders
+          .filter(
+            (o) =>
+              o.status === "filled" &&
+              detectMarket(o.symbol).canonical === canonical,
+          )
+          .slice(-1)
+          .map((o) => o.id);
+
+  if (targetOrderIds.length === 0) {
+    throw new Error(`No filled order found to repair for ${canonical}.`);
+  }
+
+  const repairedOrders = [];
+  for (const oid of targetOrderIds) {
+    const updated = await store.repairFilledOrderEntry({
+      orderId: oid,
+      newFilledPrice: input.newEntryPrice,
+      reason: cleanReason,
+      actorType: input.actorType ?? "user",
+      actorId: input.actorId ?? store.userId ?? null,
+    });
+    if (updated) repairedOrders.push(updated);
+  }
+
+  const snapshot = await getAccountSnapshot(store, input.accountId);
+  const evidence = await inspectPositionEvidence(store, input.accountId, canonical);
+  return {
+    ok: true,
+    repairedOrderIds: repairedOrders.map((o) => o.id),
+    repairedOrders,
+    snapshot,
+    evidence,
+  };
 }

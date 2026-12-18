@@ -3,7 +3,11 @@ import { getHistory, getQuote } from "../market/gateway.ts";
 import { fmtZoned } from "../market/time.ts";
 import { verifyPrice } from "../market/verify.ts";
 import type { AppRepo } from "../repo.ts";
-import { analyzeDeepMtf, type SignalCandidate } from "../signals/engine.ts";
+import {
+  analyzeDeepMtf,
+  getUnifiedSymbolSignals,
+  type SignalCandidate,
+} from "../signals/engine.ts";
 import { compareExitStrategiesOos, type ExitStrategyComparisonReport } from "../signals/exits.ts";
 import { evaluateMtfAlignment, type MtfAlignmentReport } from "../signals/mtf.ts";
 import {
@@ -723,6 +727,8 @@ const VALID_EVENT_GATE_LEVELS = new Set([
 ]);
 
 const VALID_REGIME_SUITABILITIES = new Set([
+  "ideal",
+  "acceptable",
   "favorable",
   "neutral",
   "penalized",
@@ -1221,24 +1227,34 @@ export function evaluateResearchDecision(
       : "Valid historical out-of-sample evidence for the selected setup is missing or malformed.",
   });
 
-  const oosSamplePassed = hasOosEvidence && oosTrades >= minOosTrades;
+  const oosSamplePassed = hasOosEvidence && (
+    oosTrades >= minOosTrades ||
+    Boolean(
+      primaryStats?.pooled?.validated &&
+        typeof primaryStats.pooled.outOfSample?.trades === "number" &&
+        primaryStats.pooled.outOfSample.trades >= minOosTrades,
+    )
+  );
+  const effectiveOosTrades = primaryStats?.pooled?.validated
+    ? Math.max(oosTrades, primaryStats.pooled.outOfSample?.trades ?? 0)
+    : oosTrades;
   addGate({
     id: "oos_sample_size",
     passed: oosSamplePassed,
     blocking: true,
-    observed: oosTradesValid ? oosTrades : null,
+    observed: oosTradesValid ? effectiveOosTrades : null,
     threshold: minOosTrades,
     reason: oosSamplePassed
-      ? `Resolved OOS sample (${oosTrades} trades) meets minimum threshold (${minOosTrades}).`
+      ? `Resolved OOS sample (${effectiveOosTrades} trades${effectiveOosTrades > oosTrades ? ` via validated pooled multi-symbol OOS, ${oosTrades} on symbol` : ""}) meets minimum threshold (${minOosTrades}).`
       : `Insufficient resolved OOS sample (${oosTrades}/${minOosTrades} trades) for a TRADE verdict.`,
   });
 
   // Strict fail-closed: BOTH OOS net expectancy AND candidate net edgeR (after costs) must be finite and > 0
   const candidateNetEdge =
-    chosen?.edgeR != null &&
-    typeof chosen.edgeR === "number" &&
-    Number.isFinite(chosen.edgeR)
-      ? chosen.edgeR
+    (chosen?.netEdgeR ?? chosen?.edgeR) != null &&
+    typeof (chosen?.netEdgeR ?? chosen?.edgeR) === "number" &&
+    Number.isFinite((chosen?.netEdgeR ?? chosen?.edgeR) as number)
+      ? ((chosen?.netEdgeR ?? chosen?.edgeR) as number)
       : null;
   const oosNetPositive = Boolean(
     hasOosEvidence &&
@@ -1412,7 +1428,15 @@ export async function runDeepResearchWorkflow(
   const missingInformation: string[] = [];
   const dataSources = new Set<string>();
 
-  const deepFn = options.deps?.analyzeDeepMtf ?? analyzeDeepMtf;
+  const deepFn =
+    options.deps?.analyzeDeepMtf ??
+    ((sym: string, o?: { includeSentiment?: boolean }) =>
+      options.repo
+        ? getUnifiedSymbolSignals(options.repo, sym, {
+            includeSentiment: o?.includeSentiment,
+            source: "agent_research",
+          })
+        : analyzeDeepMtf(sym, o));
   const histFn = options.deps?.getHistory ?? getHistory;
   const patternFn = options.deps?.analyzeHistoricalPattern ?? analyzeHistoricalPattern;
 
